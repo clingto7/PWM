@@ -154,6 +154,24 @@ class PyBulletSolver:
                          activationState=p.ACTIVATION_STATE_ENABLE_SLEEPING)
         return ground, body, obstacle_bodies
 
+
+def run_passive_fit_trial(artifacts, args):
+    """Validate a saved scene's initial contact inside the physics adapter."""
+    import pybullet as bullet
+
+    initialization_start = time.perf_counter()
+    client = bullet.connect(bullet.DIRECT)
+    try:
+        solver = PyBulletSolver(bullet)
+        ground, body, _ = solver.create_world(artifacts.load(), args, artifacts.root)
+        initialization_s = time.perf_counter() - initialization_start
+        trial_start = time.perf_counter()
+        trial = solver.trial_without_impulse(body, ground)
+        trial['seconds'] = time.perf_counter() - trial_start
+        return initialization_s, trial
+    finally:
+        bullet.disconnect(client)
+
 def solve_saved_scene(out, args, scene, component_ids, tops, actions=None):
     geometry = SceneArtifacts(out).load()
     components = scene['obstacles']['components']
@@ -349,6 +367,32 @@ class BulletRasterSession:
         p=self.p
         p.resetBasePositionAndOrientation(self.body,row[:3],row[3:7])
         return self.frame_current()
+
+    def state(self):
+        """Return an engine-neutral pose and velocity row."""
+        p = self.p
+        pos, quat = p.getBasePositionAndOrientation(self.body)
+        vel, omega = p.getBaseVelocity(self.body)
+        return [*pos, *quat, *vel, *omega]
+
+    def advance(self, delta_velocity, steps):
+        """Apply one control and return state and contact evidence."""
+        p = self.p
+        linear, angular = p.getBaseVelocity(self.body)
+        p.resetBaseVelocity(self.body,
+            linearVelocity=[linear[i] + delta_velocity[i] for i in range(3)],
+            angularVelocity=angular)
+        penetration = 0.0
+        counts = {}
+        for _ in range(steps):
+            p.stepSimulation()
+            for contact in p.getContactPoints(bodyA=self.body):
+                penetration = max(penetration, -float(contact[8]))
+                if contact[2] in self.obstacles:
+                    key = str(self.obstacles[contact[2]])
+                    counts[key] = counts.get(key, 0) + 1
+        return self.state(), {'max_contact_penetration_m': penetration,
+                              'obstacle_contact_samples_by_id': counts}
 
     def frame_current(self):
         """Rasterize the live body without changing its physics state."""

@@ -33,10 +33,10 @@ class FakeBullet:
 
 
 class FakeSource:
-    def __init__(self, bullet):
-        self.p = bullet
-        self.body = 2
-        self.obstacles = {7: 4}
+    def __init__(self):
+        self.position = 0.0
+        self.velocity = 0.0
+        self.steps = 0
         self.calls = 0
     def __enter__(self):
         self.calls += 1
@@ -44,7 +44,17 @@ class FakeSource:
     def __exit__(self, *args):
         pass
     def frame_current(self):
-        return self.p.position, self.p.steps
+        return self.position, self.steps
+
+    def state(self):
+        return [self.position, 0, 0, 0, 0, 0, 1, self.velocity, 0, 0, 0, 0, 0]
+
+    def advance(self, delta_velocity, steps):
+        self.velocity += delta_velocity[0]
+        self.position += self.velocity * steps / 240
+        self.steps += steps
+        return self.state(), {'max_contact_penetration_m': .01,
+                              'obstacle_contact_samples_by_id': {'4': steps}}
 
 
 class LiveSessionTest(unittest.TestCase):
@@ -110,7 +120,7 @@ class LiveSessionTest(unittest.TestCase):
             root = Path(tmp)/'saved'; root.mkdir()
             (root/'scene.json').write_text('{}')
             output = Path(tmp)/'live'
-            bullet = FakeBullet(); source = FakeSource(bullet)
+            source = FakeSource()
             def save(frame, destination):
                 destination.write_text(json.dumps(frame))
             with LiveSession(root, output, source=source, save_frame=save, steps_per_control=2) as session:
@@ -137,11 +147,22 @@ class LiveSessionTest(unittest.TestCase):
     def test_invalid_control_does_not_advance_world(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)/'saved'; root.mkdir(); (root/'scene.json').write_text('{}')
-            bullet = FakeBullet()
-            with LiveSession(root, Path(tmp)/'live', source=FakeSource(bullet),
+            source = FakeSource()
+            with LiveSession(root, Path(tmp)/'live', source=source,
                              save_frame=lambda f,p: p.write_text('frame')) as session:
                 with self.assertRaises(ValueError):
                     session.step([float('nan'), 0, 0])
                 with self.assertRaises(ValueError):
                     session.step(1)
-                self.assertEqual(bullet.steps, 0)
+                self.assertEqual(source.steps, 0)
+
+    def test_bullet_adapter_returns_engine_neutral_state_and_contacts(self):
+        source = BulletRasterSession(None, None, 2, 2, .1, 100, [])
+        source.p = FakeBullet()
+        source.body = 2
+        source.obstacles = {7: 4}
+        state, contacts = source.advance([2, 0, 0], 2)
+        self.assertEqual(state[0], 2/240*2)
+        self.assertEqual(state[7], 2)
+        self.assertEqual(contacts, {'max_contact_penetration_m': .01,
+                                    'obstacle_contact_samples_by_id': {'4': 2}})

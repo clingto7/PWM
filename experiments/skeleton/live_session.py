@@ -97,7 +97,7 @@ def distribution(values):
 
 
 class LiveSession:
-    """One world, sequential bounded controls, immediate current-state raster frames."""
+    """Coordinate a source with state(), advance(control, steps), and frame_current()."""
     def __init__(self, root, output, *, source=None, save_frame=save_raster, steps_per_control=8):
         self.root = Path(root).resolve(); self.output = Path(output).resolve()
         if self.root == self.output or self.root in self.output.parents or self.output in self.root.parents:
@@ -118,42 +118,23 @@ class LiveSession:
         self.source = (self.source or raster_source(self.root)).__enter__()
         self.implementation = implementation_identity(self, self.source)
         self.initialization_s = time.perf_counter()-started
-        self.rows.append(self._state())
+        self.rows.append(self.source.state())
         self.last_return = time.perf_counter()
         return self
-
-    def _state(self):
-        p = self.source.p; body = self.source.body
-        pos, quat = p.getBasePositionAndOrientation(body)
-        vel, omega = p.getBaseVelocity(body)
-        return [*pos, *quat, *vel, *omega]
 
     def step(self, delta_velocity):
         if (not isinstance(delta_velocity, (list, tuple)) or len(delta_velocity) != 3
                 or not all(isinstance(v,(int,float)) and math.isfinite(v) for v in delta_velocity)):
             raise ValueError('control must be a finite 3D delta velocity')
         waiting = time.perf_counter()-self.last_return
-        p = self.source.p; body = self.source.body
         start = time.perf_counter()
         response_start = start
-        linear, angular = p.getBaseVelocity(body)
-        p.resetBaseVelocity(body, linearVelocity=[linear[i]+delta_velocity[i] for i in range(3)], angularVelocity=angular)
-        penetration = 0.; counts = {}
-        for _ in range(self.steps_per_control):
-            p.stepSimulation()
-            for contact in p.getContactPoints(bodyA=body):
-                penetration = max(penetration, -float(contact[8]))
-                if contact[2] in self.source.obstacles:
-                    key = str(self.source.obstacles[contact[2]])
-                    counts[key] = counts.get(key, 0)+1
-        state = self._state()
+        state, contact = self.source.advance(delta_velocity, self.steps_per_control)
         physics_s = time.perf_counter()-start
         start = time.perf_counter()
         frame = self.source.frame_current()
         raster_s = time.perf_counter()-start
         index = len(self.contacts)
-        contact = {'max_contact_penetration_m': penetration,
-                   'obstacle_contact_samples_by_id': counts}
         start = time.perf_counter()
         frame_paths = self.save_frame(frame, self.output/f'{index:04d}')
         self.rows.append(state); self.contacts.append(contact)

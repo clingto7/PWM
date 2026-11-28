@@ -6,7 +6,7 @@ from pathlib import Path
 from artifacts import SceneArtifacts
 from bundle import sources, copy_inputs, revision
 from first_image_pipeline import digest, write_json, fit_settings
-from physics import PyBulletSolver
+from physics import run_passive_fit_trial
 from scene import reconstruct
 from stage_contracts import check as check_stage, record as record_stage, validate_resume
 
@@ -51,18 +51,7 @@ def build(args):
         fit = json.loads((out/'fit_diagnostics.json').read_text())
         if not fit.get('fit_trusted') or not all(fit.get('trust_checks', {}).values()):
             raise ValueError('untrusted image fit')
-        import pybullet as bullet
-        initialization_start = time.perf_counter()
-        client = bullet.connect(bullet.DIRECT)
-        try:
-            solver = PyBulletSolver(bullet)
-            ground, body, _ = solver.create_world(SceneArtifacts(out).load(), args, out)
-            initialization_s = time.perf_counter()-initialization_start
-            trial_start = time.perf_counter()
-            trial = solver.trial_without_impulse(body, ground)
-            trial['seconds'] = time.perf_counter()-trial_start
-        finally:
-            bullet.disconnect(client)
+        initialization_s, trial = run_passive_fit_trial(SceneArtifacts(out), args)
         write_json(out/'fit_trial.json', trial)
         if not trial['trusted']:
             raise ValueError('untrusted initial subject fit: see fit_trial.json')

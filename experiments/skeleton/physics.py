@@ -9,7 +9,7 @@ import numpy as np
 import json
 import time
 from artifacts import SceneArtifacts
-from physics_actions import action_records, obstacle_launch_speed
+from physics_actions import action_records, has_swept_support, obstacle_launch_speed
 
 
 def write_json(path, value):
@@ -241,11 +241,17 @@ def solve_saved_scene(out, args, scene, component_ids, tops, actions=None):
         write_json(out/'physics_session.json',session)
         targets=[]
         solid_ids={c['instance_id'] for c in components if c['collision_enabled']}
+        yaw = scene['car'].get('mesh_fit', {}).get('yaw_rad', 0.0)
         for cy,cx in np.argwhere(np.isin(component_ids,list(solid_ids))):
             x,y=origin_x+cx*args.cell,cy*args.cell
             distance=math.hypot(x-car_pos[0],y-car_pos[1])
             if distance>max(width,length) and tops[cy,cx]>car_pos[2]:
-                targets.append((distance,x,y,int(component_ids[cy,cx])))
+                direction_xy=((x-car_pos[0])/distance,(y-car_pos[1])/distance)
+                half_extent=abs(direction_xy[0])*width/2+abs(direction_xy[1])*length/2+args.cell/2
+                travel_to_contact=max(0.,distance-half_extent)
+                if has_swept_support(geometry.traversable,args.cell,origin_x,
+                                     car_pos[:2],(x,y),(width,length),yaw,travel_to_contact):
+                    targets.append((distance,x,y,int(component_ids[cy,cx])))
         obstacle_target=min(targets) if targets else None
         if obstacle_target:
             distance,x,y,target_id=obstacle_target

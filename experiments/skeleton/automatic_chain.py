@@ -166,6 +166,19 @@ def run(image, config, output, resume_observation=None, resume_scene=None, resum
     except Exception as exc:
         manifest['status'] = 'failed'
         manifest['failure'] = {'stage': manifest['stage'], 'error_type': type(exc).__name__, 'reason': str(exc)}
+        failures = []
+        for path in (output/'automatic').rglob('stage_status.json'):
+            try:
+                nested = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if nested.get('status') == 'failed' and nested.get('reason'):
+                failures.append((len(path.parts), nested))
+        if failures:
+            nested = max(failures, key=lambda pair: pair[0])[1]
+            manifest['failure'] = {'stage': nested.get('stage', manifest['stage']),
+                                   'error_type': nested.get('error_type', type(exc).__name__),
+                                   'reason': nested['reason']}
         raise
     finally:
         manifest['timings_s']['total'] = time.perf_counter() - started

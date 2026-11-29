@@ -194,6 +194,36 @@ def clean_generated_mesh(mesh):
     return removed
 
 
+def remove_tiny_mesh_fragments(mesh):
+    """Discard disconnected extraction debris while retaining substantive parts."""
+    import math
+    import trimesh
+    parts = mesh.split(only_watertight=False)
+    if not parts:
+        return mesh, {'removed_components': 0, 'removed_faces': 0,
+                      'removed_abs_volume_model_units3': 0.0}
+    largest_faces = max(len(part.faces) for part in parts)
+    largest_volume = max((abs(float(part.volume)) for part in parts
+                          if math.isfinite(float(part.volume))), default=0.0)
+    retained = []
+    removed = []
+    for part in parts:
+        volume = abs(float(part.volume))
+        if (not math.isfinite(volume) or
+                (len(part.faces) < .01 * largest_faces and
+                 volume < .001 * largest_volume)):
+            removed.append(part)
+        else:
+            retained.append(part)
+    if not retained:
+        raise ValueError('generated mesh has no substantive connected component')
+    cleaned = trimesh.util.concatenate(retained) if removed else mesh
+    return cleaned, {'removed_components': len(removed),
+                     'removed_faces': sum(len(part.faces) for part in removed),
+                     'removed_abs_volume_model_units3': sum(abs(float(part.volume))
+                                                           for part in removed if math.isfinite(float(part.volume)))}
+
+
 def hunyuan21(image, mask, output, weights):
     if not (weights/'hunyuan3d-dit-v2-1/model.fp16.ckpt').is_file():
         raise ValueError('Hunyuan3D 2.1 local weights required; no download is permitted')
@@ -216,12 +246,14 @@ def hunyuan21(image, mask, output, weights):
     # Shape extraction can append zero-area triangles. They carry no surface
     # but make an otherwise closed mesh fail the watertightness contract.
     removed_degenerate_faces = clean_generated_mesh(mesh)
+    mesh, fragment_cleanup = remove_tiny_mesh_fragments(mesh)
     export_start = time.perf_counter()
     mesh.export(output/'car_shape.glb')
     export_seconds = time.perf_counter()-export_start
     return {'load_seconds': load_seconds, 'inference_seconds': inference_seconds,
             'mesh_export_seconds': export_seconds,
             'removed_degenerate_faces': removed_degenerate_faces,
+            'fragment_cleanup': fragment_cleanup,
             'weight_sha256': digest(weights/'hunyuan3d-dit-v2-1/model.fp16.ckpt')}
 
 

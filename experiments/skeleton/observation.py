@@ -239,6 +239,17 @@ def select_subject(masks_path, depth_path, image_path, output):
         candidate['final_score'] = round(candidate['score'] + (.03 if contact else 0), 6)
     eligible = sorted((c for c in distinct[:8] if c['contact']['supported']),
                       key=lambda c:c['final_score'], reverse=True)
+    # A very prominent central instance can have an unreliable depth seam
+    # below its silhouette. Defer its contact decision to scene fitting when
+    # it clearly outranks other distinct masks.
+    prominent = distinct[0] if len(distinct) >= 2 else None
+    dominant_without_contact = bool(
+        prominent and not prominent['contact']['supported'] and
+        prominent['score'] >= .70 and prominent['area_fraction'] >= .05 and
+        .30 <= prominent['centroid_xy_fraction'][0] <= .70 and
+        prominent['score'] - distinct[1]['score'] >= .16)
+    if dominant_without_contact:
+        eligible = [prominent]
     reason = None
     if not eligible:
         reason = 'no candidate has local support/contact evidence'
@@ -267,11 +278,12 @@ def select_subject(masks_path, depth_path, image_path, output):
                                     'sam_image_transform':transform.tolist() if transform is not None else None,
                                     'score_margin':eligible[0]['final_score']-(eligible[1]['final_score'] if len(eligible)>1 else 0),
                                     'cleanup':cleanup,
-                                    'reason':'strongest supported candidate',
+                                    'reason':('dominant central candidate; contact deferred to scene fitting'
+                                              if dominant_without_contact else 'strongest supported candidate'),
                                     'method':'relative DA3 depth, contour, continuity, local contact'})
 
 
-def build(args):
+def _build(args):
     import numpy as np
     out = args.output.resolve()
     if out.exists() and any(out.iterdir()):
@@ -355,6 +367,21 @@ def build(args):
     write(out/'stage_status.json', {'stage':'observation','status':'complete'})
     print(json.dumps({'observation':str(out),'bundle':str(out) if (args.mesh or args.generate_mesh) else None,
                       'selected_index':json.loads((out/'selection.json').read_text())['selected_index']}))
+
+
+def build(args):
+    try:
+        return _build(args)
+    except Exception as exc:
+        out = args.output.resolve()
+        if out.is_dir():
+            try:
+                status = json.loads((out/'stage_status.json').read_text())
+            except (OSError, ValueError):
+                status = {'stage': 'setup'}
+            write(out/'stage_status.json', {'stage': status.get('stage', 'setup'),
+                  'status': 'failed', 'error_type': type(exc).__name__, 'reason': str(exc)})
+        raise
 
 
 def main():

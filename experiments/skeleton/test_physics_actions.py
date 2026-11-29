@@ -1,9 +1,17 @@
 """Solver-neutral action record seam."""
 import unittest
-from physics_actions import action_records, obstacle_launch_speed
+from physics_actions import action_records, has_swept_support, obstacle_launch_speed
 
 
 class ActionRecordTest(unittest.TestCase):
+    def test_target_requires_support_for_swept_body_not_only_centerline(self):
+        import numpy as np
+        support = np.ones((11, 11), dtype=bool)
+        args = (support, 1.0, -5.0, (0.0, 3.0), (4.0, 3.0), (2.0, 2.0), 0.0, 3.0)
+        self.assertTrue(has_swept_support(*args))
+        support[4, 7] = False  # Body corner, while the center line stays open.
+        self.assertFalse(has_swept_support(*args))
+
     def test_default_obstacle_action_keeps_reach_margin_and_speed_cap(self):
         # Measured current-image scene: nominal point-mass estimate is below
         # the 6 m/s floor; a 6 m/s rigid-body action stopped short of contact.

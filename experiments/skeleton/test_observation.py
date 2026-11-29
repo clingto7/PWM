@@ -90,6 +90,36 @@ class ObservationCliTest(unittest.TestCase):
             self.assertIn('contact', selection['reason'])
             self.assertFalse((out/'mesh').exists())
 
+    def test_dominant_central_subject_defers_uncertain_contact(self):
+        import numpy as np
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root/'image.jpg'; Image.new('RGB', (256, 256)).save(image)
+            depth = np.full((1, 256, 256), 20, dtype=np.float32)
+            masks = np.zeros((2, 256, 256), dtype=bool)
+            masks[0, 100:210, 65:190] = True
+            depth[0, 100:210, 65:190] = 3
+            masks[1, 80:120, 210:240] = True
+            depth[0, 80:120, 210:240] = 15
+            depth[0, 120:126, 210:240] = 15.3
+            da3 = root/'depth'; da3.mkdir()
+            np.savez_compressed(da3/'prediction.npz', depth=depth, intrinsics=np.eye(3)[None])
+            (da3/'run.json').write_text(json.dumps({'is_metric': True}))
+            sam = root/'sam'; sam.mkdir()
+            np.savez_compressed(sam/'sam2_masks.npz', masks_256=masks,
+                points_xy=np.array([[128, 155], [225, 100]]), scores=np.array([.95, .95]),
+                selected=np.array([0, 1]))
+            (sam/'run.json').write_text('{}')
+            out = root/'observation'
+            result = subprocess.run([sys.executable, str(CLI), str(image), str(out),
+                '--depth-source', str(da3), '--segmentation-source', str(sam)],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            selected = json.loads((out/'selection.json').read_text())
+            self.assertEqual(selected['selected_index'], 0)
+            self.assertIn('contact deferred', selected['reason'])
+
     def test_distinct_supported_tie_abstains(self):
         import numpy as np
         from PIL import Image

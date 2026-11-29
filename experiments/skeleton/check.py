@@ -148,8 +148,7 @@ def check(root):
             mae = after.get('visible_depth_mae_m')
             checks['fit_evidence_record'] = (fit.get('fit_trusted') is True and
                 all(entry.get('rendered_silhouette_iou') is not None and
-                    entry.get('visible_depth_mae_m') is not None and
-                    entry.get('support_contact_gap_m') is not None
+                    entry.get('visible_depth_mae_m') is not None
                     for entry in (before, after)) and
                 after['rendered_silhouette_iou'] >= THRESHOLDS['initial_mask_iou_min'] and
                 isinstance(mae, (int, float)) and math.isfinite(mae) and

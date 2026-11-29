@@ -23,6 +23,21 @@ class SubjectMeshCliTest(unittest.TestCase):
         self.assertTrue(mesh.is_watertight)
         self.assertEqual(clean_generated_mesh(mesh), 0)
 
+    def test_generated_mesh_cleanup_keeps_substantive_components(self):
+        import trimesh
+        from subject_mesh import remove_tiny_mesh_fragments
+        main = trimesh.creation.icosphere(subdivisions=3)
+        medium = trimesh.creation.box(extents=[.5, .5, .5])
+        medium.apply_translation([4, 0, 0])
+        debris = trimesh.creation.box(extents=[.01, .01, .01])
+        debris.apply_translation([6, 0, 0])
+        cleaned, evidence = remove_tiny_mesh_fragments(
+            trimesh.util.concatenate([main, medium, debris]))
+        self.assertEqual(evidence['removed_components'], 1)
+        self.assertEqual(evidence['removed_faces'], 12)
+        self.assertEqual(len(cleaned.split()), 2)
+        self.assertTrue(cleaned.is_watertight)
+
     def test_direct_mesh_input_isolates_distant_mask_component(self):
         import numpy as np
         from PIL import Image

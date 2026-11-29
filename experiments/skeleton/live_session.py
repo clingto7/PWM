@@ -105,6 +105,9 @@ class GpuLiveSource:
         torch.cuda.synchronize()
         return {'depth': depth, 'instance_id': ids, 'rgb': rgb}
 
+    def set_camera_pose(self, pose):
+        self.renderer.set_camera_pose(pose)
+
 
 def gpu_source(root):
     params = json.loads((root/'run.json').read_text())['parameters']
@@ -167,7 +170,9 @@ def distribution(values):
 class LiveSession:
     """Coordinate a source with state(), advance(control, steps), and frame_current()."""
     def __init__(self, root, output, *, source=None, save_frame=save_raster,
-                 steps_per_control=8, renderer='raster'):
+                 steps_per_control=8, renderer='raster', camera_mode='fixed',
+                 camera_arc_deg=12, camera_period_s=5,
+                 camera_follow_time_s=.25, camera_follow_limit_m=.5):
         self.root = Path(root).resolve(); self.output = Path(output).resolve()
         if self.root == self.output or self.root in self.output.parents or self.output in self.root.parents:
             raise ValueError('output must be separate from saved run')
@@ -177,6 +182,18 @@ class LiveSession:
         if renderer not in ('raster', 'gpu_raster'):
             raise ValueError('renderer must be raster or gpu_raster')
         self.renderer = renderer
+        if camera_mode not in ('fixed', 'orbit_follow'):
+            raise ValueError('camera_mode must be fixed or orbit_follow')
+        self.camera_mode = camera_mode
+        self.camera_parameters = {'arc_deg': camera_arc_deg,
+                                  'period_s': camera_period_s,
+                                  'follow_time_s': camera_follow_time_s,
+                                  'follow_limit_m': camera_follow_limit_m}
+        if (not all(isinstance(value, (int, float)) and math.isfinite(value)
+                    for value in self.camera_parameters.values()) or
+                not 0 <= camera_arc_deg <= 30 or camera_period_s <= 0 or
+                camera_follow_time_s < 0 or camera_follow_limit_m < 0):
+            raise ValueError('invalid camera motion parameters')
         self.source = source
         self.save_frame = save_frame
         self.rows = []; self.contacts = []; self.timings = []
@@ -191,7 +208,20 @@ class LiveSession:
                                      else raster_source(self.root))).__enter__()
         self.implementation = implementation_identity(self, self.source)
         self.initialization_s = time.perf_counter()-started
-        self.rows.append(self.source.state())
+        initial_state = self.source.state()
+        self.rows.append(initial_state)
+        self.camera = None
+        try:
+            if self.camera_mode == 'orbit_follow':
+                from camera_motion import OrbitFollowCamera
+                scene = json.loads((self.root/'scene.json').read_text())
+                self.camera = OrbitFollowCamera(scene['camera'], initial_state,
+                                                **self.camera_parameters)
+                if not hasattr(self.source, 'set_camera_pose'):
+                    raise ValueError('live frame source has no moving camera interface')
+        except BaseException:
+            self.source.__exit__(*sys.exc_info())
+            raise
         self.last_return = time.perf_counter()
         return self
 
@@ -205,6 +235,12 @@ class LiveSession:
         state, contact = self.source.advance(delta_velocity, self.steps_per_control)
         physics_s = time.perf_counter()-start
         start = time.perf_counter()
+        camera_pose = None
+        if self.camera is not None:
+            camera_pose = self.camera.update(state, self.steps_per_control / 240)
+            self.source.set_camera_pose(camera_pose)
+        camera_s = time.perf_counter()-start
+        start = time.perf_counter()
         frame = self.source.frame_current()
         raster_s = time.perf_counter()-start
         index = len(self.contacts)
@@ -213,11 +249,14 @@ class LiveSession:
         self.rows.append(state); self.contacts.append(contact)
         record = {'index': index, 'control_delta_velocity_m_s': list(delta_velocity),
                   'state': state, 'contacts': contact, 'frame_paths': frame_paths}
+        if camera_pose is not None:
+            record['camera_pose'] = camera_pose
         with (self.output/'steps.jsonl').open('a') as stream:
             stream.write(json.dumps(record, sort_keys=True)+'\n')
         writing_s = time.perf_counter()-start
         response_latency_s = time.perf_counter()-response_start
         self.timings.append({'waiting_s': waiting, 'physics_s': physics_s,
+                             'camera_s': camera_s,
                              'raster_s': raster_s, 'writing_s': writing_s,
                              'response_latency_s': response_latency_s})
         self.last_return = time.perf_counter()
@@ -231,10 +270,11 @@ class LiveSession:
             write_json(self.output/'contacts.json', self.contacts)
             write_json(self.output/'timings.json', {'initialization_s': self.initialization_s,
                 'steps': self.timings, 'distribution_s': {key: distribution([row[key] for row in self.timings])
-                for key in ('waiting_s','physics_s','raster_s','writing_s','response_latency_s')}})
+                for key in ('waiting_s','physics_s','camera_s','raster_s','writing_s','response_latency_s')}})
             after = {name: hashlib.sha256((self.root.parent/name).read_bytes()).hexdigest() for name in self.before}
             write_json(self.output/'session.json', {'schema': 1, 'scene_and_observation_sha256': self.before,
                 'implementation': self.implementation, 'renderer': self.renderer,
+                'camera_mode': self.camera_mode, 'camera_parameters': self.camera_parameters,
                 'inputs_unchanged': after == self.before, 'steps_per_control': self.steps_per_control,
                 'physics_hz': 240, 'state_format': 'position_xyz,orientation_xyzw,linear_velocity_xyz,angular_velocity_xyz',
                 'trajectory': 'trajectory.json', 'contacts': 'contacts.json', 'steps': 'steps.jsonl'})
@@ -249,13 +289,22 @@ def main():
     parser.add_argument('--controls', type=Path, help='JSON list; omit for stdin JSONL')
     parser.add_argument('--video', action='store_true')
     parser.add_argument('--renderer', choices=('raster', 'gpu_raster'), default='raster')
+    parser.add_argument('--camera-mode', choices=('fixed', 'orbit_follow'), default='fixed')
+    parser.add_argument('--camera-arc-deg', type=float, default=12)
+    parser.add_argument('--camera-period-s', type=float, default=5)
+    parser.add_argument('--camera-follow-time-s', type=float, default=.25)
+    parser.add_argument('--camera-follow-limit-m', type=float, default=.5)
     args = parser.parse_args()
     controls = json.loads(args.controls.read_text()) if args.controls else None
     if controls is not None and not isinstance(controls, list):
         parser.error('controls must be a list')
     stream = controls if controls is not None else (json.loads(line) for line in sys.stdin if line.strip())
     count = 0
-    with LiveSession(args.saved_run, args.output, renderer=args.renderer) as session:
+    with LiveSession(args.saved_run, args.output, renderer=args.renderer,
+                     camera_mode=args.camera_mode, camera_arc_deg=args.camera_arc_deg,
+                     camera_period_s=args.camera_period_s,
+                     camera_follow_time_s=args.camera_follow_time_s,
+                     camera_follow_limit_m=args.camera_follow_limit_m) as session:
         for control in stream:
             result = session.step(control)
             print(json.dumps({k:v for k,v in result.items() if k != 'frame'}), flush=True)

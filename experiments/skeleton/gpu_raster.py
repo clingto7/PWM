@@ -64,6 +64,8 @@ class CudaRasterScene:
         right = np.cross(forward, up); right /= np.linalg.norm(right)
         up = np.cross(right, forward)
         self.basis = torch.as_tensor(np.stack((right, up, forward)), device='cuda')
+        self.camera_position = torch.as_tensor(camera.get('position_m', [0, 0, 0]),
+                                               dtype=torch.float32, device='cuda')
         intrinsic = camera['intrinsics']
         self.fx, self.fy, self.cx, self.cy = (
             float(intrinsic[0][0]), float(intrinsic[1][1]),
@@ -78,12 +80,25 @@ class CudaRasterScene:
 
     def clip_positions(self, world):
         import torch
-        view = world @ self.basis.T
+        view = (world - self.camera_position) @ self.basis.T
         x, y, z = view.unbind(-1)
         w, h, near, far = self.width, self.height, self.near, self.far
         return torch.stack((2*self.fx/w*x + (2*self.cx/w-1)*z,
                             2*self.fy/h*y + (1-2*self.cy/h)*z,
                             (far+near)/(far-near)*z - 2*far*near/(far-near), z), dim=-1)
+
+    def set_camera_pose(self, pose):
+        """Update the CUDA view without rebuilding or uploading scene geometry."""
+        import numpy as np
+        import torch
+        forward = np.asarray(pose['forward'], dtype=np.float32)
+        up = np.asarray(pose['up'], dtype=np.float32)
+        forward /= np.linalg.norm(forward)
+        right = np.cross(forward, up); right /= np.linalg.norm(right)
+        up = np.cross(right, forward)
+        self.basis.copy_(torch.from_numpy(np.stack((right, up, forward))))
+        self.camera_position.copy_(torch.from_numpy(
+            np.asarray(pose['position_m'], dtype=np.float32)))
 
     def frame(self, row):
         """Return metric depth and instance IDs as CUDA tensors."""

@@ -211,7 +211,9 @@ def load_model(config):
     return model, runtime
 
 
-def run(scene, first_frame, output, config, controls, *, frames, prompt):
+def run(scene, first_frame, output, config, controls, *, frames, prompt,
+        camera_mode='fixed', camera_arc_deg=12, camera_period_s=5,
+        camera_follow_time_s=.25, camera_follow_limit_m=.5):
     import torch
     from edenlive.core.types import ConditionBundle, ModalityPayload
     from edenlive.inference.io import _save_video_array
@@ -253,7 +255,11 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt):
     if params.get('offload_generated_chunks', runtime.cache.get('kv_cache', {}).get('offload_generated_chunks', True)):
         noise = model.offload_generation_latents(noise, runtime)
 
-    with LiveSession(scene, output/'live', renderer='gpu_raster', steps_per_control=10) as session:
+    with LiveSession(scene, output/'live', renderer='gpu_raster', steps_per_control=10,
+                     camera_mode=camera_mode, camera_arc_deg=camera_arc_deg,
+                     camera_period_s=camera_period_s,
+                     camera_follow_time_s=camera_follow_time_s,
+                     camera_follow_limit_m=camera_follow_limit_m) as session:
         feed = OnlineProxyFeed(session, controls, frames, resize_proxy_cuda)
 
         def prepare_chunk(start, count):
@@ -286,6 +292,7 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt):
         _save_video_array(final, output/'model'/'final.mp4', fps=24)
         write_json(output/'timeline.json', {'schema': 1, 'frames': frames, 'fps': 24,
             'physics_hz': 240, 'physics_steps_per_frame': 10, 'latent_frames': latent_frames,
+            'camera_mode': camera_mode, 'camera_parameters': session.camera_parameters,
             'condition_stride_frames': 4,
             'proxy_size_wh': [session.source.renderer.width, session.source.renderer.height],
             'spans': feed.spans, 'prompt': prompt,
@@ -317,6 +324,11 @@ def main():
     parser.add_argument('--frames', required=True, type=int, help='4n+1 decoded frames')
     parser.add_argument('--controls', type=Path, help='JSON control vectors; omit for live stdin JSONL')
     parser.add_argument('--prompt', default='')
+    parser.add_argument('--camera-mode', choices=('fixed', 'orbit_follow'), default='fixed')
+    parser.add_argument('--camera-arc-deg', type=float, default=12)
+    parser.add_argument('--camera-period-s', type=float, default=5)
+    parser.add_argument('--camera-follow-time-s', type=float, default=.25)
+    parser.add_argument('--camera-follow-limit-m', type=float, default=.5)
     args = parser.parse_args()
     validate_frame_count(args.frames)
     if args.controls:
@@ -330,7 +342,11 @@ def main():
     config = yaml.safe_load(args.config.read_text())
     config['_source'] = str(args.config.resolve())
     print(run(args.scene.resolve(), args.first_frame.resolve(), args.output.resolve(),
-              config, controls, frames=args.frames, prompt=args.prompt), flush=True)
+              config, controls, frames=args.frames, prompt=args.prompt,
+              camera_mode=args.camera_mode, camera_arc_deg=args.camera_arc_deg,
+              camera_period_s=args.camera_period_s,
+              camera_follow_time_s=args.camera_follow_time_s,
+              camera_follow_limit_m=args.camera_follow_limit_m), flush=True)
 
 
 if __name__ == '__main__':

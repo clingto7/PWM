@@ -369,6 +369,13 @@ class BulletRasterSession:
                    +axis*np.dot(axis,forward)*(1-math.cos(angle)))
         self.view=self.p.computeViewMatrix([0,0,0],direction.tolist(),up.tolist())
 
+    def set_camera_pose(self, pose):
+        """Update only the raster view; keep the Bullet world and bodies alive."""
+        position=np.asarray(pose['position_m'],dtype=float)
+        forward=np.asarray(pose['forward'],dtype=float)
+        target=(position+forward).tolist()
+        self.view=self.p.computeViewMatrix(position.tolist(),target,pose['up'])
+
     def frame(self, row):
         p=self.p
         p.resetBasePositionAndOrientation(self.body,row[:3],row[3:7])

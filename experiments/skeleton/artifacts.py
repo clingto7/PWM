@@ -67,6 +67,13 @@ class SceneArtifacts:
                 if valid[j:j+2,i:i+2].all():
                     q=j*n+i
                     indices.extend((q,q+1,q+n,q+1,q+n+1,q+n))
+        # Invalid grid cells leave many unreferenced vertices. Compact the
+        # runtime mesh before handing it to Bullet or a proxy renderer.
+        if indices:
+            used, remapped = np.unique(np.asarray(indices, dtype=np.int32),
+                                       return_inverse=True)
+            vertices = np.asarray(vertices)[used].tolist()
+            indices = remapped.tolist()
         components=scene['obstacles']['components']
         flat_z=float(scene['ground']['flat_world_z_m'])
         obstacle_meshes=[]

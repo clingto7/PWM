@@ -420,6 +420,18 @@ offline renderer commands remain separate.
 python experiments/skeleton/live_session.py SAVED_RUN LIVE_OUTPUT --controls controls.json --video
 ```
 
+For a live camera-motion preview, use `--camera-mode orbit_follow`. Each
+control step advances Bullet, updates a damped camera pose around the current
+controlled body, then renders that state. The first frame uses the source
+camera; subsequent poses sweep up to 12 degrees on either side and follow by
+at most 0.5 m by default. `--camera-arc-deg`, `--camera-period-s`,
+`--camera-follow-time-s` and `--camera-follow-limit-m` tune the motion.
+`steps.jsonl` records the pose used for each frame, and `timings.json` reports
+camera update time separately. The source scene and physics trajectory are
+never rebuilt to produce these frames. The optional MP4 assembles frames
+already rendered by the live session. Single-image geometry may show gaps as
+the camera moves; use a small arc for the initial visual review.
+
 `controls.json` is a JSON list such as `[[0,2,0],[0,0,0],[1,0,0]]`.
 For interactive driving, omit `--controls` and send one JSON vector per stdin
 line. Each stdout JSON result is flushed before the next line is read. Frame

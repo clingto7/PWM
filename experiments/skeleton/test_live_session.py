@@ -38,13 +38,19 @@ class FakeSource:
         self.velocity = 0.0
         self.steps = 0
         self.calls = 0
+        self.camera_poses = []
+        self.rendered_camera_counts = []
     def __enter__(self):
         self.calls += 1
         return self
     def __exit__(self, *args):
         pass
     def frame_current(self):
+        self.rendered_camera_counts.append(len(self.camera_poses))
         return self.position, self.steps
+
+    def set_camera_pose(self, pose):
+        self.camera_poses.append(pose)
 
     def state(self):
         return [self.position, 0, 0, 0, 0, 0, 1, self.velocity, 0, 0, 0, 0, 0]
@@ -58,6 +64,31 @@ class FakeSource:
 
 
 class LiveSessionTest(unittest.TestCase):
+    def test_orbit_follow_updates_camera_in_same_live_rollout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/'saved'; root.mkdir()
+            (root/'scene.json').write_text(json.dumps({'camera': {
+                'position_m': [0, -5, 1], 'forward': [0, 1, 0], 'up': [0, 0, 1]}}))
+            source = FakeSource()
+            with LiveSession(root, Path(tmp)/'live', source=source,
+                             save_frame=lambda f,p: p.write_text('frame'),
+                             camera_mode='orbit_follow', steps_per_control=8) as session:
+                for index in range(35):
+                    result = session.step([1, 0, 0] if index == 0 else [0, 0, 0])
+                    self.assertEqual(result['camera_pose'], source.camera_poses[-1])
+                    self.assertAlmostEqual(result['camera_pose']['time_s'],
+                                           (index + 1) * 8 / 240)
+                self.assertEqual(source.calls, 1)
+            self.assertEqual(source.camera_poses[0]['position_m'], [0, -5, 1])
+            self.assertGreater(source.camera_poses[25]['position_m'][0], .3)
+            self.assertEqual(len(source.camera_poses), 35)
+            self.assertEqual(source.rendered_camera_counts, list(range(1, 36)))
+            steps = (Path(tmp)/'live/steps.jsonl').read_text().splitlines()
+            self.assertEqual(len(steps), 35)
+            self.assertIn('camera_pose', json.loads(steps[-1]))
+            timing = json.loads((Path(tmp)/'live/timings.json').read_text())
+            self.assertEqual(timing['distribution_s']['camera_s']['count'], 35)
+
     def test_cuda_frame_keeps_model_tensor_and_writes_matching_review_frames(self):
         class DeviceArray:
             def __init__(self, value): self.value = value
@@ -81,7 +112,8 @@ class LiveSessionTest(unittest.TestCase):
     def test_gpu_source_reuses_physics_state_and_releases_renderer_on_exit(self):
         import types
         source = FakeSource()
-        renderer = types.SimpleNamespace()
+        poses = []
+        renderer = types.SimpleNamespace(set_camera_pose=poses.append)
         with patch.dict(sys.modules, {'gpu_raster': types.SimpleNamespace(CudaRasterScene=lambda *_: renderer)}), \
              patch.dict(sys.modules, {'torch': types.SimpleNamespace(
                  uint8='uint8', tensor=lambda *a, **k: 'palette')}):
@@ -89,8 +121,10 @@ class LiveSessionTest(unittest.TestCase):
                 state, _ = gpu.advance([1, 0, 0], 8)
                 self.assertEqual(gpu.state(), state)
                 self.assertIs(gpu.renderer, renderer)
+                gpu.set_camera_pose({'position_m': [0, 0, 0]})
             self.assertIsNone(gpu.renderer)
         self.assertEqual(source.steps, 8)
+        self.assertEqual(poses, [{'position_m': [0, 0, 0]}])
 
     def test_rgb_proxy_video_is_visible_and_semantic_frames_remain_exact(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,91 @@
+"""Online condition timing and KV-commit delivery without model weights."""
+
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+from edenlive_online import OnlineProxyFeed, ObservableCacheBackend, validate_frame_count
+
+
+class FakeRgb:
+    is_cuda = True
+
+    def __init__(self, index):
+        self.index = index
+
+
+class FakeVideo:
+    is_cuda = True
+    device = 'cuda:0'
+
+    def __init__(self, rgb):
+        self.rgb = rgb
+        self.shape = (1, 3, len(rgb), 2, 2)
+
+    def unsqueeze(self, axis):
+        assert axis == 0
+        return self
+
+
+class FakeSession:
+    def __init__(self):
+        self.controls = []
+
+    def step(self, control):
+        index = len(self.controls)
+        self.controls.append(control)
+        return {'frame': {'rgb': FakeRgb(index)}}
+
+
+class OnlineFeedTest(unittest.TestCase):
+    def test_physics_advances_only_to_current_model_chunk(self):
+        session = FakeSession()
+        fake_torch = types.SimpleNamespace(is_tensor=lambda value: isinstance(value, FakeRgb),
+                                           stack=lambda values, dim: FakeVideo(values))
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            feed = OnlineProxyFeed(session, ([i, 0, 0] for i in range(25)), 25,
+                                   lambda rgb: rgb)
+            first = feed.chunk(0, 3)
+            self.assertEqual([rgb.index for rgb in first.rgb], [0, 4, 8])
+            self.assertEqual(len(session.controls), 9)
+            second = feed.chunk(3, 3)
+            self.assertEqual([rgb.index for rgb in second.rgb], [12, 16, 20])
+            self.assertEqual(len(session.controls), 21)
+            third = feed.chunk(6, 1)
+            self.assertEqual([rgb.index for rgb in third.rgb], [24])
+            self.assertEqual(len(session.controls), 25)
+            feed.finish()
+            self.assertEqual([span['physics_frames_through'] for span in feed.spans], [8, 20, 24])
+
+    def test_control_stream_cannot_end_before_model_window(self):
+        session = FakeSession()
+        fake_torch = types.SimpleNamespace(is_tensor=lambda value: True,
+                                           stack=lambda values, dim: FakeVideo(values))
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            feed = OnlineProxyFeed(session, iter([[0, 0, 0]] * 8), 9, lambda rgb: rgb)
+            with self.assertRaisesRegex(ValueError, 'ended before frame 8'):
+                feed.chunk(0, 3)
+
+    def test_frame_count_requires_wan_temporal_layout(self):
+        self.assertEqual(validate_frame_count(37), 10)
+        for invalid in (0, 5, 10, 38):
+            with self.assertRaises(ValueError):
+                validate_frame_count(invalid)
+
+
+class CacheObservationTest(unittest.TestCase):
+    def test_chunk_emits_only_after_clean_kv_commit(self):
+        order = []
+        backend = types.SimpleNamespace(commit=lambda *args, **kwargs: order.append('commit'))
+        recorder = types.SimpleNamespace(frame_seq_length=8,
+            committed=lambda latent, frame: order.append(('output', frame)))
+        proxy = ObservableCacheBackend(backend, recorder)
+        proxy.commit('latent', 't0', 'condition', 'cache', current_start=24)
+        self.assertEqual(order, ['commit', ('output', 3)])
+
+
+if __name__ == '__main__':
+    unittest.main()

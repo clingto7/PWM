@@ -6,8 +6,11 @@ registered only when this host's torchvision binary lacks its NMS operator.
 
 import sys
 
+_nms_schema = None
 
-def main():
+
+def ensure_torchvision_compat():
+    global _nms_schema
     import torch
     try:
         import torchvision
@@ -18,9 +21,14 @@ def main():
             if name == 'torchvision' or name.startswith('torchvision.'):
                 del sys.modules[name]
         # Keep the Library alive through the vendor import and inference run.
-        nms_schema = torch.library.Library('torchvision', 'FRAGMENT')
-        nms_schema.define('nms(Tensor dets, Tensor scores, float iou_threshold) -> Tensor')
+        _nms_schema = torch.library.Library('torchvision', 'FRAGMENT')
+        _nms_schema.define('nms(Tensor dets, Tensor scores, float iou_threshold) -> Tensor')
         import torchvision
+    return torchvision
+
+
+def main():
+    ensure_torchvision_compat()
     from edenlive.scripts.infer import main as vendor_main
     vendor_main()
 

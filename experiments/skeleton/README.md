@@ -430,4 +430,61 @@ contact and frame in order. `contacts.json`, `session.json` and `timings.json`
 provide offline comparison and reproducibility evidence. The latter separates
 initialization, waiting, physics, raster and writing, with min, median, p95 and
 max rather than an FPS threshold. Optional `proxy.mp4` assembles the saved
-instance-ID frames after the session closes and records its writing time.
+class-color RGB preview frames after the session closes and records its writing time.
+
+The live session also accepts `--renderer gpu_raster`. This keeps the saved
+scene's triangles on CUDA, advances the same Bullet physics state, and renders
+the current pose through nvdiffrast. Each step returns CUDA depth, instance-ID
+and class-color RGB tensors to in-process consumers; the review PNGs and MP4
+are still written. The renderer requires CUDA and nvdiffrast in the selected
+environment. The integrated original-image chain accepts
+`--live-renderer gpu_raster` and records the choice for replay.
+
+To prepare a controlled EdenLive 5B prompt comparison from a completed proxy
+video, run `edenlive_trial.py PROXY.mp4 INPUT.jpg EMPTY_TRIAL_DIR`. It writes two
+recording-manifest rows with byte-identical proxy videos and first frames:
+`empty` uses an empty static prompt, and `scene_description` uses a fixed
+description of the red-car road image. `trial.json` records input hashes and
+the exact text. The official EdenLive inference CLI consumes `manifest.csv`;
+this helper does not run the model. The empty string is still UMT5-encoded,
+not a zero text embedding. Preserve the generated output, inference config,
+model revision, seed, decoded frame count and timing beside this trial record.
+On the A800's current Torch/torchvision stack, launch the pinned vendor CLI
+through `edenlive_infer.py` with the same arguments; it registers the missing
+NMS operator schema in that process only when the import actually fails.
+
+### Online GPU proxy to EdenLive 5B
+
+`edenlive_online.py` keeps one Bullet session and one CUDA raster scene alive
+while EdenLive generates successive autoregressive chunks. It advances physics
+at 240 Hz for ten steps per 24 FPS proxy frame. Every fourth CUDA RGB frame is
+center-cropped and bilinearly resized to 1280×704 on the GPU, normalized to
+`[-1,1]`, and passed directly to EdenLive's Proxy-DINO encoder in `[B,C,T,H,W]`
+layout. The model never reads a proxy MP4. The output still contains review
+PNGs, a proxy MP4, a decoded MP4 for every committed model chunk, and a final
+MP4. `timeline.json` links latent chunks to physics frames.
+
+Use the pinned EdenLive 5B few-step resolved YAML and a target first-frame
+image. The frame count must be `4n+1` and at least 9. A finite frame limit
+bounds a session, but controls can be sent one JSON vector per stdin line as
+the model requests each chunk. For a reproducible trial, `--controls` accepts
+a JSON list with one control per decoded frame. Controls remain delta velocity
+in m/s, as in `live_session.py`.
+
+```sh
+CUDA_VISIBLE_DEVICES=5 \
+PYTHONPATH="PATH_TO_EDENLIVE_SOURCE:PATH_TO_NVDIFFRAST_TARGET" \
+PWM_PHYSICS_SITE_PACKAGES=PATH_TO_EXISTING_PWM_SITE_PACKAGES \
+TORCH_EXTENSIONS_DIR=PATH_TO_ASSIGNED_BUILD_CACHE \
+PATH_TO_EDENLIVE_PYTHON experiments/skeleton/edenlive_online.py \
+  SAVED_SCENE TARGET_FIRST_FRAME EMPTY_OUTPUT_DIR \
+  --config PINNED_5B_RESOLVED_YAML --frames 37 --controls CONTROLS.json
+```
+
+This baseline uses one GPU/model rank, a static prompt (empty by default),
+`guidance_scale=1`, 3 latent frames per chunk, and the Wan 2.2 packed first
+frame. Writing audit artifacts is synchronous; low latency is not an acceptance
+condition. The initial proxy frame is rendered after its first control and ten
+physics substeps, which `live/steps.jsonl` records explicitly.
+`PWM_PHYSICS_SITE_PACKAGES` appends the existing PWM environment for Bullet and
+trimesh; it does not install or replace the model environment's dependencies.

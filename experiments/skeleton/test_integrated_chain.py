@@ -37,14 +37,17 @@ class IntegratedChainTest(unittest.TestCase):
                 return .01
             args = SimpleNamespace(image=image, output=output, depth_source=None,
                 segmentation_source=None, mesh=None, da3_weights=None, sam_weights=None,
-                mesh_weights=None, generate_mesh=False, seconds=1, controls=[[0, 0, 0]])
+                mesh_weights=None, generate_mesh=False, seconds=1, controls=[[0, 0, 0]],
+                live_renderer='gpu_raster')
             with patch('integrated_chain.execute', side_effect=execute), \
                  patch('integrated_chain.record_live_stage'), \
                  patch('integrated_chain.check_chain'):
                 run(args)
             self.assertEqual([Path(command[1]).name for command in commands],
                              ['observation.py', 'first_image_pipeline.py', 'live_session.py'])
+            self.assertEqual(commands[-1][-3:-1], ['--renderer', 'gpu_raster'])
             self.assertEqual(json.loads((output/'chain.json').read_text())['schema'], 2)
+            self.assertEqual(json.loads((output/'chain.json').read_text())['live_renderer'], 'gpu_raster')
 
     def test_chain_rejects_tampered_ledger_and_failed_status(self):
         with tempfile.TemporaryDirectory() as tmp:

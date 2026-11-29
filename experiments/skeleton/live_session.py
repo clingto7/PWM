@@ -63,28 +63,95 @@ def raster_source(root):
     return BulletRasterSession(artifacts,args,width,height,near,far,projection)
 
 
+class GpuLiveSource:
+    """Use the existing Bullet state transitions with a persistent CUDA renderer."""
+
+    def __init__(self, physics_source, root, radius_m):
+        self.physics_source = physics_source
+        self.root = root
+        self.radius_m = radius_m
+
+    def __enter__(self):
+        self.physics_source.__enter__()
+        try:
+            from gpu_raster import CudaRasterScene
+            import torch
+            self.renderer = CudaRasterScene(self.root, self.radius_m)
+            self.palette = torch.tensor(((0, 0, 0), (145, 151, 142),
+                                         (244, 153, 55), (58, 166, 105)),
+                                        dtype=torch.uint8, device='cuda')
+        except BaseException:
+            self.physics_source.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            return self.physics_source.__exit__(*exc)
+        finally:
+            self.renderer = None
+            self.palette = None
+
+    def state(self):
+        return self.physics_source.state()
+
+    def advance(self, delta_velocity, steps):
+        return self.physics_source.advance(delta_velocity, steps)
+
+    def frame_current(self):
+        import torch
+        depth, ids = self.renderer.frame(self.physics_source.state())
+        rgb = self.palette[ids.clamp(max=3).long()]
+        torch.cuda.synchronize()
+        return {'depth': depth, 'instance_id': ids, 'rgb': rgb}
+
+
+def gpu_source(root):
+    params = json.loads((root/'run.json').read_text())['parameters']
+    return GpuLiveSource(raster_source(root), root, params['radius_m'])
+
+
 def save_raster(frame, destination):
     import numpy as np
     from PIL import Image
-    metric, ids = frame
+    if isinstance(frame, dict):
+        metric, ids = frame['depth'], frame['instance_id']
+        rgb = frame.get('rgb')
+    else:
+        metric, ids = frame
+        rgb = None
+    if hasattr(metric, 'detach'):
+        metric = metric.detach().cpu().numpy()
+    if hasattr(ids, 'detach'):
+        ids = ids.detach().cpu().numpy()
+    if rgb is not None and hasattr(rgb, 'detach'):
+        rgb = rgb.detach().cpu().numpy()
+    ids = np.asarray(ids, dtype=np.uint16)
     destination.mkdir()
     depth = np.where(ids>0,np.clip(metric*1000,1,65535),0).astype(np.uint16)
     Image.fromarray(depth).save(destination/'depth.png')
     Image.fromarray(ids).save(destination/'instance_id.png')
-    colors = np.empty((*ids.shape, 3), dtype=np.uint8)
-    colors[ids == 0] = (0, 0, 0)           # no reconstructed geometry
-    colors[ids == 1] = (145, 151, 142)    # support surface
-    colors[ids == 2] = (244, 153, 55)     # controlled body
-    static = ids >= 3
-    colors[static] = (58, 166, 105)       # static objects
+    if rgb is None:
+        colors = np.empty((*ids.shape, 3), dtype=np.uint8)
+        colors[ids == 0] = (0, 0, 0)           # no reconstructed geometry
+        colors[ids == 1] = (145, 151, 142)    # support surface
+        colors[ids == 2] = (244, 153, 55)     # controlled body
+        static = ids >= 3
+        colors[static] = (58, 166, 105)       # static objects
+    else:
+        colors = np.asarray(rgb, dtype=np.uint8)
+        if colors.shape != (*ids.shape, 3):
+            raise ValueError('proxy RGB shape differs from instance ID shape')
     Image.fromarray(colors, 'RGB').save(destination/'proxy_rgb.png')
     return {'depth': str(destination.name+'/depth.png'),
             'instance_id': str(destination.name+'/instance_id.png'),
             'proxy_rgb': str(destination.name+'/proxy_rgb.png')}
 
 
-def encode_proxy_video(output):
-    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-framerate', '30',
+def encode_proxy_video(output, fps=30):
+    if not isinstance(fps, int) or fps <= 0:
+        raise ValueError('proxy video FPS must be a positive integer')
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-framerate', str(fps),
         '-i', str(output/'%04d/proxy_rgb.png'), '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
         str(output/'proxy.mp4')], check=True)
 
@@ -99,13 +166,17 @@ def distribution(values):
 
 class LiveSession:
     """Coordinate a source with state(), advance(control, steps), and frame_current()."""
-    def __init__(self, root, output, *, source=None, save_frame=save_raster, steps_per_control=8):
+    def __init__(self, root, output, *, source=None, save_frame=save_raster,
+                 steps_per_control=8, renderer='raster'):
         self.root = Path(root).resolve(); self.output = Path(output).resolve()
         if self.root == self.output or self.root in self.output.parents or self.output in self.root.parents:
             raise ValueError('output must be separate from saved run')
         if not isinstance(steps_per_control, int) or not 1 <= steps_per_control <= 240:
             raise ValueError('steps_per_control must be 1..240')
         self.steps_per_control = steps_per_control
+        if renderer not in ('raster', 'gpu_raster'):
+            raise ValueError('renderer must be raster or gpu_raster')
+        self.renderer = renderer
         self.source = source
         self.save_frame = save_frame
         self.rows = []; self.contacts = []; self.timings = []
@@ -116,7 +187,8 @@ class LiveSession:
         started = time.perf_counter()
         self.before = hashes(self.root) if self.source is None else {str((self.root/'scene.json').relative_to(self.root.parent)): hashlib.sha256((self.root/'scene.json').read_bytes()).hexdigest()}
         self.output.mkdir(parents=True, exist_ok=True)
-        self.source = (self.source or raster_source(self.root)).__enter__()
+        self.source = (self.source or (gpu_source(self.root) if self.renderer == 'gpu_raster'
+                                     else raster_source(self.root))).__enter__()
         self.implementation = implementation_identity(self, self.source)
         self.initialization_s = time.perf_counter()-started
         self.rows.append(self.source.state())
@@ -162,7 +234,7 @@ class LiveSession:
                 for key in ('waiting_s','physics_s','raster_s','writing_s','response_latency_s')}})
             after = {name: hashlib.sha256((self.root.parent/name).read_bytes()).hexdigest() for name in self.before}
             write_json(self.output/'session.json', {'schema': 1, 'scene_and_observation_sha256': self.before,
-                'implementation': self.implementation,
+                'implementation': self.implementation, 'renderer': self.renderer,
                 'inputs_unchanged': after == self.before, 'steps_per_control': self.steps_per_control,
                 'physics_hz': 240, 'state_format': 'position_xyz,orientation_xyzw,linear_velocity_xyz,angular_velocity_xyz',
                 'trajectory': 'trajectory.json', 'contacts': 'contacts.json', 'steps': 'steps.jsonl'})
@@ -176,13 +248,14 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--controls', type=Path, help='JSON list; omit for stdin JSONL')
     parser.add_argument('--video', action='store_true')
+    parser.add_argument('--renderer', choices=('raster', 'gpu_raster'), default='raster')
     args = parser.parse_args()
     controls = json.loads(args.controls.read_text()) if args.controls else None
     if controls is not None and not isinstance(controls, list):
         parser.error('controls must be a list')
     stream = controls if controls is not None else (json.loads(line) for line in sys.stdin if line.strip())
     count = 0
-    with LiveSession(args.saved_run, args.output) as session:
+    with LiveSession(args.saved_run, args.output, renderer=args.renderer) as session:
         for control in stream:
             result = session.step(control)
             print(json.dumps({k:v for k,v in result.items() if k != 'frame'}), flush=True)

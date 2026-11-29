@@ -153,6 +153,8 @@ def check_chain(root):
             raise ValueError('saved-run semantic gates failed: '+', '.join(
                 name for name, passed in saved_result['checks'].items() if not passed))
     session = json.loads((live/'session.json').read_text())
+    if session.get('renderer', 'raster') != chain.get('live_renderer', 'raster'):
+        raise ValueError('live renderer differs from chain selection')
     for name, expected in session['scene_and_observation_sha256'].items():
         if digest(inside(root, name)) != expected:
             raise ValueError(f'upstream changed since live session: {name}')
@@ -227,6 +229,8 @@ def replay_downstream(source, output):
     times = {}
     script = Path(__file__).parent
     try:
+        source_chain = json.loads((source/'chain.json').read_text())
+        live_renderer = source_chain.get('live_renderer', 'raster')
         shutil.copytree(source/'observation', output/'observation')
         stage = 'scene replay'
         seconds = json.loads((source/'scene/run.json').read_text())['parameters']['seconds']
@@ -238,11 +242,13 @@ def replay_downstream(source, output):
                     (source/'live/steps.jsonl').read_text().splitlines()]
         write(output/'controls.json', controls)
         times[stage] = execute([sys.executable, str(script/'live_session.py'),
-            str(output/'scene'), str(output/'live'), '--controls', str(output/'controls.json'), '--video'])
+            str(output/'scene'), str(output/'live'), '--controls', str(output/'controls.json'),
+            '--renderer', live_renderer, '--video'])
         record_live_stage(output, times[stage])
         stage = 'check'
         write(output/'chain.json', {'schema': 2, 'status': 'complete',
             'implementation': 'integrated_chain.py replay', 'replayed_from': str(source),
+            'live_renderer': live_renderer,
             'input_sha256': digest(output/'observation/inputs/input.jpg'),
             'artifact_sha256': ledger(output),
             'timings_s': {**times, 'total': time.perf_counter()-started}})
@@ -264,6 +270,7 @@ def run(args):
     times = {}
     script = Path(__file__).parent
     try:
+        live_renderer = getattr(args, 'live_renderer', 'raster')
         command = [sys.executable, str(script/'observation.py'), str(args.image), str(root/'observation')]
         for flag, value in (('--depth-source', args.depth_source),
                             ('--segmentation-source', args.segmentation_source),
@@ -281,10 +288,12 @@ def run(args):
         controls = root/'controls.json'
         write(controls, args.controls)
         times[stage] = execute([sys.executable, str(script/'live_session.py'), str(root/'scene'),
-                               str(root/'live'), '--controls', str(controls), '--video'])
+                               str(root/'live'), '--controls', str(controls),
+                               '--renderer', live_renderer, '--video'])
         record_live_stage(root, times[stage])
         stage = 'check'
         chain = {'schema': 2, 'status': 'complete', 'implementation': 'integrated_chain.py',
+                 'live_renderer': live_renderer,
                  'input_sha256': digest(args.image), 'artifact_sha256': ledger(root), 'timings_s':
                  {**times, 'total': time.perf_counter()-started},
                  'model_inputs': {key: str(value.resolve()) if value else None for key, value in
@@ -323,6 +332,7 @@ def main():
     build.add_argument('--mesh-weights', type=Path)
     build.add_argument('--seconds', type=float, default=5)
     build.add_argument('--controls', type=json.loads, default=[[1, 0, 0], [0, 0, 0]])
+    build.add_argument('--live-renderer', choices=('raster', 'gpu_raster'), default='raster')
     verify = sub.add_parser('check'); verify.add_argument('output', type=Path)
     replay = sub.add_parser('replay'); replay.add_argument('source', type=Path); replay.add_argument('output', type=Path)
     args = parser.parse_args()

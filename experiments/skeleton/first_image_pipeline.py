@@ -17,7 +17,7 @@ from bundle import sources, copy_inputs, revision
 from raster import RasterRenderer
 from raster_replay import render_saved
 from physics import api_version
-from artifacts import SceneArtifacts, artifact_hashes, require_unchanged
+from artifacts import SceneArtifacts, artifact_hashes, require_unchanged, camera_size
 from scene import reconstruct
 from first_image_stages import render_saved_scene, render_saved_scene_gpu
 from physics import solve_saved_scene
@@ -81,7 +81,7 @@ def build(args):
     scene_artifacts.files()
     scene=json.loads((out/'scene.json').read_text())
     k=np.asarray(scene['camera']['intrinsics'])
-    h,w=280,504
+    w,h=camera_size(scene)
     car=np.asarray(Image.open(inputs['sam_car']).convert('L').resize((w,h),Image.Resampling.NEAREST))>127
     a,b,c=scene['ground']['plane_z_ax_by_c']
     normal=np.array([-a,-b,1.0]);normal/=np.linalg.norm(normal)
@@ -248,6 +248,8 @@ def main(argv=None):
     parser.add_argument('--bundle',type=Path,help='run bundle containing bundle.json and inputs/')
     parser.add_argument('--resume-scene',type=Path,help='reuse validated saved scene artifacts')
     parser.add_argument('--radius',type=float,default=27)
+    parser.add_argument('--adaptive-extent',action='store_true',
+                        help='derive scene range from observed support and subject; --radius is a resource cap')
     parser.add_argument('--angle',type=float,default=95)
     parser.add_argument('--cell',type=float,default=.5)
     parser.add_argument('--friction',type=float,default=.6)
@@ -289,7 +291,7 @@ def main(argv=None):
 
 def main_with_arguments(output, bundle, seconds, main_renderer='raster'):
     main([str(output), '--bundle', str(bundle), '--seconds', str(seconds),
-          '--main-renderer', main_renderer])
+          '--main-renderer', main_renderer, '--adaptive-extent', '--radius', '100'])
 
 
 if __name__ == '__main__':

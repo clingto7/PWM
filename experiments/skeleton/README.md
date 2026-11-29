@@ -318,7 +318,41 @@ comparisons therefore use identical upstream hashes. Replay output must be
 separate and empty. The proxy adapter emits source and nearby-view depth and
 entity-ID PNGs plus MP4s; nearby views are geometry diagnostics.
 
-The cross-game pilot is pending source screenshots. Prepare six distinct game
+## Ten-image engineering pilot
+
+Issue #22 now uses the ten user-selected screenshots pinned by filename, SHA-256,
+and source dimensions in `pilot10_dataset.json`. Their game provenance is not
+known, so this is a cross-aspect, cross-scene engineering pilot rather than a
+held-out game study. All ten remain in the denominator. Save first runs and
+every subsequent code revision and rerun separately; never replace failed
+outputs. The default automatic path uses aspect-preserving SAM preprocessing,
+the DA3 output viewport and its camera intrinsics, and a scene extent inferred
+from visible support and subject depth. Any resource truncation is recorded in
+`scene.json` and unknown cells remain non-traversable. No category-size prior
+or vehicle-specific selection is enabled.
+
+For each run, inspect the original screenshot, selected mask and candidates,
+support and static geometry, first proxy frame, nearby-view geometry, contacts,
+trajectory, and proxy video. Put a manual `subject_runs_y_x0_x1` annotation
+and five Boolean review decisions in a scoring-only reviews JSON; the pipeline
+never reads this file. Run:
+
+```sh
+python experiments/skeleton/pilot10.py \
+  experiments/skeleton/pilot10_dataset.json IMAGE_DIR RUNS_DIR REVIEWS.json PILOT_SCORE.json
+```
+
+The score requires a terminal result or explicit failure diagnostic for all
+ten images and at least eight completed runs with all five manual quality
+decisions true and an independent subject annotation. It reports detection
+and render IoU, contact diagnostics, and stage/total wall time. Time has no
+pass threshold in this pilot. The stronger unseen-game and non-vehicle study
+is tracked separately in #29.
+
+## Deferred held-out protocol
+
+The following `evaluation.py` protocol remains available for a future study;
+it is not the acceptance gate for #22. Prepare six distinct game
 IDs: three development and three holdout, with at least five different eligible
 third-person scenes per game and varied dominant subject shapes. Eligibility
 requires a visible main support and one dominant controlled subject; decide

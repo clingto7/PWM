@@ -97,7 +97,8 @@ def render(root, replay=False, output=None, yaw_deg=0):
     view=np.eye(4,dtype=np.float32);view[:3,:3]=np.stack([right,-up,forward])
     k=np.asarray(scene['camera']['intrinsics'],dtype=np.float32)
     view_gpu=to_gpu(view)[None];k_gpu=to_gpu(k)[None]
-    width,height=504,280
+    from artifacts import camera_size
+    width,height=camera_size(scene)
     base=output if output is not None else (root/'gaussian_replay' if replay else root)
     if output is not None: base.mkdir(parents=True, exist_ok=False)
     if replay: base.mkdir(exist_ok=False)

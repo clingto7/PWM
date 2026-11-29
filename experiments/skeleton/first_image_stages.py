@@ -6,7 +6,7 @@ import time
 
 import numpy as np
 
-from artifacts import SceneArtifacts
+from artifacts import SceneArtifacts, camera_size
 from physics import BulletRasterSession
 from raster import RasterRenderer
 from PIL import Image
@@ -69,7 +69,8 @@ def render_saved_scene_gpu(out, args, scene, car, target, rows):
     params={'seconds':args.seconds,'video_fps':30,'radius_m':args.radius}
     details=render_saved(out,out,params)
     frames=int(args.seconds*30)
-    encode_saved_pngs(out,args.radius,frames)
+    width,height=camera_size(scene)
+    encode_saved_pngs(out,args.radius,frames,width,height)
     first_ids=np.asarray(Image.open(out/'instance_id/0000.png'))
     evidence,actual_bbox=projection_record(out,car,target,first_ids)
     return {'raster_frame_times':details['frame_times_s'],
@@ -82,7 +83,7 @@ def render_saved_scene(out, args, scene, car, target, rows):
     k = np.asarray(scene['camera']['intrinsics'])
     camera_forward = scene['camera']['forward']
     camera_up = scene['camera']['up']
-    h, w = 280, 504
+    w,h = camera_size(scene)
     render_start = time.perf_counter()
     near,far=.1,max(100,args.radius*4)
     fx,fy,cx0,cy0=float(k[0,0]),float(k[1,1]),float(k[0,2]),float(k[1,2])

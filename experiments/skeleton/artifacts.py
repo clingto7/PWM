@@ -9,6 +9,15 @@ import hashlib
 from pathlib import Path
 
 
+def camera_size(scene):
+    """Return the saved camera viewport, with a fallback for legacy runs."""
+    size = scene['camera'].get('image_size_wh', [504, 280])
+    if (not isinstance(size, (list, tuple)) or len(size) != 2 or
+            any(not isinstance(value, int) or value <= 0 for value in size)):
+        raise ValueError('invalid scene camera image_size_wh')
+    return tuple(size)
+
+
 def artifact_hashes(paths):
     """Snapshot the exact bytes handed to physics and rendering."""
     return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}

@@ -32,20 +32,45 @@ def reconstruct(inputs, args, out, start):
     depth = d['depth'][0]
     k = d['intrinsics'][0]
     h, w = depth.shape
-    if (h, w) != (280, 504):
-        raise ValueError('expected DA3 504x280 metric depth')
+    if h < 2 or w < 2 or k.shape != (3, 3) or not np.isfinite(k).all():
+        raise ValueError('invalid DA3 depth viewport or camera intrinsics')
     car = np.asarray(Image.open(inputs['sam_car']).convert('L').resize((w, h), Image.Resampling.NEAREST)) > 127
     ys, xs = np.indices(depth.shape)
     # Camera coordinates: x right, y away, z up; DA3 optical y points down.
     xx = (xs - k[0, 2]) / k[0, 0] * depth
     yy = depth
     zz = -(ys - k[1, 2]) / k[1, 1] * depth
-    eligible = ~car & np.isfinite(depth) & (depth > 2) & (depth < args.radius)
+    adaptive_extent = getattr(args, 'adaptive_extent', False)
+    minimum_depth = 0 if adaptive_extent else 2
+    eligible = ~car & np.isfinite(depth) & (depth > minimum_depth) & (depth < args.radius)
     support_started = time.perf_counter()
     coeff, road, residual = select_support_plane(
         xx, yy, zz, eligible, car, args.ground_inlier)
     support_fit_seconds = time.perf_counter()-support_started
     a, b, c = map(float, coeff)
+    extent_info = {'method': 'fixed legacy sector'}
+    if adaptive_extent:
+        radial = np.hypot(xx[road], yy[road])
+        support_extent = float(np.quantile(radial, .90))
+        subject_depths = depth[car & np.isfinite(depth) & (depth > 0)]
+        if not subject_depths.size:
+            raise ValueError('controlled subject has no valid metric depth')
+        subject_depth = float(np.median(subject_depths))
+        desired_radius = max(support_extent, subject_depth * 1.5)
+        resource_limit = float(args.radius)
+        args.radius = min(resource_limit, max(2 * args.cell, desired_radius))
+        args.cell = max(args.cell, 2 * args.radius / 160)
+        args.near_depth = min(args.radius, float(np.quantile(yy[road], .80)))
+        args.angle = min(179.0, 2 * math.degrees(math.atan2(max(k[0, 2], w-k[0, 2]), k[0, 0])))
+        extent_info = {'method': 'visible support 90th percentile and subject depth',
+                       'observed_support_extent_m': support_extent,
+                       'subject_median_depth_m': subject_depth,
+                       'desired_radius_m': desired_radius,
+                       'resource_radius_limit_m': resource_limit,
+                       'resource_truncated': desired_radius > resource_limit,
+                       'camera_sector_angle_deg': args.angle,
+                       'far_region': 'unknown outside measured support',
+                       'max_grid_cells_per_side': 161}
     pitch = math.degrees(math.atan(b))
     # At the camera x=y=z=0, the fitted plane is c below the camera.
     height = abs(c) / math.sqrt(1 + a*a + b*b)
@@ -117,7 +142,7 @@ def reconstruct(inputs, args, out, start):
             vertices[j*n+i][2] = float(grid_z[j,i])
     # The road-only heightmap cannot see roadside surfaces. Back-project all
     # non-car DA3 pixels in the trusted range and vote in world-grid cells.
-    surface = (~car) & np.isfinite(depth) & (depth > 2) & (depth <= args.radius)
+    surface = (~car) & np.isfinite(depth) & (depth > minimum_depth) & (depth <= args.radius)
     points = np.stack([xx[surface], yy[surface], zz[surface]], axis=1)
     ox, oy, oz = points @ right, points @ forward, points @ normal
     oi = np.rint((ox-origin_x)/args.cell).astype(int)
@@ -263,7 +288,7 @@ def reconstruct(inputs, args, out, start):
             mesh_vertices.extend([[x+dx*half,y+dy*half,z] for z in (bottom,top) for dy in (-1,1) for dx in (-1,1)])
             mesh_indices.extend(q+t for t in (0,2,1,1,2,3,4,5,6,5,7,6,0,1,4,1,5,4,2,6,3,3,6,7,0,4,2,2,4,6,1,3,5,3,7,5))
         obstacle_meshes.append((mesh_vertices,mesh_indices))
-    scene = {'camera': {'intrinsics': k.tolist(), 'position_m': [0,0,0], 'forward': camera_forward, 'up': camera_up, 'fixed': True}, 'ground': {'plane_z_ax_by_c': [a,b,c], 'flat_world_z_m': flat_z, 'height_m': height, 'pitch_deg': pitch, 'rms_m': residual, 'contact_fit':contact_fit, 'sample_count': int(road.sum()), 'cell_m': args.cell, 'grid_size': n, 'heightmap_method': {'near': 'metric DA3 support inlier back-projection, cell mean with isolated-spike median filter', 'far': 'unknown outside measured support', 'car': 'local interpolation only where neighboring support is measured', 'near_depth_m': args.near_depth, 'ground_inlier_m': args.ground_inlier, 'provenance_codes': {'unknown':0,'visible':1,'interpolated':2}, 'cell_counts': {'near_depth':int(np.count_nonzero(provenance==1)), 'interpolated':int(np.count_nonzero(provenance==2)), 'unknown':int(np.count_nonzero(provenance==0))}}}, 'sector': {'radius_m': args.radius, 'angle_deg': args.angle, 'invisible_wall': True}, 'car': {'image_bbox_xyxy': [x0,y0,x1,y1], 'excluded_image_pixels': int(car.sum()), 'footprint_filled_with_plane': True, 'ground_contact_ray': {'pixel_uv': [u_contact,y1], 'plane_intersection_depth_m': car_depth, 'world_xy_m': [anchor_x,anchor_y]}, 'mesh_fit': mesh_fit, 'initial_orientation_xyzw': car_orientation, 'collision_shape': 'convex hull of fitted Hunyuan mesh', 'box_fit': {'method': 'ground-edge anchor and projected bounding-box search', 'reference_bbox_xyxy': target, 'predicted_bbox_xyxy': best[5], 'predicted_bbox_iou': best[0], 'width_from_bbox_at_ground_depth_m': projected_width, 'height_from_bbox_at_ground_depth_m': projected_height}, 'depth_m': car_depth, 'size_m': [width,length,box_h], 'volume_m3': mesh_volume, 'density_kg_m3': args.density, 'mass_kg': mass, 'initial_position_m': car_pos}, 'mesh': {'vertices': len(vertices), 'triangles': len(indices)//3}}
+    scene = {'camera': {'intrinsics': k.tolist(), 'image_size_wh': [w,h], 'position_m': [0,0,0], 'forward': camera_forward, 'up': camera_up, 'fixed': True}, 'ground': {'plane_z_ax_by_c': [a,b,c], 'flat_world_z_m': flat_z, 'height_m': height, 'pitch_deg': pitch, 'rms_m': residual, 'contact_fit':contact_fit, 'sample_count': int(road.sum()), 'cell_m': args.cell, 'grid_size': n, 'heightmap_method': {'near': 'metric DA3 support inlier back-projection, cell mean with isolated-spike median filter', 'far': 'unknown outside measured support', 'car': 'local interpolation only where neighboring support is measured', 'near_depth_m': args.near_depth, 'ground_inlier_m': args.ground_inlier, 'provenance_codes': {'unknown':0,'visible':1,'interpolated':2}, 'cell_counts': {'near_depth':int(np.count_nonzero(provenance==1)), 'interpolated':int(np.count_nonzero(provenance==2)), 'unknown':int(np.count_nonzero(provenance==0))}}}, 'sector': {'radius_m': args.radius, 'angle_deg': args.angle, 'invisible_wall': True, 'extent_evidence': extent_info}, 'car': {'image_bbox_xyxy': [x0,y0,x1,y1], 'excluded_image_pixels': int(car.sum()), 'footprint_filled_with_plane': True, 'ground_contact_ray': {'pixel_uv': [u_contact,y1], 'plane_intersection_depth_m': car_depth, 'world_xy_m': [anchor_x,anchor_y]}, 'mesh_fit': mesh_fit, 'initial_orientation_xyzw': car_orientation, 'collision_shape': 'convex hull of fitted Hunyuan mesh', 'box_fit': {'method': 'ground-edge anchor and projected bounding-box search', 'reference_bbox_xyxy': target, 'predicted_bbox_xyxy': best[5], 'predicted_bbox_iou': best[0], 'width_from_bbox_at_ground_depth_m': projected_width, 'height_from_bbox_at_ground_depth_m': projected_height}, 'depth_m': car_depth, 'size_m': [width,length,box_h], 'volume_m3': mesh_volume, 'density_kg_m3': args.density, 'mass_kg': mass, 'initial_position_m': car_pos}, 'mesh': {'vertices': len(vertices), 'triangles': len(indices)//3}}
     scene['geometry_diagnostics'] = {'original_view_ground_rms_m':residual, 'original_view_support_rms_m':float(np.sqrt(np.mean((zz[road]-(a*xx[road]+b*yy[road]+c))**2))), 'ground_inlier_pixels':int(road.sum()), 'measured_height_range_m':[float(np.min(grid_z[measured])) if measured.any() else None,float(np.max(grid_z[measured])) if measured.any() else None], 'static_candidate_count':len(components), 'uncertain_candidate_cells':uncertain_candidate_cells, 'static_collider_count':sum(c['collision_enabled'] for c in components)}
     scene['support_evidence'] = {'file':'heightmap.npz', 'codes':{'unknown':0,'visible':1,'interpolated':2}, 'visible_cells':int(np.count_nonzero(support_codes==1)), 'interpolated_cells':int(np.count_nonzero(support_codes==2)), 'unknown_cells':int(np.count_nonzero(support_codes==0)), 'traversable_cells':int(traversable.sum()), 'boundary':'edges of traversable cells'}
     scene['entities'] = [{'id': 1, 'role': 'support', 'motion': 'fixed', 'collider': 'heightmap.npz'},

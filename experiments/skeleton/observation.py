@@ -65,6 +65,39 @@ def depth_live(image, destination, weights):
             'timing_s': {'load': load_seconds, 'inference': inference_seconds}}
 
 
+def letterbox(image, side=1024):
+    """Preserve source aspect ratio for square SAM input and retain its mapping."""
+    from PIL import Image
+    width, height = image.size
+    scale = side / max(width, height)
+    resized_w = max(1, round(width * scale))
+    resized_h = max(1, round(height * scale))
+    left = (side - resized_w) // 2
+    top = (side - resized_h) // 2
+    canvas = Image.new('RGB', (side, side), (123, 116, 103))
+    canvas.paste(image.resize((resized_w, resized_h), Image.Resampling.BILINEAR),
+                 (left, top))
+    return canvas, (width, height, resized_w, resized_h, left, top)
+
+
+def align_sam_mask(mask, size, transform=None):
+    """Map a SAM mask to source or depth pixels without changing its aspect."""
+    import numpy as np
+    from PIL import Image
+    image = Image.fromarray(np.asarray(mask, dtype=np.uint8) * 255)
+    if transform is not None:
+        source_w, source_h, resized_w, resized_h, left, top = map(int, transform)
+        if min(source_w, source_h, resized_w, resized_h) <= 0:
+            raise ValueError('invalid SAM image transform')
+        scale_x = image.width / 1024
+        scale_y = image.height / 1024
+        box = (round(left * scale_x), round(top * scale_y),
+               round((left + resized_w) * scale_x),
+               round((top + resized_h) * scale_y))
+        image = image.crop(box)
+    return np.asarray(image.resize(size, Image.Resampling.NEAREST)) > 127
+
+
 def segmentation_live(image_path, destination, weights):
     if not weights or not (weights/'model.safetensors').is_file():
         raise ValueError('SAM 2.1 Large local weights required; no model download is permitted')
@@ -74,12 +107,16 @@ def segmentation_live(image_path, destination, weights):
     from transformers import Sam2Model
     image = Image.open(image_path).convert('RGB')
     width, height = image.size
-    rgb = np.asarray(image.resize((1024, 1024), Image.Resampling.BILINEAR), dtype=np.float32)/255
+    processed, transform = letterbox(image)
+    rgb = np.asarray(processed, dtype=np.float32)/255
     rgb = (rgb-np.array([.485,.456,.406]))/np.array([.229,.224,.225])
     pixels = torch.from_numpy(rgb.transpose(2,0,1).copy()).float()[None].cuda()
     points = np.array([(x*width,y*height) for y in np.linspace(.04,.96,9)
                        for x in np.linspace(.04,.96,16)], dtype=np.float32)
-    prompts = torch.from_numpy(points*np.array([1024/width,1024/height], dtype=np.float32)).cuda()[None,:,None]
+    _, _, resized_w, resized_h, left, top = transform
+    prompt_xy = points*np.array([resized_w/width,resized_h/height], dtype=np.float32)
+    prompt_xy += np.array([left,top],dtype=np.float32)
+    prompts = torch.from_numpy(prompt_xy).cuda()[None,:,None]
     load_started = time.perf_counter()
     model = Sam2Model.from_pretrained(weights, local_files_only=True).cuda().eval()
     torch.cuda.synchronize()
@@ -102,9 +139,10 @@ def segmentation_live(image_path, destination, weights):
         if all((mask & masks[prior]).sum() / max(1,(mask | masks[prior]).sum()) < .8 for prior in selected):
             selected.append(int(idx))
     np.savez_compressed(destination/'sam2_masks.npz', masks_256=masks, points_xy=points,
-                        scores=scores, selected=np.array(selected, dtype=int))
+                        scores=scores, selected=np.array(selected, dtype=int),
+                        image_transform=np.asarray(transform, dtype=np.int32))
     return {'model':'facebook/sam2.1-hiera-large', 'weight_sha256':digest(weights/'model.safetensors'),
-            'method':'uniform 16x9 point prompts; best IoU mask; IoU deduplication',
+            'method':'aspect-preserving letterbox; uniform 16x9 point prompts; best IoU mask; IoU deduplication',
             'timing_s': {'load': load_seconds, 'inference': inference_seconds}}
 
 
@@ -114,10 +152,16 @@ def select_subject(masks_path, depth_path, image_path, output):
     with np.load(masks_path) as data:
         masks, points, scores = data['masks_256'], data['points_xy'], data['scores']
         indices = data['selected'] if 'selected' in data else np.arange(len(masks))
+        transform = data['image_transform'] if 'image_transform' in data else None
     with np.load(depth_path) as prediction:
         depth = np.asarray(prediction['depth'][0], dtype=np.float32)
-    depth = np.asarray(Image.fromarray(depth).resize((masks.shape[2], masks.shape[1]),
-                       Image.Resampling.BILINEAR))
+    if depth.ndim != 2:
+        raise ValueError('DA3 depth must be one image plane')
+    width, height = Image.open(image_path).size
+    if transform is not None and tuple(map(int, transform[:2])) != (width, height):
+        raise ValueError('SAM transform belongs to a different image size')
+    aligned_masks = np.stack([align_sam_mask(mask, depth.shape[::-1], transform)
+                              for mask in masks])
     valid = np.isfinite(depth) & (depth > 0)
     if not valid.any():
         raise ValueError('DA3 has no valid depth for subject selection')
@@ -126,11 +170,10 @@ def select_subject(masks_path, depth_path, image_path, output):
     if far-near < 1e-6:
         near, far = float(depth[valid].min()), float(depth[valid].max())
     spread = max(float(far-near), 1e-6)
-    width, height = Image.open(image_path).size
     candidates = []
     for idx in indices:
         idx = int(idx)
-        mask = masks[idx].astype(bool)
+        mask = aligned_masks[idx]
         ys,xs = np.nonzero(mask)
         if not len(xs) or (mask & valid).sum() < 20:
             continue
@@ -154,19 +197,19 @@ def select_subject(masks_path, depth_path, image_path, output):
                            'relative_depth':round(relative_depth,6), 'median_depth':median,
                            'depth_continuity':round(continuity,6), 'contour':round(contour,6),
                            'area_fraction':area,'centroid_xy_fraction':[cx,cy],
-                           'bbox_xyxy_256':[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)],
+                           'bbox_xyxy_depth':[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)],
                            'prompt_xy':points[idx].tolist()})
     candidates.sort(key=lambda value:value['score'], reverse=True)
     # SAM point prompts often return a whole instance and several nested parts.
     # A nested part is evidence for the same subject, not a competing subject.
     for candidate in candidates:
-        mask = masks[candidate['index']].astype(bool)
+        mask = aligned_masks[candidate['index']]
         for other in candidates:
             if other['index'] == candidate['index'] or other['area_fraction'] < 1.5*candidate['area_fraction']:
                 continue
             if other['score'] < candidate['score']-.15:
                 continue
-            parent = masks[other['index']].astype(bool)
+            parent = aligned_masks[other['index']]
             if (mask & parent).sum()/max(int(mask.sum()), 1) >= .95:
                 candidate['contained_by'] = other['index']
                 break
@@ -174,7 +217,7 @@ def select_subject(masks_path, depth_path, image_path, output):
     # Inspect only the short list. The adjacent strip below the lower silhouette
     # is a cheap local support cue, not a full support-plane reconstruction.
     for candidate in distinct[:3]:
-        mask = masks[candidate['index']].astype(bool)
+        mask = aligned_masks[candidate['index']]
         support = []
         for x in np.flatnonzero(mask.any(axis=0)):
             bottom = int(np.flatnonzero(mask[:, x])[-1])
@@ -204,15 +247,21 @@ def select_subject(masks_path, depth_path, image_path, output):
         reason = 'foreground occluder conflicts with support/contact evidence'
     if reason:
         write(output/'selection.json', {'candidates':candidates,'selected_index':None,
+                                        'source_image_size_wh':[width,height],
+                                        'depth_image_size_wh':[depth.shape[1],depth.shape[0]],
+                                        'sam_image_transform':transform.tolist() if transform is not None else None,
                                         'reason':reason, 'method':'relative DA3 depth, contour, continuity, local contact'})
         raise ValueError(reason+'; inspect selection.json')
     index = eligible[0]['index']
-    selected = Image.fromarray(np.uint8(masks[index])*255).resize((width,height),Image.Resampling.NEAREST)
+    selected = Image.fromarray(np.uint8(align_sam_mask(masks[index], (width,height), transform))*255)
     selected.save(output/'raw_selected_mask.png')
     from subject_mesh import isolate_selected_mask
     cleaned, cleanup = isolate_selected_mask(selected)
     cleaned.save(output/'inputs/car_mask.png')
     write(output/'selection.json', {'candidates':candidates,'selected_index':index,
+                                    'source_image_size_wh':[width,height],
+                                    'depth_image_size_wh':[depth.shape[1],depth.shape[0]],
+                                    'sam_image_transform':transform.tolist() if transform is not None else None,
                                     'score_margin':eligible[0]['final_score']-(eligible[1]['final_score'] if len(eligible)>1 else 0),
                                     'cleanup':cleanup,
                                     'reason':'strongest supported candidate',
@@ -246,8 +295,14 @@ def build(args):
         has_camera=(intrinsic is not None and intrinsic.shape==(1,3,3) and
                     np.isfinite(intrinsic).all() and intrinsic[0,0,0]>0 and intrinsic[0,1,1]>0)
         valid_depth=depth.ndim==3 and depth.shape[0]==1 and np.isfinite(depth).all() and (depth>0).any()
+    from PIL import Image
+    source_w, source_h = Image.open(image).size
+    depth_h, depth_w = depth.shape[-2:] if depth.ndim == 3 else (0, 0)
     capability={'scale':'metric_m' if metadata.get('is_metric') is True else 'relative',
                 'camera_intrinsics':bool(has_camera),'positive_finite_depth':bool(valid_depth),
+                'source_image_size_wh':[source_w,source_h],
+                'depth_image_size_wh':[depth_w,depth_h],
+                'source_to_depth_xy':[[depth_w/source_w,0,0],[0,depth_h/source_h,0],[0,0,1]],
                 'model':metadata.get('model'),'weight_sha256':metadata.get('weight_sha256')}
     write(out/'depth_capability.json',capability)
     if capability['scale']!='metric_m' or not has_camera or not valid_depth:

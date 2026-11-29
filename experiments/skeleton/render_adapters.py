@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from stage_contracts import digest
+from artifacts import camera_size
 
 UPSTREAM = ('scene.json', 'heightmap.npz', 'obstacles.npz',
             'fitted_car.obj', 'car_collision_hull.obj', 'trajectory.json')
@@ -41,6 +42,8 @@ def render(root, out, renderer, nearby_deg, gsplat_cache_dir=None):
             if expected.get(name) != before[name]:
                 raise ValueError(f'upstream hash mismatch: {name}')
         parameters = run['parameters']
+        scene = json.loads((root/'scene.json').read_text())
+        width, height = camera_size(scene)
         seconds = float(parameters['seconds'])
         fps = int(parameters['video_fps'])
         if fps != 30 or not math.isfinite(seconds) or seconds <= 0:
@@ -71,7 +74,7 @@ def render(root, out, renderer, nearby_deg, gsplat_cache_dir=None):
             import numpy as np
             video = view_out/'proxy.mp4'
             encoder = subprocess.Popen(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
-                '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '504x280', '-r', str(fps),
+                '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{width}x{height}', '-r', str(fps),
                 '-i', '-', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(video)],
                 stdin=subprocess.PIPE, stderr=subprocess.PIPE)
             for frame in range(frames):

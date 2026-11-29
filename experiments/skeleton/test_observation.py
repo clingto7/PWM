@@ -10,6 +10,30 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = Path(__file__).with_name('observation.py')
 
 
+class AspectMappingTest(unittest.TestCase):
+    def test_letterboxed_mask_maps_back_to_source_without_stretch(self):
+        import numpy as np
+        from PIL import Image
+        sys.path.insert(0, str(CLI.parent))
+        from observation import align_sam_mask, letterbox
+
+        for width, height in ((200, 100), (1232, 1150)):
+            _, transform = letterbox(Image.new('RGB', (width, height)))
+            _, _, resized_w, resized_h, left, top = transform
+            mask = np.zeros((256, 256), dtype=np.uint8)
+            x0 = round((left + resized_w * .25) / 4)
+            x1 = round((left + resized_w * .75) / 4)
+            y0 = round((top + resized_h * .25) / 4)
+            y1 = round((top + resized_h * .75) / 4)
+            mask[y0:y1, x0:x1] = 1
+            restored = align_sam_mask(mask, (width, height), transform)
+            ys, xs = np.nonzero(restored)
+            self.assertLess(abs(xs.min() / width - .25), .02)
+            self.assertLess(abs((xs.max() + 1) / width - .75), .02)
+            self.assertLess(abs(ys.min() / height - .25), .02)
+            self.assertLess(abs((ys.max() + 1) / height - .75), .02)
+
+
 class ObservationCliTest(unittest.TestCase):
     def test_saved_depth_selects_small_upper_subject_and_records_contact(self):
         import numpy as np

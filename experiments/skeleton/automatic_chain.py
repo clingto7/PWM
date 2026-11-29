@@ -97,6 +97,10 @@ def run(image, config, output, resume_observation=None, resume_scene=None, resum
             command = [Path(__file__).with_name('first_image_pipeline.py'), destination/'run',
                        '--bundle', destination/'observation', '--resume-scene', source,
                        '--seconds', data.get('seconds', 5)]
+            saved_parameters = json.loads((source/'run.json').read_text())['parameters']
+            for flag, key in (('--radius','radius_m'),('--angle','angle_deg'),('--cell','cell_m'),
+                              ('--near-depth','near_depth_m')):
+                command.extend([flag, saved_parameters[key]])
             if data.get('renderer') == 'gpu_raster':
                 command.extend(['--main-renderer', 'gpu_raster'])
         else:

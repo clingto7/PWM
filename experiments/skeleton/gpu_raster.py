@@ -45,7 +45,7 @@ def render_saved(root, output, params, yaw_deg=0):
     import nvdiffrast.torch as dr
     from PIL import Image
     from scipy.spatial.transform import Rotation
-    from artifacts import SceneArtifacts
+    from artifacts import SceneArtifacts, camera_size
 
     if not torch.cuda.is_available():
         raise RuntimeError('gpu_raster requires CUDA')
@@ -56,7 +56,7 @@ def render_saved(root, output, params, yaw_deg=0):
     static, car, triangles, entities = geometry_arrays(root, geometry)
     rows = json.loads((root/'trajectory.json').read_text())
     frames = int(float(params['seconds']) * int(params['video_fps']))
-    width, height = 504, 280
+    width, height = camera_size(geometry.scene)
     near, far = .1, max(100.0, float(params['radius_m'])*4)
     camera = geometry.scene['camera']
     forward = np.asarray(camera['forward'], dtype=np.float32)

@@ -50,7 +50,8 @@ def raster_source(root):
     artifacts = SceneArtifacts(root)
     scene = artifacts.load().scene
     params = json.loads((root/'run.json').read_text())['parameters']
-    radius = params['radius_m']; width, height = 504, 280
+    from artifacts import camera_size
+    radius = params['radius_m']; width, height = camera_size(scene)
     near, far = .1, max(100, radius*4)
     k = scene['camera']['intrinsics']
     fx, fy, cx, cy = k[0][0], k[1][1], k[0][2], k[1][2]

@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from artifacts import SceneArtifacts
+from artifacts import SceneArtifacts, camera_size
 from physics import BulletRasterSession
 from raster import RasterRenderer
 
@@ -21,7 +21,7 @@ def render_saved(root, output, params=None, yaw_deg=0):
     args=SimpleNamespace(radius=params['radius_m'],friction=params['friction'],
         obstacles_render_only=params['obstacles_render_only'])
     camera=scene.scene['camera'];k=camera['intrinsics']
-    width,height=504,280
+    width,height=camera_size(scene.scene)
     near,far=.1,max(100,args.radius*4)
     fx,fy,cx,cy=k[0][0],k[1][1],k[0][2],k[1][2]
     projection=[2*fx/width,0,0,0,0,2*fy/height,0,0,

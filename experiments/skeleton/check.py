@@ -296,7 +296,8 @@ def check(root):
                 case_checks['analytical_flight']='未设' if '未设' in analytic_gates else all(analytic_gates)
                 forward=scene['camera']['forward'];up=scene['camera']['up']
                 right=[forward[1]*up[2]-forward[2]*up[1],forward[2]*up[0]-forward[0]*up[2],forward[0]*up[1]-forward[1]*up[0]]
-                k=scene['camera']['intrinsics'];width_px=504;height_px=280
+                from artifacts import camera_size
+                k=scene['camera']['intrinsics'];width_px,height_px=camera_size(scene)
                 def visible(row):
                     for dx in (-box['size_m'][0]/2,box['size_m'][0]/2):
                         for dy in (-box['size_m'][1]/2,box['size_m'][1]/2):

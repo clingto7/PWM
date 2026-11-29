@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "scope": "selected third-person vehicle scenes; no game provenance",
+  "eligible_count": 10,
+  "scenes": [
+    {
+      "id": "220",
+      "filename": "微信图片_20261129124332_220_100.png",
+      "sha256": "c6dcea7e29291f7948f762cf950d6a5c5b62d436b995e4d4f6c9707ff0e27d78",
+      "size_wh": [
+        1858,
+        1550
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "221",
+      "filename": "微信图片_20261129124617_221_100.png",
+      "sha256": "aa9fe76d5554d709bd70c3b39f6b84bf91304a94d7d60be63994657c55aaa462",
+      "size_wh": [
+        1232,
+        1150
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "222",
+      "filename": "微信图片_20261129124642_222_100.png",
+      "sha256": "df368c62efbc35cfcc7f0ea520871e9f911dc8f888273efc9c342d9461c109f2",
+      "size_wh": [
+        2142,
+        1182
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "223",
+      "filename": "微信图片_20261129124658_223_100.png",
+      "sha256": "906cf5882e3a8478041c23702e2ce8a253d4b29afe23ebbe3e5eb7b1c70df179",
+      "size_wh": [
+        2134,
+        1178
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "225",
+      "filename": "微信图片_20261129124753_225_100.png",
+      "sha256": "19ede817e8045efd73c3b3c4bd91463f8a357a078035786653130503a3a0b025",
+      "size_wh": [
+        2156,
+        1088
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "226",
+      "filename": "微信图片_20261129124955_226_100.png",
+      "sha256": "9468742fab1a57eb0432ce83ff1dce478fc470d63f2c7d8376ad7b8aedfe56e7",
+      "size_wh": [
+        1512,
+        718
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "227",
+      "filename": "微信图片_20261129125019_227_100.png",
+      "sha256": "6c7fa4db2eccf37f4a1181e016de3328eacb1dd8114d6f72a86c4ab9617b8ded",
+      "size_wh": [
+        1734,
+        798
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "228",
+      "filename": "微信图片_20261129125046_228_100.png",
+      "sha256": "f1de4beb0dc9866f9f51a676c0ea0e451c0e2505f9d086ff06c24d17eba28e28",
+      "size_wh": [
+        1598,
+        888
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "229",
+      "filename": "微信图片_20261129131003_229_100.png",
+      "sha256": "d772cb294bca270c858d8af9d123d025400a9eb687430218d48959d06f69ee1c",
+      "size_wh": [
+        1552,
+        802
+      ],
+      "subject_type_for_scoring": "vehicle"
+    },
+    {
+      "id": "230",
+      "filename": "微信图片_20261129131054_230_100.png",
+      "sha256": "997dcf6cf11848949ec47279452ea0639dc049454a45b206052290092b7b94a6",
+      "size_wh": [
+        1574,
+        828
+      ],
+      "subject_type_for_scoring": "vehicle"
+    }
+  ]
+}

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
-from live_session import LiveSession, hashes, save_raster, encode_proxy_video
+from live_session import LiveSession, GpuLiveSource, hashes, save_raster, encode_proxy_video
 from physics import BulletRasterSession
 import numpy as np
 from PIL import Image
@@ -58,6 +58,40 @@ class FakeSource:
 
 
 class LiveSessionTest(unittest.TestCase):
+    def test_cuda_frame_keeps_model_tensor_and_writes_matching_review_frames(self):
+        class DeviceArray:
+            def __init__(self, value): self.value = value
+            def detach(self): return self
+            def cpu(self): return self
+            def numpy(self): return self.value
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ids = np.array([[0, 1], [2, 3]], dtype=np.int32)
+            rgb = np.array([[[0, 0, 0], [145, 151, 142]],
+                            [[244, 153, 55], [58, 166, 105]]], dtype=np.uint8)
+            frame = {'depth': DeviceArray(np.full((2, 2), 2.0)),
+                     'instance_id': DeviceArray(ids), 'rgb': DeviceArray(rgb)}
+            paths = save_raster(frame, Path(tmp)/'0000')
+            self.assertIsInstance(frame['rgb'], DeviceArray)
+            np.testing.assert_array_equal(np.asarray(Image.open(Path(tmp)/paths['depth'])),
+                                          np.array([[0, 2000], [2000, 2000]], dtype=np.uint16))
+            np.testing.assert_array_equal(np.asarray(Image.open(Path(tmp)/paths['instance_id'])), ids)
+            np.testing.assert_array_equal(np.asarray(Image.open(Path(tmp)/paths['proxy_rgb'])), rgb)
+
+    def test_gpu_source_reuses_physics_state_and_releases_renderer_on_exit(self):
+        import types
+        source = FakeSource()
+        renderer = types.SimpleNamespace()
+        with patch.dict(sys.modules, {'gpu_raster': types.SimpleNamespace(CudaRasterScene=lambda *_: renderer)}), \
+             patch.dict(sys.modules, {'torch': types.SimpleNamespace(
+                 uint8='uint8', tensor=lambda *a, **k: 'palette')}):
+            with GpuLiveSource(source, Path('/unused'), 27) as gpu:
+                state, _ = gpu.advance([1, 0, 0], 8)
+                self.assertEqual(gpu.state(), state)
+                self.assertIs(gpu.renderer, renderer)
+            self.assertIsNone(gpu.renderer)
+        self.assertEqual(source.steps, 8)
+
     def test_rgb_proxy_video_is_visible_and_semantic_frames_remain_exact(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

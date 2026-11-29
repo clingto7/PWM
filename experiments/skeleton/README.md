@@ -396,4 +396,22 @@ contact and frame in order. `contacts.json`, `session.json` and `timings.json`
 provide offline comparison and reproducibility evidence. The latter separates
 initialization, waiting, physics, raster and writing, with min, median, p95 and
 max rather than an FPS threshold. Optional `proxy.mp4` assembles the saved
-instance-ID frames after the session closes and records its writing time.
+class-color RGB preview frames after the session closes and records its writing time.
+
+The live session also accepts `--renderer gpu_raster`. This keeps the saved
+scene's triangles on CUDA, advances the same Bullet physics state, and renders
+the current pose through nvdiffrast. Each step returns CUDA depth, instance-ID
+and class-color RGB tensors to in-process consumers; the review PNGs and MP4
+are still written. The renderer requires CUDA and nvdiffrast in the selected
+environment. The integrated original-image chain accepts
+`--live-renderer gpu_raster` and records the choice for replay.
+
+To prepare a controlled EdenLive 5B prompt comparison from a completed proxy
+video, run `edenlive_trial.py PROXY.mp4 INPUT.jpg EMPTY_TRIAL_DIR`. It writes two
+recording-manifest rows with byte-identical proxy videos and first frames:
+`empty` uses an empty static prompt, and `scene_description` uses a fixed
+description of the red-car road image. `trial.json` records input hashes and
+the exact text. The official EdenLive inference CLI consumes `manifest.csv`;
+this helper does not run the model. The empty string is still UMT5-encoded,
+not a zero text embedding. Preserve the generated output, inference config,
+model revision, seed, decoded frame count and timing beside this trial record.

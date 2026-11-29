@@ -75,18 +75,19 @@ def score(dataset, images, runs, reviews):
             failure = chain.get('failure', {})
             if chain['status'] == 'failed' and not failure.get('reason'):
                 raise ValueError('failed run has no diagnostic reason')
-            row['technical_accounted'] = True
             row['chain_status'] = chain['status']
             row['failed_stage'] = failure.get('stage') if chain['status'] == 'failed' else None
             row['failure_reason'] = failure.get('reason') if chain['status'] == 'failed' else None
             row['metrics']['total_seconds'] = chain.get('timings_s', {}).get('total')
             row['metrics']['stage_seconds'] = chain.get('timings_s', {})
             if chain['status'] != 'complete':
+                row['technical_accounted'] = True
                 rows.append(row)
                 continue
             checked = chain_check(root)
             if checked.get('status') != 'complete':
                 raise ValueError('read-only chain check failed')
+            row['technical_accounted'] = True
             semantic = checked.get('semantic_check', {}).get('metrics', {})
             row['metrics']['contact_fit_rms_m'] = semantic.get('contact_fit_rms_m')
             row['metrics']['contact_penetration_m'] = semantic.get('max_penetration_m')

@@ -278,7 +278,7 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt):
             'condition_stride_frames': 4, 'spans': feed.spans, 'prompt': prompt,
             'first_frame_sha256': hashlib.sha256(first_frame.read_bytes()).hexdigest(),
             'elapsed_s': time.perf_counter() - started})
-    encode_proxy_video(output/'live')
+    encode_proxy_video(output/'live', fps=24)
     write_json(output/'result.json', {'schema': 1, 'model_output': 'model/final.mp4',
         'model_output_sha256': hashlib.sha256((output/'model'/'final.mp4').read_bytes()).hexdigest(),
         'proxy_review_video': 'live/proxy.mp4', 'chunks': recorder.events,

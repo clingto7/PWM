@@ -1,6 +1,8 @@
 """Online condition timing and KV-commit delivery without model weights."""
 
 import sys
+import subprocess
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -8,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from edenlive_online import OnlineProxyFeed, ObservableCacheBackend, validate_frame_count
+from live_session import encode_proxy_video
 
 
 class FakeRgb:
@@ -41,6 +44,20 @@ class FakeSession:
 
 
 class OnlineFeedTest(unittest.TestCase):
+    def test_review_video_uses_model_timeline_fps(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(4):
+                (root/f'{index:04d}').mkdir()
+                Image.new('RGB', (32, 32), (index * 25, 0, 0)).save(
+                    root/f'{index:04d}'/'proxy_rgb.png')
+            encode_proxy_video(root, fps=24)
+            rate = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams',
+                'v:0', '-show_entries', 'stream=r_frame_rate', '-of',
+                'default=noprint_wrappers=1:nokey=1', str(root/'proxy.mp4')], text=True)
+            self.assertEqual(rate.strip(), '24/1')
+
     def test_physics_advances_only_to_current_model_chunk(self):
         session = FakeSession()
         fake_torch = types.SimpleNamespace(is_tensor=lambda value: isinstance(value, FakeRgb),

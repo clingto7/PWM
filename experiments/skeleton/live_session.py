@@ -147,8 +147,10 @@ def save_raster(frame, destination):
             'proxy_rgb': str(destination.name+'/proxy_rgb.png')}
 
 
-def encode_proxy_video(output):
-    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-framerate', '30',
+def encode_proxy_video(output, fps=30):
+    if not isinstance(fps, int) or fps <= 0:
+        raise ValueError('proxy video FPS must be a positive integer')
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-framerate', str(fps),
         '-i', str(output/'%04d/proxy_rgb.png'), '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
         str(output/'proxy.mp4')], check=True)
 

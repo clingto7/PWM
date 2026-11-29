@@ -1,10 +1,28 @@
 """Saved scene support contract across reconstruction and physics adapters."""
 import unittest
 import numpy as np
-from scene_support import classify_support
+from scene_support import classify_support, fitted_footprint_cells
 
 
 class SupportContractTest(unittest.TestCase):
+    def test_fitted_footprint_reaches_occluded_body_end(self):
+        footprint = fitted_footprint_cells((12, 12), .5, -2.75,
+                                           (0.0, 2.0), (1.0, 3.0), 0.0)
+        self.assertTrue(footprint[1, 5])
+        self.assertTrue(footprint[7, 5])
+        self.assertFalse(footprint[0, 5])
+
+    def test_fitted_body_can_complete_support_behind_visible_edge(self):
+        observed = np.zeros((20, 40), bool)
+        observed[5, 17:24] = True
+        fitted = fitted_footprint_cells((20, 40), .5, -9.75,
+                                        (0.0, 4.5), (2.0, 4.6), 0.0)
+        codes, traversable, _ = classify_support(
+            observed, fitted, np.ones_like(observed),
+            np.full(observed.shape, 1.0), 1.0)
+        self.assertEqual(codes[4, 20], 2)
+        self.assertTrue(traversable[4, 20])
+
     def test_large_subject_footprint_has_no_interior_collision_hole(self):
         observed=np.zeros((15,15),bool)
         observed[2:13,2:13]=True

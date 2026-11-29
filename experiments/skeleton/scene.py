@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 from car_fit import fit
-from scene_support import classify_support, select_support_plane, static_components, regularize_support_heights, contact_support_fit
+from scene_support import classify_support, fitted_footprint_cells, select_support_plane, static_components, regularize_support_heights, contact_support_fit
 
 
 def write_json(path, value):
@@ -272,6 +272,34 @@ def reconstruct(inputs, args, out, start):
     width,length,box_h = mesh_fit['size_m']
     car_pos = mesh_fit['position_m']
     yaw = mesh_fit['yaw_rad']
+    fitted_footprint = fitted_footprint_cells((n,n), args.cell, origin_x,
+                                               car_pos[:2], (width,length), yaw) & sector_grid
+    prior_support = support_codes.copy()
+    completed_codes, completed_traversable, completed_z = classify_support(
+        prior_support == 1, car_grid | fitted_footprint, sector_grid, grid_z, flat_z)
+    old_interpolated = prior_support == 2
+    completed_codes[old_interpolated] = 2
+    completed_traversable[old_interpolated] = True
+    completed_z[old_interpolated] = grid_z[old_interpolated]
+    fitted_footprint_inferred = int(np.count_nonzero((prior_support == 0) &
+                                                    (completed_codes == 2) & fitted_footprint))
+    if fitted_footprint_inferred:
+        support_codes, traversable = completed_codes, completed_traversable
+        grid_z = regularize_support_heights(completed_z, support_codes > 0)
+        provenance = support_codes
+        valid_grid = traversable
+        for j in range(n):
+            for i in range(n):
+                vertices[j*n+i][2] = float(grid_z[j,i])
+        indices = []
+        for j in range(n-1):
+            for i in range(n-1):
+                q = j*n+i
+                if valid_grid[j:j+2,i:i+2].all():
+                    indices.extend([q,q+1,q+n,q+1,q+n+1,q+n])
+        write_started = time.perf_counter()
+        np.savez_compressed(out/'heightmap.npz', z_m=grid_z.astype(np.float32), ground_z_m=grid_z.astype(np.float32), surface_z_m=tops.astype(np.float32), ground_z_exact_m=grid_z, surface_z_exact_m=tops, valid=valid_grid.astype(np.uint8), provenance=provenance, surface_provenance=surface_provenance, surface_votes=votes, sector=sector_grid.astype(np.uint8), support_evidence=support_codes, traversable=traversable.astype(np.uint8))
+        write_seconds += time.perf_counter()-write_started
     car_orientation = [0.0, 0.0, math.sin(yaw/2), math.cos(yaw/2)]
     mesh_volume = float(fitted_mesh.volume)
     if not math.isfinite(mesh_volume) or mesh_volume <= 0:
@@ -290,7 +318,7 @@ def reconstruct(inputs, args, out, start):
         obstacle_meshes.append((mesh_vertices,mesh_indices))
     scene = {'camera': {'intrinsics': k.tolist(), 'image_size_wh': [w,h], 'position_m': [0,0,0], 'forward': camera_forward, 'up': camera_up, 'fixed': True}, 'ground': {'plane_z_ax_by_c': [a,b,c], 'flat_world_z_m': flat_z, 'height_m': height, 'pitch_deg': pitch, 'rms_m': residual, 'contact_fit':contact_fit, 'sample_count': int(road.sum()), 'cell_m': args.cell, 'grid_size': n, 'heightmap_method': {'near': 'metric DA3 support inlier back-projection, cell mean with isolated-spike median filter', 'far': 'unknown outside measured support', 'car': 'local interpolation only where neighboring support is measured', 'near_depth_m': args.near_depth, 'ground_inlier_m': args.ground_inlier, 'provenance_codes': {'unknown':0,'visible':1,'interpolated':2}, 'cell_counts': {'near_depth':int(np.count_nonzero(provenance==1)), 'interpolated':int(np.count_nonzero(provenance==2)), 'unknown':int(np.count_nonzero(provenance==0))}}}, 'sector': {'radius_m': args.radius, 'angle_deg': args.angle, 'invisible_wall': True, 'extent_evidence': extent_info}, 'car': {'image_bbox_xyxy': [x0,y0,x1,y1], 'excluded_image_pixels': int(car.sum()), 'footprint_filled_with_plane': True, 'ground_contact_ray': {'pixel_uv': [u_contact,y1], 'plane_intersection_depth_m': car_depth, 'world_xy_m': [anchor_x,anchor_y]}, 'mesh_fit': mesh_fit, 'initial_orientation_xyzw': car_orientation, 'collision_shape': 'convex hull of fitted Hunyuan mesh', 'box_fit': {'method': 'ground-edge anchor and projected bounding-box search', 'reference_bbox_xyxy': target, 'predicted_bbox_xyxy': best[5], 'predicted_bbox_iou': best[0], 'width_from_bbox_at_ground_depth_m': projected_width, 'height_from_bbox_at_ground_depth_m': projected_height}, 'depth_m': car_depth, 'size_m': [width,length,box_h], 'volume_m3': mesh_volume, 'density_kg_m3': args.density, 'mass_kg': mass, 'initial_position_m': car_pos}, 'mesh': {'vertices': len(vertices), 'triangles': len(indices)//3}}
     scene['geometry_diagnostics'] = {'original_view_ground_rms_m':residual, 'original_view_support_rms_m':float(np.sqrt(np.mean((zz[road]-(a*xx[road]+b*yy[road]+c))**2))), 'ground_inlier_pixels':int(road.sum()), 'measured_height_range_m':[float(np.min(grid_z[measured])) if measured.any() else None,float(np.max(grid_z[measured])) if measured.any() else None], 'static_candidate_count':len(components), 'uncertain_candidate_cells':uncertain_candidate_cells, 'static_collider_count':sum(c['collision_enabled'] for c in components)}
-    scene['support_evidence'] = {'file':'heightmap.npz', 'codes':{'unknown':0,'visible':1,'interpolated':2}, 'visible_cells':int(np.count_nonzero(support_codes==1)), 'interpolated_cells':int(np.count_nonzero(support_codes==2)), 'unknown_cells':int(np.count_nonzero(support_codes==0)), 'traversable_cells':int(traversable.sum()), 'boundary':'edges of traversable cells'}
+    scene['support_evidence'] = {'file':'heightmap.npz', 'codes':{'unknown':0,'visible':1,'interpolated':2}, 'visible_cells':int(np.count_nonzero(support_codes==1)), 'interpolated_cells':int(np.count_nonzero(support_codes==2)), 'unknown_cells':int(np.count_nonzero(support_codes==0)), 'traversable_cells':int(traversable.sum()), 'fitted_footprint_inferred_cells': fitted_footprint_inferred, 'boundary':'edges of traversable cells'}
     scene['entities'] = [{'id': 1, 'role': 'support', 'motion': 'fixed', 'collider': 'heightmap.npz'},
                          {'id': 2, 'role': 'controlled_subject', 'motion': 'dynamic',
                           'collider': 'car_collision_hull.obj', 'visual_mesh': 'fitted_car.obj',

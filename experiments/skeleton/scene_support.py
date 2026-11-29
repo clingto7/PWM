@@ -2,6 +2,19 @@
 import numpy as np
 
 
+def fitted_footprint_cells(shape, cell_m, origin_x, position_xy, size_xy, yaw_rad):
+    """Cells under a fitted rigid body, including half a cell of grid margin."""
+    import math
+    y, x = np.indices(shape)
+    dx = origin_x + x * cell_m - position_xy[0]
+    dy = y * cell_m - position_xy[1]
+    cosine, sine = math.cos(yaw_rad), math.sin(yaw_rad)
+    local_x = cosine * dx + sine * dy
+    local_y = -sine * dx + cosine * dy
+    return ((np.abs(local_x) <= size_xy[0]/2 + cell_m/2) &
+            (np.abs(local_y) <= size_xy[1]/2 + cell_m/2))
+
+
 def classify_support(observed, occluded, possible, measured_z, plane_z):
     """Codes: 0 unknown, 1 measured, 2 locally interpolated behind subject."""
     observed=np.asarray(observed,dtype=bool) & possible

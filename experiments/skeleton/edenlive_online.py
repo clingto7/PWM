@@ -226,6 +226,9 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt):
         raise ValueError('online baseline requires chunk_causal, chunk_size=3, guidance_scale=1, pack_first_frame')
     if params.get('height') != 704 or params.get('width') != 1280 or params.get('fps') != 24:
         raise ValueError('online baseline requires 1280x704 at 24 FPS')
+    proxy_config = config['model'].get('proxy_dino', {})
+    if not proxy_config.get('enabled') or proxy_config.get('video_context_time_axis') != 'latent':
+        raise ValueError('online baseline requires latent-time Proxy-DINO conditioning')
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)
@@ -287,10 +290,13 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt):
             'first_frame_sha256': hashlib.sha256(first_frame.read_bytes()).hexdigest(),
             'elapsed_s': time.perf_counter() - started})
     encode_proxy_video(output/'live', fps=24)
+    config_path = Path(config['_source'])
     write_json(output/'result.json', {'schema': 1, 'model_output': 'model/final.mp4',
         'model_output_sha256': hashlib.sha256((output/'model'/'final.mp4').read_bytes()).hexdigest(),
         'proxy_review_video': 'live/proxy.mp4', 'chunks': recorder.events,
-        'timeline': 'timeline.json', 'scene': str(scene), 'config': str(config.get('_source', ''))})
+        'timeline': 'timeline.json', 'scene': str(scene), 'config': str(config_path),
+        'config_sha256': hashlib.sha256(config_path.read_bytes()).hexdigest(),
+        'effective_num_frames': frames})
     return output/'model'/'final.mp4'
 
 

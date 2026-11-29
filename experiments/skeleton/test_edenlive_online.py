@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from edenlive_online import OnlineProxyFeed, ObservableCacheBackend, validate_frame_count
+from edenlive_online import (OnlineProxyFeed, ObservableCacheBackend,
+                             mark_local_proxy_timeline, validate_frame_count)
 from live_session import encode_proxy_video
 
 
@@ -94,6 +95,13 @@ class OnlineFeedTest(unittest.TestCase):
 
 
 class CacheObservationTest(unittest.TestCase):
+    def test_chunk_features_keep_global_latent_origin(self):
+        data = types.SimpleNamespace(is_cuda=True, shape=(1, 1024, 3, 44, 80))
+        payload = types.SimpleNamespace(data=data, metadata={})
+        prepared = types.SimpleNamespace(require=lambda name: payload)
+        self.assertIs(mark_local_proxy_timeline(prepared, 6, 3), prepared)
+        self.assertEqual(payload.metadata['timeline_start'], 6)
+
     def test_chunk_emits_only_after_clean_kv_commit(self):
         order = []
         backend = types.SimpleNamespace(commit=lambda *args, **kwargs: order.append('commit'))

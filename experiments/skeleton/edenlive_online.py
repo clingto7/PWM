@@ -175,6 +175,16 @@ class ObservableCacheBackend:
         return result
 
 
+def mark_local_proxy_timeline(prepared, start, count):
+    control = prepared.require('proxy_dino')
+    if not control.data.is_cuda or int(control.data.shape[2]) != count:
+        raise RuntimeError('Proxy-DINO features left CUDA or lost a latent frame')
+    # The adapter's causal backend slices conditions using global latent frame
+    # offsets. Our payload holds only this chunk, so declare its local origin.
+    control.metadata['timeline_start'] = start
+    return prepared
+
+
 def load_model(config):
     import torch
     from edenlive.core.factory import build_model_adapter, build_runtime_plugins
@@ -247,10 +257,8 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt):
             proxy = feed.chunk(start, count)
             bundle = ConditionBundle(items={'video_context': ModalityPayload(
                 'video_context', proxy, metadata={'value_range': '-1,1', 'time_axis': 'latent'})})
-            prepared = model.prepare_dit_conditions(prompt_embeds, bundle, runtime)
-            control = prepared.require('proxy_dino').data
-            if not control.is_cuda or int(control.shape[2]) != count:
-                raise RuntimeError('Proxy-DINO features left CUDA or lost a latent frame')
+            prepared = mark_local_proxy_timeline(
+                model.prepare_dit_conditions(prompt_embeds, bundle, runtime), start, count)
             preview = output/'model'/'conditions'/f'{start:04d}.mp4'
             _save_video_array(proxy[0], preview, fps=6)
             feed.spans[-1]['condition_preview'] = str(preview.relative_to(output))

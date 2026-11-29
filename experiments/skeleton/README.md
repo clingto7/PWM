@@ -415,3 +415,6 @@ the exact text. The official EdenLive inference CLI consumes `manifest.csv`;
 this helper does not run the model. The empty string is still UMT5-encoded,
 not a zero text embedding. Preserve the generated output, inference config,
 model revision, seed, decoded frame count and timing beside this trial record.
+On the A800's current Torch/torchvision stack, launch the pinned vendor CLI
+through `edenlive_infer.py` with the same arguments; it registers the missing
+NMS operator schema in that process only when the import actually fails.

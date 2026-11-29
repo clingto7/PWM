@@ -190,9 +190,12 @@ def select_subject(masks_path, depth_path, image_path, output):
         perimeter = int((mask & ~interior).sum())
         contour = float(np.clip(4*np.sqrt(len(xs))/max(perimeter, 1), 0, 1))
         center = max(0., 1.-abs(cx-.5)*2.)
-        extent = float(np.clip(area/.02, 0, 1))
+        extent = float(np.clip(area/.10, 0, 1))
         quality = float(np.clip(scores[idx],0,1))
-        score = .52*relative_depth + .22*continuity + .13*contour + .08*quality + .03*center + .02*extent
+        # A complete, central instance should outrank its compact fragments.
+        # All cues are image-relative and independent of object category.
+        score = (.36*relative_depth + .18*continuity + .09*contour +
+                 .07*quality + .15*center + .15*extent)
         candidates.append({'index':idx,'score':round(score,6),'model_iou':quality,
                            'relative_depth':round(relative_depth,6), 'median_depth':median,
                            'depth_continuity':round(continuity,6), 'contour':round(contour,6),
@@ -214,9 +217,9 @@ def select_subject(masks_path, depth_path, image_path, output):
                 candidate['contained_by'] = other['index']
                 break
     distinct = [candidate for candidate in candidates if 'contained_by' not in candidate]
-    # Inspect only the short list. The adjacent strip below the lower silhouette
+    # Inspect the ranked shortlist. The adjacent strip below the lower silhouette
     # is a cheap local support cue, not a full support-plane reconstruction.
-    for candidate in distinct[:3]:
+    for candidate in distinct[:8]:
         mask = aligned_masks[candidate['index']]
         support = []
         for x in np.flatnonzero(mask.any(axis=0)):
@@ -233,8 +236,8 @@ def select_subject(masks_path, depth_path, image_path, output):
                                 'support_median_depth':support_depth,
                                 'relative_depth_gap':round(gap,6) if gap is not None else None,
                                 'gap_scale':'candidate_median_depth'}
-        candidate['final_score'] = round(candidate['score'] + (.12 if contact else 0), 6)
-    eligible = sorted((c for c in distinct[:3] if c['contact']['supported']),
+        candidate['final_score'] = round(candidate['score'] + (.03 if contact else 0), 6)
+    eligible = sorted((c for c in distinct[:8] if c['contact']['supported']),
                       key=lambda c:c['final_score'], reverse=True)
     reason = None
     if not eligible:

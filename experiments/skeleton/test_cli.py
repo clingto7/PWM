@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from gates import THRESHOLDS
 
 CHECK=Path(__file__).with_name('check.py')
 RUN=CHECK.with_name('run.py')
@@ -584,6 +585,7 @@ class CheckCliTest(unittest.TestCase):
                 (root/'run.json').write_text(json.dumps(rec))
                 return report['metrics']['impulse_cases'][name]
             expected_coast=1/9.81
+            coast_limit=THRESHOLDS['coast_distance_error_m']
             def bounce_after_impact(rows):
                 impact=next(i for i in range(2,len(rows)) if rows[i][9]-rows[i-1][9]>1)
                 for i in range(impact+1,min(impact+35,len(rows))):
@@ -592,14 +594,14 @@ class CheckCliTest(unittest.TestCase):
                 rows[min(impact+35,len(rows)-1)][2]=.5
             bounced=altered_case('ballistic',bounce_after_impact)
             self.assertTrue(bounced['checks']['analytical_flight'])
-            near=altered_case('coast',lambda rows:rows[-1].__setitem__(1,expected_coast+.019))
-            far=altered_case('coast',lambda rows:rows[-1].__setitem__(1,expected_coast+.021))
+            near=altered_case('coast',lambda rows:rows[-1].__setitem__(1,expected_coast+coast_limit-.001))
+            far=altered_case('coast',lambda rows:rows[-1].__setitem__(1,expected_coast+coast_limit+.001))
             self.assertTrue(near['checks']['analytical_distance'])
             self.assertFalse(far['checks']['analytical_distance'])
             uphill=altered_case('coast',lambda rows:(rows[-1].__setitem__(2,.509),
-                rows[-1].__setitem__(1,expected_coast-.009/.5-.019)))
+                rows[-1].__setitem__(1,expected_coast-.009/.5-coast_limit+.001)))
             uphill_far=altered_case('coast',lambda rows:(rows[-1].__setitem__(2,.509),
-                rows[-1].__setitem__(1,expected_coast-.009/.5-.021)))
+                rows[-1].__setitem__(1,expected_coast-.009/.5-coast_limit-.001)))
             self.assertTrue(uphill['checks']['analytical_distance'])
             self.assertFalse(uphill_far['checks']['analytical_distance'])
             self.assertAlmostEqual(uphill['metrics']['expected_distance_m'],expected_coast-.009/.5)

@@ -5,6 +5,26 @@ from scene_support import classify_support
 
 
 class SupportContractTest(unittest.TestCase):
+    def test_large_subject_footprint_has_no_interior_collision_hole(self):
+        observed=np.zeros((15,15),bool)
+        observed[2:13,2:13]=True
+        occluded=np.zeros((15,15),bool)
+        occluded[4:11,4:11]=True
+        observed[occluded]=False
+        codes,traversable,_=classify_support(observed,occluded,np.ones((15,15),bool),
+                                             np.full((15,15),2.0),2.0)
+        self.assertTrue(np.all(codes[occluded]==2))
+        self.assertTrue(np.all(traversable[occluded]))
+
+    def test_occlusion_without_visible_support_stays_unknown(self):
+        observed=np.zeros((9,9),bool)
+        occluded=np.zeros((9,9),bool)
+        occluded[3:6,3:6]=True
+        codes,traversable,_=classify_support(observed,occluded,np.ones((9,9),bool),
+                                             np.full((9,9),2.0),2.0)
+        self.assertFalse(np.any(codes[occluded]))
+        self.assertFalse(np.any(traversable[occluded]))
+
     def test_unknown_is_not_traversable_and_occlusion_is_distinct(self):
         observed=np.zeros((7,7),bool)
         observed[2:5,2:5]=True

@@ -9,12 +9,35 @@ def classify_support(observed, occluded, possible, measured_z, plane_z):
     z=np.asarray(measured_z,dtype=float).copy()
     codes=np.zeros(observed.shape,dtype=np.uint8)
     codes[observed]=1
-    # Complete only small holes bounded by nearby measured support.
-    for y,x in np.argwhere(occluded):
-        near=observed[max(0,y-2):y+3,max(0,x-2):x+3]
-        values=z[max(0,y-2):y+3,max(0,x-2):x+3][near]
-        if values.size >= 2:
-            z[y,x]=float(np.median(values))
+    # Complete a subject footprint as one region. A fixed two-cell search
+    # leaves a hole through the middle of large subjects and puts collision
+    # boundary walls inside the body. Require visible support along its edge;
+    # unsupported occlusions stay unknown.
+    seen=np.zeros_like(occluded)
+    height,width=occluded.shape
+    for start_y,start_x in np.argwhere(occluded):
+        if seen[start_y,start_x]:
+            continue
+        seen[start_y,start_x]=True
+        stack=[(int(start_y),int(start_x))]
+        component=[]
+        boundary=set()
+        while stack:
+            y,x=stack.pop()
+            component.append((y,x))
+            for ny,nx in ((y-1,x),(y+1,x),(y,x-1),(y,x+1)):
+                if not (0<=ny<height and 0<=nx<width):
+                    continue
+                if observed[ny,nx]:
+                    boundary.add((ny,nx))
+                elif occluded[ny,nx] and not seen[ny,nx]:
+                    seen[ny,nx]=True
+                    stack.append((ny,nx))
+        if len(boundary)<2 or len(boundary)<.1*len(component):
+            continue
+        estimate=float(np.median([z[y,x] for y,x in boundary]))
+        for y,x in component:
+            z[y,x]=estimate if np.isfinite(estimate) else plane_z
             codes[y,x]=2
     return codes,codes>0,z
 

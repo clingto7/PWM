@@ -61,7 +61,9 @@ class RendererBoundaryTest(unittest.TestCase):
         class Renderer:
             def __init__(self, *args): pass
             def render(self, *args): return None, [0.1]
-        stubs = {'artifacts': types.SimpleNamespace(SceneArtifacts=Artifacts),
+        stubs = {'artifacts': types.SimpleNamespace(
+                     SceneArtifacts=Artifacts,
+                     camera_size=lambda scene: tuple(scene['camera'].get('image_size_wh', (504, 280)))),
                  'physics': types.SimpleNamespace(BulletRasterSession=Source),
                  'raster': types.SimpleNamespace(RasterRenderer=Renderer)}
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, stubs):

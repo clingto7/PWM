@@ -22,8 +22,8 @@ def api_version():
 
 
 def contact_solver_parameters():
-    """Resolve mesh contacts within each 240 Hz recorded state."""
-    return {'fixedTimeStep': 1/240, 'numSubSteps': 8,
+    """Resolve mesh contacts at the recorded 240 Hz state rate."""
+    return {'fixedTimeStep': 1/240, 'numSubSteps': 1,
             'numSolverIterations': 100, 'useSplitImpulse': 1,
             'deterministicOverlappingPairs': 1, 'contactERP': 0.025}
 
@@ -95,8 +95,8 @@ class PyBulletSolver:
         car_pos=geometry.car_pos; car_orientation=geometry.car_orientation
         p.setGravity(0,0,-9.81)
         p.setTimeStep(1/240)
-        # Resolve the reconstructed mesh contact eight times per recorded
-        # state. Split impulse corrects overlap in position without injecting
+        # Resolve reconstructed mesh contact at each recorded state.
+        # Split impulse corrects overlap in position without injecting
         # the correction into the body's kinetic energy.
         parameters = contact_solver_parameters()
         if solver_parameters is not None:

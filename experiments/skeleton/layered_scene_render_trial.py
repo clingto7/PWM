@@ -6,7 +6,6 @@ and local layered OBJ assets; writes only PNG previews and JSON diagnostics.
 import argparse
 import json
 import math
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +13,7 @@ from PIL import Image
 import pybullet as p
 import trimesh
 
-from live_session import LiveSession
+from live_session import LiveSession, encode_proxy_video
 
 
 def load_ground_collision(heightmap_path, scene):
@@ -81,7 +80,7 @@ def render(scene, output, label, yaw_deg=0, advance_m=0):
         (np.asarray(segmentation).reshape(height,width)>=0).mean()),3)}
 
 
-def create_world(saved, layers, scene):
+def create_world(saved, layers, scene, *, semantic=False):
     layer_record = json.loads((layers/'trial.json').read_text())
     old_ground = load_ground_collision(saved/'heightmap.npz',scene)
     road_collision = p.createCollisionShape(
@@ -90,12 +89,14 @@ def create_world(saved, layers, scene):
     road = p.createMultiBody(0,road_collision,-1)
     p.changeDynamics(old_ground,-1,lateralFriction=.6)
     p.changeDynamics(road,-1,lateralFriction=.6)
-    image_texture = layers/'texture.png'
-    load_visual_mesh(layers/'road_visual.obj',image_texture)
-    load_visual_mesh(layers/'environment_visual.obj',image_texture)
-    load_visual_mesh(layers/'backdrop_visual.obj',layers/'backdrop_texture.png')
+    image_texture = None if semantic else layers/'texture.png'
+    road_visual = load_visual_mesh(layers/'road_visual.obj',image_texture)
+    environment_visual = load_visual_mesh(layers/'environment_visual.obj',image_texture)
+    if not semantic:
+        load_visual_mesh(layers/'backdrop_visual.obj',layers/'backdrop_texture.png')
+    box_visual = None
     if layer_record['static_proxy_boxes']:
-        load_visual_mesh(layers/'object_proxy_boxes.obj')
+        box_visual = load_visual_mesh(layers/'object_proxy_boxes.obj')
     proxy_bodies = []
     for proxy in layer_record['static_proxy_boxes']:
         if not proxy['collision_candidate']:
@@ -113,7 +114,9 @@ def create_world(saved, layers, scene):
                                 car['initial_position_m'],
                                 car['initial_orientation_xyzw'])
     p.changeDynamics(subject,-1,lateralFriction=1.0)
-    return old_ground,road,subject,proxy_bodies
+    visual_ids = {'road':road_visual,'environment':environment_visual,
+                  'boxes':box_visual}
+    return old_ground,road,subject,proxy_bodies,visual_ids
 
 
 def physical_probe(scene, old_ground, road, subject, proxy_bodies, seconds):
@@ -159,7 +162,7 @@ def run(saved, layers, output, probe_seconds=8):
     scene = json.loads((saved/'scene.json').read_text())
     p.connect(p.DIRECT)
     try:
-        old_ground,road,subject,proxy_bodies = create_world(saved,layers,scene)
+        old_ground,road,subject,proxy_bodies,_ = create_world(saved,layers,scene)
         previews = {label:render(scene,output,label,yaw,advance)
                     for label,yaw,advance in (('source',0,0),('yaw_left',-5,0),
                                               ('yaw_right',5,0),('forward_2m',0,2))}
@@ -192,8 +195,9 @@ class LayeredSceneSource:
     def __enter__(self):
         p.connect(p.DIRECT)
         try:
-            self.old_ground, self.road, self.subject, self.proxies = create_world(
-                self.saved, self.layers, self.scene)
+            (self.old_ground, self.road, self.subject, self.proxies,
+             self.visual_ids) = create_world(
+                self.saved, self.layers, self.scene, semantic=True)
             self.view, self.projection = camera_matrices(self.scene, 0, 0)
             p.setGravity(0,0,-9.81)
             p.setTimeStep(1/240)
@@ -236,29 +240,28 @@ class LayeredSceneSource:
 
     def frame_current(self):
         width,height = self.scene['camera']['image_size_wh']
-        _,_,rgba,zbuf,seg = p.getCameraImage(
+        _,_,_,zbuf,seg = p.getCameraImage(
             width,height,viewMatrix=self.view,projectionMatrix=self.projection,
             renderer=p.ER_TINY_RENDERER,
             flags=p.ER_SEGMENTATION_MASK_OBJECT_AND_LINKINDEX)
         raw=np.asarray(seg,dtype=np.int32).reshape(height,width)
-        ids=np.where(raw<0,0,1).astype(np.uint16)
+        bodies=raw & 0xffffff
+        ids=np.zeros((height,width),dtype=np.uint16)
+        ids[bodies==self.road]=1
+        ids[bodies==self.visual_ids['road']]=1
+        ids[bodies==self.visual_ids['environment']]=3
+        if self.visual_ids['boxes'] is not None:
+            ids[bodies==self.visual_ids['boxes']]=3
+        for body,_ in self.proxies:
+            ids[bodies==body]=3
         ids[(raw & 0xffffff)==self.subject]=2
+        if np.any((raw>=0)&(ids==0)):
+            missing=np.unique(bodies[(raw>=0)&(ids==0)]).tolist()
+            raise ValueError(f'unmapped visual bodies in semantic proxy frame: {missing}')
         zbuf=np.asarray(zbuf).reshape(height,width)
         near,far=.1,200.
         metric=far*near/(far-(far-near)*zbuf)
-        rgb=np.asarray(rgba,dtype=np.uint8).reshape(height,width,4)[:,:,:3]
-        return {'depth':metric,'instance_id':ids,'rgb':rgb}
-
-
-def save_layered_frame(frame, destination):
-    destination.mkdir()
-    ids=frame['instance_id']
-    millimeters=np.where(ids>0,np.clip(frame['depth']*1000,1,65535),0).astype(np.uint16)
-    Image.fromarray(millimeters).save(destination/'depth.png')
-    Image.fromarray(ids).save(destination/'instance_id.png')
-    Image.fromarray(frame['rgb'],'RGB').save(destination/'proxy_rgb.png')
-    return {name:f'{destination.name}/{name}.png'
-            for name in ('depth','instance_id','proxy_rgb')}
+        return metric,ids
 
 
 def run_video(saved, layers, output, seconds=12, fps=10, speed=4):
@@ -271,15 +274,12 @@ def run_video(saved, layers, output, seconds=12, fps=10, speed=4):
     lowest_z=float(start[2])
     proxy_contact_frames=0
     with LiveSession(saved,output,source=LayeredSceneSource(saved,layers),
-                     save_frame=save_layered_frame,
-                     steps_per_control=240//fps) as session:
+                     steps_per_control=240//fps,
+                     camera_mode='orbit_follow',camera_arc_deg=5,
+                     camera_period_s=5,camera_follow_time_s=.2,
+                     camera_follow_limit_m=100) as session:
         for _ in range(seconds*fps):
             current=session.source.state()
-            eye=[0.,float(current[1]-start[1]),0.]
-            camera=session.source.scene['camera']
-            session.source.set_camera_pose({'position_m':eye,
-                                            'forward':camera['forward'],
-                                            'up':camera['up']})
             # Existing live control contract: each command changes velocity.
             result=session.step([0.,speed-current[8],0.])
             contact=result['contacts']
@@ -297,9 +297,7 @@ def run_video(saved, layers, output, seconds=12, fps=10, speed=4):
                 break
         frames=len(session.contacts)
         final=session.rows[-1]
-    subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y',
-                    '-framerate',str(fps),'-i',str(output/'%04d/proxy_rgb.png'),
-                    '-c:v','libx264','-pix_fmt','yuv420p',str(output/'proxy.mp4')],check=True)
+    encode_proxy_video(output,fps=fps)
     record={'saved':str(saved),'layers':str(layers),'video':str(output/'proxy.mp4'),
             'fps':fps,'frames':frames,'duration_s':frames/fps,'target_speed_m_s':speed,
             'forward_m':round(float(final[1]-start[1]),3),
@@ -307,6 +305,11 @@ def run_video(saved, layers, output, seconds=12, fps=10, speed=4):
             'lowest_z_m':round(lowest_z,3),
             'max_contact_penetration_m':round(maximum_penetration,4),
             'proxy_contact_frames':proxy_contact_frames,
+            'camera_mode':'orbit_follow',
+            'camera_parameters':{'arc_deg':5,'period_s':5,
+                                 'follow_time_s':.2,'follow_limit_m':100},
+            'palette':{'unknown':[0,0,0],'road':[145,151,142],
+                       'subject':[244,153,55],'static':[58,166,105]},
             'stopped_after_support_loss':unsupported_frames>=max(2,round(.3*fps))}
     (output/'drive_result.json').write_text(json.dumps(record,indent=2)+'\n')
     return record

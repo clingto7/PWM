@@ -4,7 +4,9 @@ import unittest
 import numpy as np
 
 from layered_scene_trial import (choose_collision_limit, choose_ground_masks, connected_road_mesh,
-                                 padded_backdrop, sampled_mesh)
+                                 padded_backdrop, sampled_mesh,
+                                 extend_road_with_adjacent_proposal,
+                                 fill_subject_road_occlusion)
 
 
 class LayeredSceneTrialTest(unittest.TestCase):
@@ -58,6 +60,16 @@ class LayeredSceneTrialTest(unittest.TestCase):
         self.assertGreater(int(filled[1,5,0]),2)
         self.assertLess(int(filled[1,5,0]),7)
 
+    def test_visual_road_fills_subject_only_when_road_surrounds_it(self):
+        road=np.zeros((3,12),bool)
+        road[0,1:11]=True;road[0,4:8]=False
+        road[1,1:4]=True
+        subject=np.zeros_like(road);subject[0:2,4:8]=True
+        filled=fill_subject_road_occlusion(road,subject)
+        self.assertTrue(filled[0,5])
+        self.assertFalse(filled[1,5])
+        self.assertTrue(np.array_equal(road[1],filled[1]))
+
     def test_collision_limit_stops_at_depth_disagreement(self):
         bands = [
             {'ray_depth_m':[0,20], 'pixels':1000,
@@ -68,6 +80,18 @@ class LayeredSceneTrialTest(unittest.TestCase):
              'plane_residual_p90_m':.7, 'depth_ratio_error_p90':.4},
         ]
         self.assertEqual(choose_collision_limit(bands),40)
+
+    def test_adjacent_far_road_bridges_narrow_segmentation_seam(self):
+        near=np.zeros((40,80),bool); near[24:,5:75]=True
+        far=np.zeros_like(near); far[13:21,22:48]=True
+        tree=np.zeros_like(near); tree[:12,18:50]=True
+        depth=np.full(near.shape,4.); depth[far]=22.; depth[tree]=30.
+        joined,index=extend_road_with_adjacent_proposal(
+            near,{2:far,3:tree},[1],np.zeros_like(near),depth)
+        self.assertEqual(index,2)
+        self.assertTrue(joined[22,30])
+        self.assertFalse(joined[22,10])
+        self.assertFalse(joined[10,30])
 
 
 if __name__=='__main__':

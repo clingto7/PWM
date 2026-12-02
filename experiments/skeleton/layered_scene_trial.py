@@ -41,6 +41,58 @@ def choose_ground_masks(masks, subject, core):
     return result & ~subject, chosen
 
 
+def bridge_visible_road(near, far, subject, max_gap_rows=12):
+    """Join adjacent road proposals across a narrow segmentation seam."""
+    near_rows = np.flatnonzero(near.any(axis=1))
+    far_rows = np.flatnonzero(far.any(axis=1))
+    if not len(near_rows) or not len(far_rows):
+        return None
+    near_top, far_bottom = int(near_rows[0]), int(far_rows[-1])
+    gap = near_top - far_bottom - 1
+    if not 0 <= gap <= max_gap_rows:
+        return None
+    near_cols = np.flatnonzero(near[near_top:min(near_top+4,len(near))].any(axis=0))
+    far_cols = np.flatnonzero(far[max(0,far_bottom-3):far_bottom+1].any(axis=0))
+    if not len(near_cols) or not len(far_cols):
+        return None
+    left = max(int(near_cols[0]), int(far_cols[0]))
+    right = min(int(near_cols[-1]), int(far_cols[-1]))
+    if right-left < 8:
+        return None
+    joined = near | far
+    joined[far_bottom+1:near_top,left:right+1] = True
+    return joined & ~subject
+
+
+def extend_road_with_adjacent_proposal(near, masks, chosen, subject, depth):
+    """Add a compact far road proposal if its footprint touches the near road."""
+    near_rows = np.flatnonzero(near.any(axis=1))
+    if not len(near_rows):
+        return near, None
+    near_top = int(near_rows[0])
+    near_depth = float(np.median(depth[near & np.isfinite(depth)]))
+    options = []
+    for index, mask in masks.items():
+        if index in chosen:
+            continue
+        area = float(mask.mean())
+        rows, cols = np.nonzero(mask)
+        if not len(rows) or not .003 <= area <= .08:
+            continue
+        width, height = int(cols.max()-cols.min()+1), int(rows.max()-rows.min()+1)
+        if width < 24 or width / height < 2 or not 0 <= near_top-int(rows.max())-1 <= 12:
+            continue
+        if float(np.median(depth[mask & np.isfinite(depth)])) < near_depth*1.5:
+            continue
+        joined = bridge_visible_road(near, mask, subject)
+        if joined is not None:
+            options.append((int(mask.sum()), index, joined))
+    if not options:
+        return near, None
+    _, index, joined = max(options)
+    return joined, index
+
+
 def camera_basis(coeff):
     a, b, _ = coeff
     normal = np.array([-a, -b, 1.0], dtype=float)
@@ -149,6 +201,17 @@ def padded_backdrop(image, subject, padding_fraction=.25):
                                    weight*result[row,right]).astype(np.uint8)
     padding = int(round(width*padding_fraction))
     return np.pad(result,((0,0),(padding,padding),(0,0)),mode='edge'),padding
+
+
+def fill_subject_road_occlusion(road, subject):
+    """Visual-only road behind the removed controlled body."""
+    filled=road.copy()
+    for row in np.flatnonzero(subject.any(axis=1) & road.any(axis=1)):
+        car_x=np.flatnonzero(subject[row])
+        road_x=np.flatnonzero(road[row])
+        if road_x[0]<car_x[0] and road_x[-1]>car_x[-1]:
+            filled[row,car_x[0]:car_x[-1]+1]=True
+    return filled
 
 
 def choose_collision_limit(depth_bands):
@@ -267,7 +330,8 @@ def _bbox_iou(a, b):
     return overlap/max(1,area_a+area_b-overlap)
 
 
-def run(case, output, max_road_m=80, max_collision_m=60):
+def run(case, output, max_road_m=80, max_collision_m=60,
+        inferred_collision_limit_m=0):
     source = case/'automatic'
     scene = json.loads((source/'run/scene.json').read_text())
     selection = json.loads((source/'observation/selection.json').read_text())
@@ -293,10 +357,15 @@ def run(case, output, max_road_m=80, max_collision_m=60):
         raise ValueError('saved support fit was not reproduced')
     core = support & (depth<=scene['ground']['heightmap_method']['near_depth_m'])
     road_mask, selected = choose_ground_masks(masks,subject,core)
+    road_mask, far_index = extend_road_with_adjacent_proposal(
+        road_mask,masks,selected,subject,depth)
+    if far_index is not None:
+        selected.append(far_index)
     world_depth, world_ground, ground_depth = projected_points(depth,intrinsics,coeff)
     visible_road = (road_mask & np.isfinite(ground_depth) & (ground_depth>0) &
                     (ground_depth<=max_road_m))
-    road_vertices, road_uv, road_faces = sampled_mesh(world_ground,visible_road,2)
+    visual_road = fill_subject_road_occlusion(visible_road,subject)
+    road_vertices, road_uv, road_faces = sampled_mesh(world_ground,visual_road,2)
     road_deltas = np.abs(zz - (coeff[0]*xx+coeff[1]*yy+coeff[2]))
     potential = visible_road & (ground_depth<=max_collision_m) & np.isfinite(road_deltas)
     depth_bands = []
@@ -314,9 +383,32 @@ def run(case, output, max_road_m=80, max_collision_m=60):
     # A far road mask is useful as visual evidence even when DA3 disagrees with
     # the plane. Advance the collision candidate only through supported bands.
     evidence_limit = choose_collision_limit(depth_bands)
-    collision_mask = visible_road & (ground_depth<=evidence_limit)
+    collision_limit = evidence_limit
+    if far_index is not None and inferred_collision_limit_m:
+        collision_limit = min(max_collision_m,
+                              max(evidence_limit,inferred_collision_limit_m))
+    collision_mask = visible_road & (ground_depth<=collision_limit)
     collision_vertices, collision_uv, collision_faces = sampled_mesh(
         world_ground,collision_mask,2)
+    corridor = None
+    if collision_limit > evidence_limit:
+        subject_y = float(scene['car']['initial_position_m'][1])
+        half_width = max(2.,float(scene['car']['size_m'][0])/2+.75)
+        ground_z = float(np.median(world_ground[core,2]))
+        start_y, end_y = subject_y-2.,collision_limit
+        corridor_vertices=np.array([
+            [-half_width,start_y,ground_z],[half_width,start_y,ground_z],
+            [-half_width,end_y,ground_z],[half_width,end_y,ground_z]])
+        corridor_uv=np.zeros((4,2))
+        corridor_faces=np.array([[0,1,2],[1,3,2]],dtype=np.int32)
+        offset=len(collision_vertices)
+        collision_vertices=np.concatenate((collision_vertices,corridor_vertices))
+        collision_uv=np.concatenate((collision_uv,corridor_uv))
+        collision_faces=np.concatenate((collision_faces,corridor_faces+offset))
+        corridor={'width_m':round(half_width*2,2),
+                  'start_forward_m':round(start_y-subject_y,2),
+                  'end_forward_m':round(end_y-subject_y,2),
+                  'basis':'global near-road plane; unverified beyond DA3 agreement'}
     # All observed non-road pixels become a visual depth shell. A wide visual
     # backdrop covers sky, disocclusion holes, and a small camera-yaw margin.
     environment = ~road_mask & ~subject & np.isfinite(depth) & (depth>0) & (depth<=80)
@@ -334,7 +426,7 @@ def run(case, output, max_road_m=80, max_collision_m=60):
     output.mkdir(parents=True,exist_ok=True)
     if any(output.iterdir()):
         raise ValueError('output directory is not empty')
-    Image.fromarray(prediction['processed_images'][0]).save(output/'texture.png')
+    Image.fromarray(backdrop_image[:,padding:padding+width]).save(output/'texture.png')
     Image.fromarray(backdrop_image).save(output/'backdrop_texture.png')
     (output/'layers.mtl').write_text(
         'newmtl image\nKd 1 1 1\nmap_Kd texture.png\n'
@@ -347,7 +439,8 @@ def run(case, output, max_road_m=80, max_collision_m=60):
     write_textured_obj(output/'backdrop_visual.obj',back_vertices,back_uv,back_faces,'backdrop')
     write_boxes_obj(output/'object_proxy_boxes.obj',boxes)
     compared = collision_mask & np.isfinite(road_deltas)
-    connected = connected_road_mesh(collision_vertices,collision_faces,
+    connected = connected_road_mesh(collision_vertices[:len(collision_vertices)-(4 if corridor else 0)],
+                                     collision_faces[:len(collision_faces)-(2 if corridor else 0)],
                                      np.asarray(scene['car']['initial_position_m'][:2]))
     result = {'image':case.name,'road_sam_indices':selected,
               'road_visible_pixels':int(visible_road.sum()),
@@ -357,8 +450,12 @@ def run(case, output, max_road_m=80, max_collision_m=60):
               'backdrop_horizontal_padding_fraction':.25,
               'road_proxy_max_forward_m':round(float(road_vertices[np.unique(road_faces),1].max()),1) if len(road_faces) else None,
               'road_max_ray_depth_m':max_road_m,
-              'collision_candidate_max_ray_depth_m':evidence_limit,
+              'collision_candidate_max_ray_depth_m':collision_limit,
+              'collision_evidence_limit_m':evidence_limit,
+              'inferred_collision':bool(collision_limit>evidence_limit),
+              'inferred_corridor':corridor,
               'collision_resource_cap_m':max_collision_m,
+              'adjacent_far_road_sam_index':far_index,
               'collision_candidate_connected':connected,
               'road_depth_plane_residual_p90_m':round(float(np.quantile(road_deltas[compared],.9)),3) if compared.any() else None,
               'road_depth_plane_residual_gt_50cm_fraction':round(float((road_deltas[compared]>.5).mean()),3) if compared.any() else None,
@@ -375,13 +472,17 @@ def main():
     parser.add_argument('output',type=Path)
     parser.add_argument('--max-road-m',type=float,default=80)
     parser.add_argument('--max-collision-m',type=float,default=60)
+    parser.add_argument('--inferred-collision-limit-m',type=float,default=0,
+                        help='trial-only road continuation beyond DA3 agreement')
     args=parser.parse_args()
     if not 0<args.max_road_m<=100:
         parser.error('--max-road-m must be within (0,100]')
     if not 0<args.max_collision_m<=args.max_road_m:
         parser.error('--max-collision-m must be within (0, max-road-m]')
+    if not 0<=args.inferred_collision_limit_m<=args.max_collision_m:
+        parser.error('--inferred-collision-limit-m must be within [0, max-collision-m]')
     print(json.dumps(run(args.saved_case,args.output,args.max_road_m,
-                         args.max_collision_m),indent=2))
+                         args.max_collision_m,args.inferred_collision_limit_m),indent=2))
 
 
 if __name__=='__main__':

@@ -6,12 +6,15 @@ and local layered OBJ assets; writes only PNG previews and JSON diagnostics.
 import argparse
 import json
 import math
+import subprocess
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 import pybullet as p
 import trimesh
+
+from live_session import LiveSession
 
 
 def load_ground_collision(heightmap_path, scene):
@@ -178,16 +181,156 @@ def run(saved, layers, output, probe_seconds=8):
         p.disconnect()
 
 
+class LayeredSceneSource:
+    """Use the saved Bullet body and camera with the existing live recorder."""
+
+    def __init__(self, saved, layers):
+        self.saved = saved
+        self.layers = layers
+        self.scene = json.loads((saved/'scene.json').read_text())
+
+    def __enter__(self):
+        p.connect(p.DIRECT)
+        try:
+            self.old_ground, self.road, self.subject, self.proxies = create_world(
+                self.saved, self.layers, self.scene)
+            self.view, self.projection = camera_matrices(self.scene, 0, 0)
+            p.setGravity(0,0,-9.81)
+            p.setTimeStep(1/240)
+            return self
+        except BaseException:
+            p.disconnect()
+            raise
+
+    def __exit__(self, *_):
+        p.disconnect()
+
+    def state(self):
+        position, orientation = p.getBasePositionAndOrientation(self.subject)
+        velocity, angular = p.getBaseVelocity(self.subject)
+        return [*position,*orientation,*velocity,*angular]
+
+    def advance(self, delta_velocity, steps):
+        velocity, angular = p.getBaseVelocity(self.subject)
+        p.resetBaseVelocity(self.subject,
+                            linearVelocity=[velocity[i]+delta_velocity[i] for i in range(3)],
+                            angularVelocity=angular)
+        counts = {'old_ground':0,'road_candidate':0,'proxy':0}
+        proxy_ids = {body for body,_ in self.proxies}
+        penetration = 0.
+        for _ in range(steps):
+            p.stepSimulation()
+            contacts = p.getContactPoints(bodyA=self.subject)
+            counts['old_ground'] += int(any(q[2]==self.old_ground for q in contacts))
+            counts['road_candidate'] += int(any(q[2]==self.road for q in contacts))
+            counts['proxy'] += int(any(q[2] in proxy_ids for q in contacts))
+            penetration = max(penetration,max((max(0.,-float(q[8]))
+                                               for q in contacts),default=0.))
+        return self.state(), {'max_contact_penetration_m':penetration,
+                              'contact_steps':counts}
+
+    def set_camera_pose(self, pose):
+        eye = np.asarray(pose['position_m'],dtype=float)
+        target = eye + np.asarray(pose['forward'],dtype=float)
+        self.view = p.computeViewMatrix(eye.tolist(),target.tolist(),pose['up'])
+
+    def frame_current(self):
+        width,height = self.scene['camera']['image_size_wh']
+        _,_,rgba,zbuf,seg = p.getCameraImage(
+            width,height,viewMatrix=self.view,projectionMatrix=self.projection,
+            renderer=p.ER_TINY_RENDERER,
+            flags=p.ER_SEGMENTATION_MASK_OBJECT_AND_LINKINDEX)
+        raw=np.asarray(seg,dtype=np.int32).reshape(height,width)
+        ids=np.where(raw<0,0,1).astype(np.uint16)
+        ids[(raw & 0xffffff)==self.subject]=2
+        zbuf=np.asarray(zbuf).reshape(height,width)
+        near,far=.1,200.
+        metric=far*near/(far-(far-near)*zbuf)
+        rgb=np.asarray(rgba,dtype=np.uint8).reshape(height,width,4)[:,:,:3]
+        return {'depth':metric,'instance_id':ids,'rgb':rgb}
+
+
+def save_layered_frame(frame, destination):
+    destination.mkdir()
+    ids=frame['instance_id']
+    millimeters=np.where(ids>0,np.clip(frame['depth']*1000,1,65535),0).astype(np.uint16)
+    Image.fromarray(millimeters).save(destination/'depth.png')
+    Image.fromarray(ids).save(destination/'instance_id.png')
+    Image.fromarray(frame['rgb'],'RGB').save(destination/'proxy_rgb.png')
+    return {name:f'{destination.name}/{name}.png'
+            for name in ('depth','instance_id','proxy_rgb')}
+
+
+def run_video(saved, layers, output, seconds=12, fps=10, speed=4):
+    if 240 % fps:
+        raise ValueError('fps must divide 240')
+    start=np.asarray(json.loads((saved/'scene.json').read_text())['car']['initial_position_m'])
+    supported_forward=0.
+    unsupported_frames=0
+    maximum_penetration=0.
+    lowest_z=float(start[2])
+    proxy_contact_frames=0
+    with LiveSession(saved,output,source=LayeredSceneSource(saved,layers),
+                     save_frame=save_layered_frame,
+                     steps_per_control=240//fps) as session:
+        for _ in range(seconds*fps):
+            current=session.source.state()
+            eye=[0.,float(current[1]-start[1]),0.]
+            camera=session.source.scene['camera']
+            session.source.set_camera_pose({'position_m':eye,
+                                            'forward':camera['forward'],
+                                            'up':camera['up']})
+            # Existing live control contract: each command changes velocity.
+            result=session.step([0.,speed-current[8],0.])
+            contact=result['contacts']
+            position=result['state'][:3]
+            support=contact['contact_steps']['old_ground']+contact['contact_steps']['road_candidate']
+            if support:
+                supported_forward=max(supported_forward,float(position[1]-start[1]))
+                unsupported_frames=0
+            else:
+                unsupported_frames+=1
+            proxy_contact_frames+=int(bool(contact['contact_steps']['proxy']))
+            maximum_penetration=max(maximum_penetration,contact['max_contact_penetration_m'])
+            lowest_z=min(lowest_z,float(position[2]))
+            if unsupported_frames>=max(2,round(.3*fps)) or position[2]<start[2]-.7:
+                break
+        frames=len(session.contacts)
+        final=session.rows[-1]
+    subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y',
+                    '-framerate',str(fps),'-i',str(output/'%04d/proxy_rgb.png'),
+                    '-c:v','libx264','-pix_fmt','yuv420p',str(output/'proxy.mp4')],check=True)
+    record={'saved':str(saved),'layers':str(layers),'video':str(output/'proxy.mp4'),
+            'fps':fps,'frames':frames,'duration_s':frames/fps,'target_speed_m_s':speed,
+            'forward_m':round(float(final[1]-start[1]),3),
+            'supported_forward_m':round(supported_forward,3),
+            'lowest_z_m':round(lowest_z,3),
+            'max_contact_penetration_m':round(maximum_penetration,4),
+            'proxy_contact_frames':proxy_contact_frames,
+            'stopped_after_support_loss':unsupported_frames>=max(2,round(.3*fps))}
+    (output/'drive_result.json').write_text(json.dumps(record,indent=2)+'\n')
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('saved',type=Path)
     parser.add_argument('layers',type=Path)
     parser.add_argument('output',type=Path)
     parser.add_argument('--probe-seconds',type=int,default=8)
+    parser.add_argument('--drive-video',action='store_true')
+    parser.add_argument('--drive-seconds',type=int,default=12)
+    parser.add_argument('--video-fps',type=int,default=10)
     args = parser.parse_args()
     if not 2<=args.probe_seconds<=20:
         parser.error('--probe-seconds must be within [2,20]')
-    print(json.dumps(run(args.saved,args.layers,args.output,args.probe_seconds),indent=2))
+    if args.drive_video:
+        if not 2<=args.drive_seconds<=20 or args.video_fps not in (5,10,12,15,20,24,30):
+            parser.error('invalid drive duration or frame rate')
+        result=run_video(args.saved,args.layers,args.output,args.drive_seconds,args.video_fps)
+    else:
+        result=run(args.saved,args.layers,args.output,args.probe_seconds)
+    print(json.dumps(result,indent=2))
 
 
 if __name__=='__main__':

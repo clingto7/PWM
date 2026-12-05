@@ -100,3 +100,32 @@ dependency. Without `trimesh`, the optional attempt fails cleanly and the
 baseline remains available. The checker allows only the declared visual files
 in addition to the exact core output inventory. No A800 result is claimed by
 local fixture testing.
+
+## Metric DA3 proxy binding
+
+`da3_mask_proxy.py` is an optional strict bridge from a passing #36 SAM2 replay
+to a passing single-frame metric DA3 observation and DA3-built floor scene. It
+requires identical source RGB SHA-256 and frame order, the saved DA3
+`processed_images` array, and exact uint8 equality after replaying DA3's
+`upper_bound_resize`/patch-divisibility path. The selected SAM mask goes
+through the same two spatial resizes with nearest-neighbor sampling. Missing
+processed pixels, a different frame, unsupported dimensions, or any mismatch
+causes abstention. The proxy uses only backprojected DA3 depth and the
+authenticated scene floor/static voxel data. Mobility is conservative; if
+ground support or clearance is uncertain, it remains static. It only marks a
+proxy movable when the scene explicitly records that the selected object mask
+was excluded from static occupancy; otherwise it records a static proxy because
+the depth reconstruction may already contain the object as static voxels. Depth
+points are transformed with DA3's first-camera shared-world adapter and the
+scene's `source.eye_height_calibration.depth_to_scene_scale` when declared.
+
+```sh
+python3 experiments/indoor_objects/da3_mask_proxy.py run \
+  path/to/object-run path/to/da3-observation path/to/da3-scene/scene.json \
+  path/to/object-proxy.json
+python3 experiments/indoor_objects/da3_mask_proxy.py check \
+  path/to/object-proxy.json path/to/object-run path/to/da3-observation \
+  path/to/da3-scene/scene.json
+```
+
+This local implementation adds no real-scene or GPU validation claim.

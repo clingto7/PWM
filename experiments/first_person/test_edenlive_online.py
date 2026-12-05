@@ -427,7 +427,7 @@ class OnlineAdapterTests(unittest.TestCase):
             self.assertEqual(Path(ledger['model_result']), output.resolve() / 'model' / 'final.mp4')
 
     def test_first_person_checker_verifies_completed_run_and_detects_tamper(self):
-        from edenlive_online_check import check
+        from experiments.first_person.edenlive_online_check import check
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); scene, actions = self.setup_files(root); output = root/'out'
             observed = {}
@@ -448,7 +448,7 @@ class OnlineAdapterTests(unittest.TestCase):
                 check(output, scene, actions)
 
     def test_checker_rejects_modified_action_script_hash(self):
-        from edenlive_online_check import check
+        from experiments.first_person.edenlive_online_check import check
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); scene, actions = self.setup_files(root); output = root/'out'
             def model(feed):

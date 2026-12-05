@@ -92,7 +92,7 @@ def fit_floor_support(
         if normal[1] < np.cos(np.deg2rad(25)):
             continue
         offset = -float(normal @ sample[0])
-        residual = np.abs(points @ normal + offset)
+        residual = np.abs(np.sum(points * normal, axis=1) + offset)
         inliers = residual <= 0.04
         score = int(inliers.sum())
         if best is None or score > best[0]:
@@ -114,12 +114,12 @@ def fit_floor_support(
     scale = 1.6 / model_height if model_height > 1e-8 else np.inf
     if not np.isfinite(scale) or not 0.1 <= scale <= 10.0:
         raise ValueError(f"floor scale is implausible (model eye height {model_height:.4g}, scale {scale:.4g})")
-    residual = np.abs(inlier_points @ normal + offset)
+    residual = np.abs(np.sum(inlier_points * normal, axis=1) + offset)
 
     frames = []
     for index, (candidate, pixels) in enumerate(zip(candidate_points, candidate_pixels)):
         count = len(candidate)
-        local_residual = np.abs(candidate @ normal + offset)
+        local_residual = np.abs(np.sum(candidate * normal, axis=1) + offset)
         observed = local_residual <= 0.04
         # Grid cells are asserted only where observed inlier pixels exist.
         scaled = candidate[observed] * scale

@@ -192,13 +192,18 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
     if len(values) < 12:
         raise ValueError('object depth is discontinuous; proxy inference abstained')
     pixels = np.stack((xs, ys, np.ones_like(xs)), axis=1).astype(np.float64)
-    camera = (pixels @ np.linalg.inv(intrinsics).T) * values[:, None]
+    inverse = np.linalg.inv(intrinsics)
+    camera = np.stack((
+        pixels[:, 0] * inverse[0, 0] + pixels[:, 1] * inverse[0, 1] + inverse[0, 2],
+        pixels[:, 0] * inverse[1, 0] + pixels[:, 1] * inverse[1, 1] + inverse[1, 2],
+        pixels[:, 0] * inverse[2, 0] + pixels[:, 1] * inverse[2, 1] + inverse[2, 2],
+    ), axis=1) * values[:, None]
     # DA3 shared-world transform uses OpenCV camera points and frame-0 w2c.
     world = da3_geometry.camera_to_shared_world(camera[None], extrinsics[None])[0]
     world *= depth_to_scene_scale
     plane = np.asarray(floor_plane, dtype=np.float64)
     normal = plane[:3] / np.linalg.norm(plane[:3])
-    signed = world @ normal + plane[3] / np.linalg.norm(plane[:3])
+    signed = np.sum(world * normal, axis=1) + plane[3] / np.linalg.norm(plane[:3])
     # Need real depth above the floor and observed bottom support. A floating
     # or wall-like mask remains static and is not promoted to a movable body.
     heights = signed
@@ -214,7 +219,8 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
     axis_z = np.cross(axis_x, normal); axis_z /= np.linalg.norm(axis_z)
     origin = -plane[3] / np.linalg.norm(plane[:3]) * normal
     relative = world - origin
-    coords = np.stack((relative @ axis_x, heights, relative @ axis_z), axis=1)
+    coords = np.stack((np.sum(relative * axis_x, axis=1), heights,
+                       np.sum(relative * axis_z, axis=1)), axis=1)
     bounds = np.percentile(coords, [5, 95], axis=0)
     dims = bounds[1] - bounds[0]
     if np.any(~np.isfinite(dims)) or np.any(dims < 0.06) or np.any(dims > 5.0):

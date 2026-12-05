@@ -169,5 +169,26 @@ python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
 This command reports observations and abstentions. It is not the #40 gate.
 DA3 scenes currently lack independently labeled doorway/column landmarks, and
 no checked transform binds #31 Doom held-out coordinates to the DA3 grid.
+
+## Unattended DA3 route evidence
+
+`run_da3.py` drives the existing single-image, sparse multiview, or FFV1 video
+DA3 chain from its RGB input and one semantic action file. It checks the route
+output before running the read-only DA3 acceptance adapter, then records stage
+status, timing, input paths, revision, and artifact hashes. Its `check` command
+rechecks the source route, hashes, and acceptance record without writing files.
+
+```sh
+python3 -m experiments.acceptance.run_da3 multi \
+  path/to/rgb-observation path/to/actions.json path/to/da3-weights \
+  path/to/empty-output --device cpu
+python3 -m experiments.acceptance.run_da3 check path/to/output
+```
+
+Use `single` or `video` in place of `multi` for the other input contracts.
+Optional object replay/frame paths are development evidence prepared separately
+and must match the new run's exact scene. The runner does not yet generate
+objects or call V2V, so a `complete` runner manifest is a checked DA3 baseline,
+not the full #40 acceptance result.
 Caller-supplied held-out diagnostics therefore remain unobserved, even if they
 claim an engine source. Doom also supplies no movable-object physics truth.

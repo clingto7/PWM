@@ -123,6 +123,13 @@ temporal layout. This entrypoint reuses the 1280×704, 24 FPS, chunk-causal
 EdenLive settings in `experiments/skeleton/edenlive_online.py`. It has not
 been run against model weights on a Mac; validate the real runner on A800
 after the reviewed local revision is published. No real-time claim is made.
+For a checked multiview DA3 object replay, use
+`--da3-multiview-object-replay-run PATH` with the matching scene and action
+files. This mode rechecks the replay and its object proxy, advances the
+upright player and movable object only as model chunks request conditions,
+and renders each current RGB proxy with the checked moving box. The timeline
+binds player/object/contact state and per-frame physics and rendering times.
+The model run still needs an assigned A800 GPU and a separate visual review.
 `--object-run` is optional for earlier static-only experiments. When supplied,
 the adapter first rechecks the #36 RGB-derived artifact and its scene/action
 hashes, then advances the player and movable object together only as the model

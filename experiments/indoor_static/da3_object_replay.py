@@ -143,10 +143,9 @@ def _vertical_overlap(player_foot, player_height, object_foot, object_height):
 
 def _static_object_clear(geometry, u, foot, v, obj):
     sx, sy, sz = obj['dimensions_m']
-    # AABB corners must have floor support; occupied voxels may not intersect
-    # any cell intersected by the inferred proxy footprint and height.
-    if not all(geometry.supported(u + dx*sx/2, v + dz*sz/2)
-               for dx in (-1, 1) for dz in (-1, 1)):
+    # Every footprint cell needs observed support; corner-only checks miss
+    # holes under the center of a wide proxy.
+    if not geometry.footprint_supported(u, v, sx, sz):
         return False
     i0, i1 = math.floor((u-sx/2)/geometry.cell), math.floor((u+sx/2)/geometry.cell)
     j0, j1 = math.floor((v-sz/2)/geometry.cell), math.floor((v+sz/2)/geometry.cell)
@@ -163,6 +162,8 @@ def replay(scene, object_shape, actions_doc):
     if object_shape.get('movable') is not True:
         raise ValueError('object proxy is immovable; refusing to override DA3 mobility decision')
     obj = _project_object(geometry, object_shape)
+    if not _static_object_clear(geometry, *obj['position_grid_m'], obj):
+        raise ValueError('initial object proxy lacks observed floor support or clear static volume')
     state = fp.initial_state(geometry, actions_doc)
     initial = {'player': state, 'object': json.loads(json.dumps(obj))}
     steps = []

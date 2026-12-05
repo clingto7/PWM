@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 from da3_mask_proxy import (
-    _processed_rgb, _proxy, align_mask, check, preprocess_rgb,
+    _positive_volume_cells, _processed_rgb, _proxy, align_mask, check, preprocess_rgb,
 )
 
 
@@ -72,14 +72,34 @@ class DA3MaskProxyTests(unittest.TestCase):
         depth = np.broadcast_to(1.7 + 0.01 * cols, (height, width)).copy()
         k = np.array([[40., 0, 20.], [0, 40., 20.], [0, 0, 1.]])
         extrinsics = np.concatenate((np.eye(3), np.zeros((3, 1))), axis=1)
+        floor_cells = {(i, j) for i in range(-20, 21) for j in range(-20, 21)}
         proxy = _proxy(mask, depth, k, extrinsics, np.array([0., 1., 0., 0.]), set(), .1,
-                       static_excludes_mask=True)
+                       static_excludes_mask=True, observed_floor_cells=floor_cells)
         self.assertTrue(proxy['movable'])
         self.assertGreater(proxy['dimensions_m'][1], .1)
         self.assertGreater(proxy['floor_support_fraction'], .12)
         blocked = _proxy(mask, depth, k, extrinsics, np.array([0., 1., 0., 0.]),
-                         {(0, 20, 0)}, .1, static_excludes_mask=True)
+                         {(0, 20, 0)}, .1, static_excludes_mask=True,
+                         observed_floor_cells=floor_cells)
         self.assertFalse(blocked['movable'])
+
+    def test_voxel_overlap_ignores_face_touch_but_counts_positive_intersection(self):
+        self.assertEqual(_positive_volume_cells(0.1, 0.2, 0.1), (1,))
+        self.assertEqual(_positive_volume_cells(0.1, 0.3, 0.1), (1, 2))
+
+    def test_proxy_abstains_when_any_footprint_floor_cell_is_unobserved(self):
+        h = w = 40
+        mask = np.zeros((h, w), dtype=bool)
+        mask[5:35, 5:35] = True
+        cols = np.arange(w, dtype=np.float64)[None, :]
+        depth = np.broadcast_to(1.7 + 0.01 * cols, (h, w)).copy()
+        k = np.array([[40., 0, 20.], [0, 40., 20.], [0, 0, 1.]])
+        extrinsics = np.concatenate((np.eye(3), np.zeros((3, 1))), axis=1)
+        proxy = _proxy(mask, depth, k, extrinsics, np.array([0., 1., 0., 0.]), set(), .1,
+                       static_excludes_mask=True, observed_floor_cells=set())
+        self.assertFalse(proxy['movable'])
+        self.assertEqual(proxy['footprint_floor_coverage'], 0.0)
+        self.assertEqual(proxy['mobility_reason'], 'incomplete_observed_floor_coverage')
 
     def test_nonidentity_extrinsics_use_first_camera_and_scene_scale(self):
         h = w = 40

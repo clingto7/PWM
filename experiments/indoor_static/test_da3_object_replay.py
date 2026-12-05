@@ -42,9 +42,16 @@ class DA3ObjectReplayTests(unittest.TestCase):
     def test_static_voxel_blocks_proxy(self):
         scene = fixture_scene()
         scene['static_geometry']['voxels_xzh'].append([7, 7, 0])
-        result = obj.replay(scene, shape(), {'initial_position_grid_m': [.2, .75],
-            'actions': [action(forward=1, dt=.25)]})
-        self.assertTrue(any(c['type'] == 'static_scene_contact' for c in result['steps'][0]['contacts']))
+        geometry = obj.fp.DA3GridGeometry(scene)
+        proxy = obj._project_object(geometry, shape())
+        u, foot, v = proxy['position_grid_m']
+        self.assertFalse(obj._static_object_clear(geometry, u, foot, v, proxy))
+
+    def test_initial_proxy_with_center_floor_hole_fails_closed(self):
+        scene = fixture_scene()
+        scene['floor']['cells_xz'].remove([7, 7])
+        with self.assertRaisesRegex(ValueError, 'lacks observed floor support'):
+            obj.replay(scene, shape(), {'actions': [action()]})
 
     def test_player_jumps_over_low_proxy_without_contact_or_push(self):
         low = shape()

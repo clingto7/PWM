@@ -155,6 +155,22 @@ class DA3GridGeometry:
                 return False
         return True
 
+    def footprint_supported(self, u, v, sx, sz):
+        """Require observed floor cells under every positive-area AABB slice."""
+        x0, x1 = u - sx / 2, u + sx / 2
+        z0, z1 = v - sz / 2, v + sz / 2
+        i0, i1 = math.floor(x0 / self.cell), math.ceil(x1 / self.cell) - 1
+        j0, j1 = math.floor(z0 / self.cell), math.ceil(z1 / self.cell) - 1
+        for i in range(i0, i1 + 1):
+            if min(x1, (i + 1) * self.cell) - max(x0, i * self.cell) <= EPS:
+                continue
+            for j in range(j0, j1 + 1):
+                if min(z1, (j + 1) * self.cell) - max(z0, j * self.cell) <= EPS:
+                    continue
+                if (i, j) not in self.floor:
+                    return False
+        return True
+
     def obstacle_contact(self, u, foot, v):
         low, high = foot, foot + self.height
         for i, j in self._nearby_cells(u, v):

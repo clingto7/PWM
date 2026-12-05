@@ -100,6 +100,15 @@ def align_mask(mask: np.ndarray, first_size: tuple[int, int], final_size: tuple[
     return final
 
 
+def _positive_volume_cells(low: float, high: float, cell_size: float) -> tuple[int, ...]:
+    """Grid cells having positive-length intersection with [low, high]."""
+    first = math.floor(low / cell_size)
+    last = math.ceil(high / cell_size) - 1
+    return tuple(index for index in range(first, last + 1)
+                 if min(high, (index + 1) * cell_size) -
+                 max(low, index * cell_size) > 1e-9)
+
+
 def _read_checked_inputs(object_run: Path, da3_run: Path, scene_path: Path):
     """Authenticate #36, DA3, their exact RGB frame, and the DA3 scene link."""
     if scene_path.name != 'scene.json' or scene_path.is_symlink():
@@ -170,7 +179,8 @@ def _processed_rgb(da3_run: Path, frame_name: str, process_res: int) -> tuple[np
 def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
            extrinsics: np.ndarray, floor_plane: np.ndarray, static_voxels: set,
            voxel_size: float, depth_to_scene_scale: float = 1.0,
-           static_excludes_mask: bool = False) -> dict:
+           static_excludes_mask: bool = False,
+           observed_floor_cells: set | None = None) -> dict:
     """Backproject object pixels and infer floor-relative box bounds."""
     if mask.shape != depth.shape:
         raise ValueError('aligned SAM mask and DA3 depth dimensions differ')
@@ -231,18 +241,32 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
     # Only an unoccluded, compact, floor-supported object with no overlap into
     # known static occupancy can be considered movable. Everything else stays
     # static. This is a conservative visual/depth decision, not semantics.
-    footprint_x = np.floor(bounds[:, 0] / voxel_size).astype(int)
-    footprint_z = np.floor(bounds[:, 2] / voxel_size).astype(int)
+    # Grid cells are half-open cubes. Only positive-volume intersections count;
+    # a box merely touching a voxel face/edge is not a static collision.
+    footprint_x = _positive_volume_cells(float(bounds[0, 0]), float(bounds[1, 0]), voxel_size)
+    footprint_z = _positive_volume_cells(float(bounds[0, 2]), float(bounds[1, 2]), voxel_size)
+    height_cells = _positive_volume_cells(0.0, float(dims[1]), voxel_size)
     overlaps_static = any((x, z, h) in static_voxels
-                          for x in range(footprint_x[0], footprint_x[1] + 1)
-                          for z in range(footprint_z[0], footprint_z[1] + 1)
-                          for h in range(0, int(math.ceil(dims[1] / voxel_size)) + 1))
+                          for x in footprint_x for z in footprint_z for h in height_cells)
+    # Every grid cell with positive-area intersection under the inferred box
+    # must have observed floor evidence. This includes its center, unlike a
+    # point-only floor fraction which can hide gaps inside the footprint.
+    floor_cells = set()
+    # Supplied through the new keyword-only optional argument below.
+    if observed_floor_cells is not None:
+        floor_cells = {tuple(map(int, cell)) for cell in observed_floor_cells}
+    footprint_cells = {(x, z) for x in footprint_x for z in footprint_z}
+    supported_cells = footprint_cells & floor_cells
+    floor_coverage = (len(supported_cells) / len(footprint_cells)) if footprint_cells else 0.0
+    footprint_supported = bool(footprint_cells) and supported_cells == footprint_cells
     movable = (static_excludes_mask and support_fraction >= 0.12 and
-               not overlaps_static and len(values) >= 24)
+               not overlaps_static and footprint_supported and len(values) >= 24)
     if overlaps_static:
         mobility_reason = 'object_voxels_may_be_included_in_static_scene'
     elif not static_excludes_mask:
         mobility_reason = 'scene_does_not_prove_object_voxels_excluded'
+    elif not footprint_supported:
+        mobility_reason = 'incomplete_observed_floor_coverage'
     elif movable:
         mobility_reason = 'supported_clearance_and_explicit_static_exclusion'
     else:
@@ -252,6 +276,8 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
         'dimensions_m': [round(float(v), 5) for v in dims],
         'center_world_m': [round(float(v), 5) for v in center_world],
         'floor_support_fraction': round(support_fraction, 6),
+        'footprint_floor_coverage': round(floor_coverage, 6),
+        'footprint_floor_cells': len(footprint_cells),
         'depth_samples': int(len(values)),
         'depth_median': round(median, 6),
         'movable': bool(movable),
@@ -308,9 +334,10 @@ def build(object_run: str | Path, da3_run: str | Path, scene_path: str | Path,
             raise ValueError('scene eye-height depth_to_scene_scale must be positive and finite')
     excluded_mask_hash = static.get('excluded_object_mask_sha256')
     static_excludes_mask = excluded_mask_hash == inference.get('selected_mask_pixels_sha256')
+    floor_cells = {tuple(map(int, row)) for row in scene.get('floor', {}).get('cells_xz', [])}
     proxy = _proxy(aligned, depth, prediction.intrinsics[0], prediction.extrinsics[0],
                    floor, static_voxels, voxel_size, depth_to_scene_scale,
-                   static_excludes_mask)
+                   static_excludes_mask, floor_cells)
     result = {
         'schema': SCHEMA,
         'inputs': {'object_replay_sha256': sha(object_run / 'replay.json'),

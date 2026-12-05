@@ -206,6 +206,33 @@ class ObjectPhysics(unittest.TestCase):
         self.assertTrue(checked['passed'],checked)
         self.assertTrue((out/'collision_layer.json').is_file())
 
+    def test_clipped_collision_layer_survives_json_save_reload_and_checker(self):
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path)
+        x0,z0,x1,z1=op.box2d(obj)
+        z=(z0+z1)/2
+        # Cross the inferred footprint so derivation emits both retained and
+        # removed clipped segments (the tuple-producing path that regressed).
+        self.scene['static_collision']['wall_segments_m']=[[[x0-1,z],[x1+1,z]]]
+        self.scene_path.write_text(json.dumps(self.scene))
+        actions={'initial_position_m':[obj['pose']['position_m'][0],0,
+                                      obj['pose']['position_m'][2]-obj['dimensions_m'][2]/2-.18-.08],
+                 'actions':[{'move':{},'dt_s':.1}]}
+        action_path=self.root/'clipped-actions.json'
+        action_path.write_text(json.dumps(actions))
+        out=self.root/'clipped-run'
+        artifact=op.run(self.scene_path,self.rgb_path,action_path,out)
+        layer=artifact['collision_layer']
+        self.assertTrue(layer['removed_wall_segments_m'])
+        self.assertTrue(layer['wall_segments_m'])
+        for segment in layer['wall_segments_m']+layer['removed_wall_segments_m']:
+            self.assertIsInstance(segment,list)
+            self.assertTrue(all(isinstance(point,list) for point in segment))
+        self.assertEqual(json.loads((out/'collision_layer.json').read_text()),layer)
+        checked=op.check(out)
+        self.assertTrue(checked['checks']['collision_layer_recomputed'],checked)
+        self.assertNotIn('current component inference abstains',checked['limitation'])
+        self.assertTrue(checked['passed'],checked)
+
     def test_shortened_wall_contacts_report_original_scene_index(self):
         mask=np.zeros((1,120,160),dtype=bool); mask[0,84:104,70:90]=True
         proposal=self.root/'index_masks.npz'; np.savez_compressed(proposal,masks=mask,scores=np.array([.93]),points_xy=np.array([[80.,94.]]))

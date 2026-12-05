@@ -410,14 +410,20 @@ def derive_collision_layer(scene,obj):
     kept=[]; kept_sources=[]; removed=[]
     for source_index,seg in enumerate(original):
         remain,cuts=subtract(seg); kept.extend(remain); kept_sources.extend([source_index]*len(remain)); removed.extend(cuts)
+    # Keep the in-memory artifact identical to its JSON round trip. Clipped
+    # segments are built from tuples above, while JSON arrays reload as lists.
+    # The collision layer is a persisted contract, so emit JSON-shaped points
+    # for both clipped and untouched source segments.
+    def json_segments(segments):
+        return [[[float(x),float(z)] for x,z in segment] for segment in segments]
     return {'schema':COLLISION_SCHEMA,
             'source_static_collision_sha256':hashlib.sha256(json.dumps(scene['static_collision'],sort_keys=True).encode()).hexdigest(),
             'object_mask_sha256':obj['inference'].get('mask_sha256'),
             'selected_mask_pixels_sha256':obj['inference'].get('selected_mask_pixels_sha256'),
             'object_bbox_xyxy_px':obj['inference']['bbox_xyxy_px'],
             'object_footprint_xz_m':[round(v,7) for v in bounds],
-            'wall_segments_m':kept,'wall_segment_source_indices':kept_sources,
-            'removed_wall_segments_m':removed,
+            'wall_segments_m':json_segments(kept),'wall_segment_source_indices':kept_sources,
+            'removed_wall_segments_m':json_segments(removed),
             'rule':'subtract only the segment portion inside the grounded mask-derived footprint; preserve unsupported portions',
             'provenance':'derived from immutable #32 static collision and selected object mask'}
 
@@ -731,7 +737,7 @@ def check(out):
     # the exact expected set remains derived from deterministic core outputs.
     if has_visual: checks['outputs'] &= 'visual_candidate.json' in actual
     return {'schema':CHECK_SCHEMA,'checks':checks,'passed':all(checks.values()),
-            'limitation':'RGB box dimensions and movability remain hypotheses; real paired RGB evidence was inspected but the current component inference abstains, and static #32 geometry may still contain the object footprint.'}
+            'limitation':'RGB box dimensions and movability remain hypotheses; RGB component inference may abstain when color evidence is unreliable, and static #32 geometry may still contain the object footprint.'}
 
 
 def fake_provider(rgba_path,output,weights):

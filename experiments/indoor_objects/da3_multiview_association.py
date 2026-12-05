@@ -20,6 +20,9 @@ from ..indoor_static import da3_geometry, da3_observation
 SCHEMA = 'pwm.da3-multiview-association.v1'
 CHECK_SCHEMA = 'pwm.da3-multiview-association-check.v1'
 MIN_PIXELS = 12
+MIN_PROPOSAL_IOU = 0.80
+MAX_DEPTH_SAMPLES = 4096
+MAX_CANDIDATE_EXTENT_M = 3.0
 
 
 def sha(path: Path) -> str:
@@ -31,7 +34,7 @@ def mask_sha(mask: np.ndarray) -> str:
 
 
 def robust_geometry(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
-                    extrinsics: np.ndarray, *, scale: float = 1.0) -> dict:
+                    extrinsics: np.ndarray, frame_index: int, *, scale: float = 1.0) -> dict:
     """Return robust metric point summaries for one aligned proposal mask."""
     if mask.shape != depth.shape or mask.dtype != np.bool_:
         raise ValueError('mask and depth must share a boolean processed grid')
@@ -41,6 +44,9 @@ def robust_geometry(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
     y, x, z = y[valid], x[valid], z[valid]
     if len(z) < MIN_PIXELS:
         raise ValueError('insufficient finite positive depth in proposal')
+    if len(z) > MAX_DEPTH_SAMPLES:
+        sample = np.linspace(0, len(z) - 1, MAX_DEPTH_SAMPLES, dtype=np.int64)
+        y, x, z = y[sample], x[sample], z[sample]
     median = float(np.median(z))
     mad = float(np.median(np.abs(z - median)))
     tolerance = max(0.08, 3.5 * 1.4826 * mad)
@@ -51,16 +57,26 @@ def robust_geometry(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
     pixels = np.stack((x, y, np.ones_like(x)), axis=1).astype(np.float64)
     rays = pixels @ np.linalg.inv(intrinsics).T
     camera = rays * z[:, None]
-    world = da3_geometry.camera_to_shared_world(camera[None], extrinsics[None])[0] * scale
+    poses = np.asarray(extrinsics, dtype=np.float64)
+    if poses.ndim != 3 or not 0 <= frame_index < len(poses):
+        raise ValueError('full DA3 extrinsics and valid proposal frame index are required')
+    # camera_to_shared_world anchors its first pose at frame 0. Supplying the
+    # anchor pose and this proposal's pose preserves a common world frame.
+    points = np.stack((np.zeros_like(camera), camera), axis=0)
+    pair_poses = np.stack((poses[0], poses[frame_index]), axis=0)
+    world = da3_geometry.camera_to_shared_world(points, pair_poses)[1] * scale
     if not np.isfinite(world).all():
         raise ValueError('non-finite world points')
     low, high = np.percentile(world, [5, 95], axis=0)
+    extent = high - low
+    if np.any(extent > MAX_CANDIDATE_EXTENT_M):
+        raise ValueError('candidate bounds exceed compact-object extent limit (3.0 m)')
     sample_idx = np.linspace(0, len(world) - 1, min(32, len(world)), dtype=np.int64)
     return {'centroid_world': np.median(world, axis=0).tolist(),
             'bounds_world': [low.tolist(), high.tolist()],
             'world_points_sample': world[sample_idx].tolist(),
             'point_count': int(len(world)), 'depth_median': median,
-            'depth_mad': mad, 'world_points': world.tolist()}
+            'depth_mad': mad}
 
 
 def _read_inputs(proposal_run: Path, da3_run: Path, rgb_source: Path, *,
@@ -261,9 +277,14 @@ def compute(proposal_run: Path, da3_run: Path, rgb_source: Path, *,
             aligned = da3_mask_proxy.align_mask(mask, first, final)
             item = {'proposal_index': j, 'mask_sha256': mask_sha(aligned),
                     'sam2_iou_score': float(scores[j]), 'status': 'candidate'}
+            if scores[j] < MIN_PROPOSAL_IOU:
+                item.update(status='abstained',
+                            abstention_reason='sam2_iou_below_association_floor_0.80')
+                candidates.append(item)
+                continue
             try:
                 geom = robust_geometry(aligned, arrays['depth'][i], arrays['intrinsics'][i],
-                                       arrays['extrinsics'][i])
+                                       arrays['extrinsics'], frame_index=i)
                 item.update({k: geom[k] for k in ('centroid_world', 'bounds_world', 'world_points_sample', 'point_count',
                                                    'depth_median', 'depth_mad')})
             except ValueError as exc:

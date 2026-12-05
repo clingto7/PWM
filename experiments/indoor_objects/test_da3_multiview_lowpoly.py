@@ -14,14 +14,14 @@ class MultiviewLowpolyTests(unittest.TestCase):
     def fixture(self, root):
         assoc, proposals, rgb, da3, scene, proxy_json = [root / x for x in
             ('assoc', 'proposals', 'rgb', 'da3', 'scene', 'proxy.json')]
-        for path in (assoc, proposals / 'frames', rgb, da3, scene): path.mkdir(parents=True)
+        for path in (assoc, proposals, rgb, da3, scene): path.mkdir(parents=True)
         image = np.zeros((32, 32, 3), dtype=np.uint8); image[8:24, 9:23] = [220, 30, 50]
         Image.fromarray(image).save(rgb / 'frame.png')
         rgb_doc = {'schema':'pwm.rgb-observation.v1','frames':[{'file':'frame.png','sha256':lowpoly.sha(rgb/'frame.png')} ]}
         (rgb/'manifest.json').write_text(json.dumps(rgb_doc))
         mask = np.zeros((32,32),bool); mask[8:24,9:23]=True
-        np.savez_compressed(proposals/'frames/0000.npz', masks=np.stack([mask]))
-        pdoc={'schema':'test','frames':[{'file':'0000.npz','sha256':lowpoly.sha(proposals/'frames/0000.npz')} ]}
+        np.savez_compressed(proposals/'frame-00.npz', masks=np.stack([mask]))
+        pdoc={'schema':'pwm.sam2-framewise-proposals.v1','frames':[{'file':'frame-00.npz','sha256':lowpoly.sha(proposals/'frame-00.npz')} ]}
         (proposals/'manifest.json').write_text(json.dumps(pdoc))
         member={'frame_index':0,'proposal_index':0,'mask_sha256':'unused'}
         (assoc/'association.json').write_text(json.dumps({'selected':{'members':[member]}}))
@@ -54,6 +54,19 @@ class MultiviewLowpolyTests(unittest.TestCase):
             with patch.object(lowpoly.proxy,'check',return_value={'status':'complete'}):
                 with self.assertRaisesRegex(ValueError,'proposal index'):
                     lowpoly.build(assoc,proposals,rgb,da3,scene,proxy_json,root/'out')
+
+    def test_selected_proposal_uses_manifest_filename_and_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); inputs=self.fixture(root)
+            assoc,proposals,rgb,da3,scene,proxy_json=inputs
+            proxy_doc=json.loads(proxy_json.read_text())
+            index,frame,mask=lowpoly._associated_frame(assoc,proposals,rgb,proxy_doc)
+            self.assertEqual(index,0)
+            self.assertEqual(frame.name,'frame.png')
+            self.assertEqual(mask.sum(),224)
+            (proposals/'frame-00.npz').write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError,'manifest hash'):
+                lowpoly._associated_frame(assoc,proposals,rgb,proxy_doc)
 
     def test_proxy_checker_failure_prevents_provider_call(self):
         with tempfile.TemporaryDirectory() as tmp:

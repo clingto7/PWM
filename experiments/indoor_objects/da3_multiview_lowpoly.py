@@ -46,9 +46,11 @@ def _associated_frame(association_run, proposal_run, rgb_source, proxy_doc):
         raise ValueError('association has no valid selected frame index')
     member = min(candidates, key=lambda item: item[0])[1]
     rgb_doc = json.loads((Path(rgb_source) / 'manifest.json').read_text())
+    proposal_doc = json.loads((Path(proposal_run) / 'manifest.json').read_text())
     frames = rgb_doc['frames']; index = member['frame_index']
-    if not 0 <= index < len(frames):
-        raise ValueError('association frame index is outside RGB manifest')
+    proposal_frames = proposal_doc.get('frames')
+    if not 0 <= index < len(frames) or not isinstance(proposal_frames, list) or index >= len(proposal_frames):
+        raise ValueError('association frame index is outside RGB/proposal manifest')
     frame = Path(rgb_source) / frames[index]['file']
     if sha(frame) != frames[index]['sha256']:
         raise ValueError('selected RGB frame hash mismatch')
@@ -57,7 +59,13 @@ def _associated_frame(association_run, proposal_run, rgb_source, proxy_doc):
                            if x['frame_index'] == index), None)
     if lineage_member is None:
         raise ValueError('selected association frame has no checked scene mask lineage')
-    mask_path = Path(proposal_run) / 'frames' / f"{index:04d}.npz"
+    proposal_row = proposal_frames[index]
+    proposal_name = proposal_row.get('file') if isinstance(proposal_row, dict) else None
+    if not isinstance(proposal_name, str) or Path(proposal_name).name != proposal_name:
+        raise ValueError('invalid proposal artifact path in manifest')
+    mask_path = Path(proposal_run) / proposal_name
+    if mask_path.is_symlink() or not mask_path.is_file() or sha(mask_path) != proposal_row.get('sha256'):
+        raise ValueError('proposal artifact is missing or does not match manifest hash')
     with np.load(mask_path, allow_pickle=False) as data:
         masks = np.asarray(data['masks'], dtype=bool)
     proposal_index = member.get('proposal_index')

@@ -1,0 +1,91 @@
+"""Contract tests for the fail-closed #40 preflight."""
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+SPEC = importlib.util.spec_from_file_location('pwm_acceptance_harness', Path(__file__).with_name('harness.py'))
+harness = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(harness)
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+    return path
+
+
+class PreflightTests(unittest.TestCase):
+    def test_missing_runs_fail_closed_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = write(root / 'config.json', {'schema': 'pwm.acceptance-config.v1',
+                'inputs': {name: {} for name in harness.INPUTS}})
+            before = {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+            report = harness.evaluate(config)
+            self.assertFalse(report['passed'])
+            self.assertEqual(set(report['input_matrix']), set(harness.INPUTS))
+            self.assertTrue(all(not row['checks']['pipeline'] for row in report['input_matrix'].values()))
+            self.assertEqual(before, {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()})
+
+    def test_each_input_uses_its_own_pipeline_checker_and_scene_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            actions = write(root / 'actions.json', {'actions': [
+                {'move': {'forward': 1}, 'look_delta_deg': [0, 0], 'jump': False, 'dt_s': .1}]})
+            seen = []
+            def fake_checker(script, arguments, **kwargs):
+                seen.append((script, tuple(arguments)))
+                return {'passed': True}
+            with patch.object(harness, 'run_checker', side_effect=fake_checker):
+                for name, (_, scene_rel, replay_rel) in harness.PIPELINES.items():
+                    run = root / name
+                    scene = write(run / scene_rel, {'trusted_extent': {'source': 'fixture',
+                        'area_m2': 1, 'polygon_xz_m': [[0, 0], [1, 0], [1, 1]]}})
+                    replay_root = run / replay_rel if replay_rel else root / 'multi-controller' / 'replay.json'
+                    write(replay_root, {'actions_sha256': harness.sha(actions),
+                        'scene_sha256': harness.sha(scene), 'steps': []})
+                    obj = write(root / (name + '-object') / 'replay.json', {
+                        'actions_sha256': harness.sha(actions), 'scene_sha256': harness.sha(scene), 'steps': []})
+                    v2v = root / (name + '-v2v')
+                    write(v2v / 'action_timeline.json', {'actions_sha256': harness.sha(actions),
+                        'scene_sha256': harness.sha(scene)})
+                    if name == 'video':
+                        write(run / 'source.json', {'semantic_actions_sha256': harness.sha(actions)})
+                    row = harness._check_input(name, {'pipeline': str(run),
+                        'controller': str(replay_root.parent) if name == 'multi' else None,
+                        'object': str(obj.parent), 'v2v': str(v2v), 'actions': str(actions)},
+                        root, 10)
+                    self.assertTrue(row['checks']['scene_action_links'], name)
+                    self.assertEqual(row['semantic_action_class'], 'pwm.first-person-semantic-actions.v1')
+            scripts = [item[0] for item in seen if item[0] in {
+                'experiments/indoor_static/single_input.py',
+                'experiments/indoor_static/run.py', 'experiments/first_person/video.py'}]
+            self.assertEqual(scripts, [harness.PIPELINES[name][0] for name in harness.INPUTS])
+            self.assertTrue(any(str(root / 'single' / 'scene-chain' / 'scene' / 'scene.json') in
+                map(str, args) for script, args in seen if script.endswith('edenlive_online_check.py')))
+
+    def test_human_queue_only_lists_verified_generated_model_video(self):
+        report = {'input_matrix': {
+            'single': {'generated_video': {'path': '/run/model/final.mp4', 'sha256': 'abc'}},
+            'multi': {'generated_video': None}, 'video': {'generated_video': None}}}
+        with patch.object(harness, 'evaluate', return_value=report):
+            queue = harness.review_queue('unused.json')
+        self.assertFalse(queue['auto_pass_allowed'])
+        self.assertEqual(queue['items'], [{'input': 'single',
+            'video_path': '/run/model/final.mp4', 'video_sha256': 'abc'}])
+
+    def test_first_step_object_push_counts_as_contact_displacement(self):
+        object_replay = {'object': {'pose': {'position_m': [0, 0, 0]}},
+            'steps': [{'contact': {'type': 'player_object_contact'},
+                       'object': {'pose': {'position_m': [0.1, 0, 0]}}}]}
+        behavior = harness._replay_behavior({'steps': []}, object_replay, 0)
+        self.assertTrue(behavior['object_contact_displacement'])
+
+
+if __name__ == '__main__':
+    unittest.main()

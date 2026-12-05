@@ -1,0 +1,11 @@
+{
+  "schema": "pwm.acceptance-config.v1",
+  "development_sample": null,
+  "thresholds": "thresholds.example.json",
+  "inputs": {
+    "single": {"pipeline": null, "object": null, "v2v": null, "actions": null},
+    "multi": {"pipeline": null, "controller": null, "object": null, "v2v": null, "actions": null},
+    "video": {"pipeline": null, "object": null, "v2v": null, "actions": null}
+  },
+  "review_record": null
+}

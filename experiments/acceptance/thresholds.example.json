@@ -1,0 +1,7 @@
+{
+  "schema": "pwm.acceptance-thresholds.v1",
+  "frozen_from_sha256": null,
+  "values": {
+    "maximum_elapsed_time_s": null
+  }
+}

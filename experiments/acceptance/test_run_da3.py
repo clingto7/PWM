@@ -135,6 +135,27 @@ class RouteRunnerTests(unittest.TestCase):
         self.assertEqual(rejected, result["stages"]["chain_check"]["result"])
         accept.assert_not_called()
 
+    def test_video_route_binds_lineage_record_not_hash_manifest(self):
+        output = self.root / "video-out"
+        def fake_video(_rgb, actions, _weights, dest, _device, **_kwargs):
+            for name in ("scene", "replay", "proxy"):
+                (dest / "da3_chain" / name).mkdir(parents=True)
+            lineage = {"status": "complete", "source": {
+                "observation_directory": str(self.rgb.resolve())},
+                "semantic_actions": {"file": str(actions.resolve()),
+                                     "sha256": run_da3.sha(actions)}}
+            (dest / "lineage.json").write_text(json.dumps(lineage))
+            (dest / "manifest.json").write_text('{"status":"complete"}')
+            return lineage
+        with patch.object(run_da3.video_da3_chain, "run", fake_video), \
+             patch.object(run_da3.video_da3_chain, "check", return_value={"passed": True}), \
+             patch.object(run_da3.da3, "evaluate", return_value={"valid": True}):
+            result = run_da3.run("video", self.rgb, self.actions, self.weights, output, "cpu")
+            audit = run_da3.check(output)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["stages"]["da3_chain"]["record"], "chain/lineage.json")
+        self.assertTrue(audit["passed"], audit)
+
     def test_object_evidence_requires_pair_and_multiview_route(self):
         with self.assertRaises(ValueError):
             run_da3.run("single", self.rgb, self.actions, self.weights, self.root / "out",

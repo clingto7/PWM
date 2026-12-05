@@ -92,7 +92,7 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         manifest["stages"]["da3_chain"] = {
             "status": result.get("status", "failed"),
             "elapsed_s": round(time.perf_counter() - tick, 6),
-            "record": (chain_dir / ("manifest.json" if route == "video" else "chain.json")).relative_to(output).as_posix(),
+            "record": (chain_dir / ("lineage.json" if route == "video" else "chain.json")).relative_to(output).as_posix(),
             "record_sha256": None,
         }
         record_path = output / manifest["stages"]["da3_chain"]["record"]

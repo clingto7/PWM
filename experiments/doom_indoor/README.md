@@ -34,11 +34,14 @@ independent barrel in the second room. This fixed waypoint makes the pilot
 exercise a movable object from one RGB image; selection does not inspect engine
 objects, coordinates, depth, or other diagnostics. The manifest records the
 selected tic and hashes the unchanged source RGB bytes. `multi` has sparse survey
-frames; `video` has every successive 35 Hz survey frame and a lossless FFV1
-`rgb.mkv` in frame order. A consumer may read `rgb.mkv` at 35 fps or the
-manifest's PPM list in order. `held_out` contains its own continuous frames
-for evaluation only. The video manifest's tic and action list is authoritative
-for aligning decoded frames. ViZDoom's weapon overlay is disabled through
+frames; `video` has the continuous survey segment from observation index 180
+through the end of the route (122 frames), covering the second room and its
+independent barrel. It does not package the whole survey. The segment stays in
+chronological order at 35 Hz and uses lossless FFV1 `rgb.mkv`; a consumer may
+read that video or the manifest's PPM list in order. `held_out` contains its own
+separate continuous frames for evaluation only. The video manifest's tic and
+action list is authoritative for aligning decoded frames. ViZDoom's weapon
+overlay is disabled through
 `set_render_weapon(False)` before engine initialization.
 
 `diagnostics/` contains the generated WAD and `engine.json` with player

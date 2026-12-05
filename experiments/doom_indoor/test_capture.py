@@ -63,8 +63,12 @@ class CaptureContractTest(unittest.TestCase):
             self.assertEqual(len(json.loads((a / "observations/single/manifest.json").read_text())["frames"]), 1)
             single = json.loads((a / "observations/single/manifest.json").read_text())["frames"][0]
             self.assertEqual(single["tic"], 225)
-            self.assertGreater(len(json.loads((a / "observations/video/manifest.json").read_text())["frames"]),
-                               len(json.loads((a / "observations/multi/manifest.json").read_text())["frames"]))
+            video_frames = json.loads((a / "observations/video/manifest.json").read_text())["frames"]
+            self.assertEqual(len(video_frames), 122)
+            self.assertEqual([frame['file'] for frame in video_frames],
+                             [f'{index:04d}.ppm' for index in range(180, 302)])
+            self.assertEqual([frame['tic'] for frame in video_frames],
+                             list(range(video_frames[0]['tic'], video_frames[0]['tic'] + 122)))
             multi = json.loads((a / 'observations/multi/manifest.json').read_text())['frames']
             close_pairs = [(first, second) for i, first in enumerate(multi)
                            for second in multi[i + 1:]
@@ -105,7 +109,7 @@ class CaptureContractTest(unittest.TestCase):
             probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
                                     '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1',
                                     str(video)], check=True, capture_output=True, text=True)
-            self.assertEqual(int(probe.stdout.strip()), len(json.loads((a / 'observations/video/manifest.json').read_text())['frames']))
+            self.assertEqual(int(probe.stdout.strip()), len(video_frames))
 
 
 if __name__ == "__main__":

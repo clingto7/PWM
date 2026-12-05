@@ -274,8 +274,12 @@ def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thr
     elapsed = ledger.get('total_wall_s')
     elapsed_ok = (isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and
                   isinstance(max_elapsed, (int, float)) and elapsed <= max_elapsed)
-    doorway_column, geometry_ok = _heldout_checks(heldout, geometry_thresholds,
-                                                   landmark_required)
+    support_thresholds = (geometry_thresholds.get('minimum_supported_route_fraction')
+                          if isinstance(geometry_thresholds, dict) else None)
+    route_support_threshold = (support_thresholds.get(name)
+                               if isinstance(support_thresholds, dict) else None)
+    doorway_column, geometry_ok, observed_landmarks = _heldout_checks(
+        heldout, geometry_thresholds, landmark_required, route_support_threshold)
     checks = {'pipeline': results['pipeline']['passed'],
               'controller': results.get('controller', {'passed': True})['passed'],
               'object': results['object']['passed'], 'v2v': results['v2v']['passed'],
@@ -293,6 +297,9 @@ def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thr
             'semantic_action_class': _action_class(actions),
             'generated_video': {'path': model_video[0], 'sha256': model_video[1]} if model_video else None,
             'trusted_extent': extent if trusted else None,
+            'held_out_landmarks': {'applicable': landmark_required,
+                                   'observed_pass': observed_landmarks,
+                                   'policy_satisfied': doorway_column},
             'held_out_evaluation': heldout}
 
 
@@ -304,7 +311,13 @@ def _finite_threshold(value):
     return _finite_metric(value) and 0 <= value <= 1
 
 
-def _heldout_checks(heldout, thresholds, landmark_required):
+def _route_support_thresholds_valid(values):
+    thresholds = values.get('minimum_supported_route_fraction') if isinstance(values, dict) else None
+    return (isinstance(thresholds, dict) and set(thresholds) == set(INPUTS) and
+            all(_finite_threshold(thresholds.get(name)) for name in INPUTS))
+
+
+def _heldout_checks(heldout, thresholds, landmark_required, route_support_threshold):
     metrics = heldout.get('metrics', {})
     landmark_pass = bool(heldout.get('valid') and
         _finite_metric(metrics.get('doorway_sample_passability_fraction')) and
@@ -313,15 +326,17 @@ def _heldout_checks(heldout, thresholds, landmark_required):
         metrics.get('fixed_column_blocked_by_wall') is True)
     doorway_column = (landmark_pass if landmark_required is True else
                       bool(heldout.get('valid') and landmark_required is False))
+    support_threshold = route_support_threshold
     geometry = bool(heldout.get('valid') and isinstance(thresholds, dict) and
-        _finite_threshold(thresholds.get('minimum_supported_route_fraction')) and
+        _finite_threshold(support_threshold) and
         _finite_threshold(thresholds.get('minimum_doorway_sample_passability_fraction')) and
         _finite_metric(metrics.get('supported_route_fraction')) and
-        metrics['supported_route_fraction'] >= thresholds['minimum_supported_route_fraction'] and
+        metrics['supported_route_fraction'] >= support_threshold and
         (landmark_required is False or
          (_finite_metric(metrics.get('doorway_sample_passability_fraction')) and
           metrics['doorway_sample_passability_fraction'] >= thresholds['minimum_doorway_sample_passability_fraction'])))
-    return doorway_column, geometry
+    observed_landmarks = landmark_pass if heldout.get('valid') else None
+    return doorway_column, geometry, observed_landmarks
 
 
 def _landmark_coverage(matrix, values):
@@ -377,6 +392,8 @@ def evaluate(config_path):
                     set(review.get('reviewed_video_sha256', [])) == set(generated))
     checks = {'config_schema': config.get('schema') == 'pwm.acceptance-config.v1',
               'thresholds_frozen_to_development_sample': frozen,
+              'per_route_supported_route_thresholds': bool(
+                  frozen and _route_support_thresholds_valid(geometry_thresholds)),
               'held_out_landmark_coverage': bool(frozen and landmark_coverage_ok),
               'same_semantic_action_class': same_class,
               'all_input_preflights': all(all(row['checks'].values()) for row in matrix.values()),

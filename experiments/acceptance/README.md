@@ -64,15 +64,18 @@ Landmark applicability is a frozen, explicit per-route policy in
 `thresholds.json` (`values.landmark_applicability`). Set each of `single`,
 `multi`, and `video` to `true` when doorway and column checks apply, or `false`
 when that route's trusted extent does not claim those landmarks. All three
-values must be booleans. A non-applicable route is still scored and must meet
-the minimum supported-route fraction; its landmark measurements remain in the
+values must be booleans. A non-applicable route is still scored and must meet its own minimum supported-route
+fraction from `values.minimum_supported_route_fraction` (an exact map for all
+three routes, each value in `[0, 1]`); its landmark measurements remain in the
 report, but do not gate it. Every applicable route must meet the doorway
 passability minimum and pass full doorway and column checks. Set
 `minimum_landmark_routes` to an integer from 1 to 3; at least that many routes
 must be declared applicable, and every declared route must pass. This keeps
 landmark checks in aggregate while allowing a single-image route to have a
-smaller trusted extent. Missing or malformed policy, thresholds, or frozen
-development-sample hash fails closed. The example leaves values null and makes
+smaller trusted extent. Missing or malformed policy, per-route thresholds, or frozen
+development-sample hash fails closed. The row reports landmark applicability,
+observed pass/fail, and policy satisfaction separately, so a satisfied waiver
+is not presented as an observed landmark pass. The example leaves values null and makes
 no acceptance claim.
 
 ```sh

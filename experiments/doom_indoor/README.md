@@ -38,10 +38,11 @@ frames; `video` keeps the continuous survey segment from observation index 180
 through the end of the route (122 frames), covering the second room and its
 independent barrel. The additional `room_video` package contains every survey
 observation from the first captured frame at tic 1 through the final frame at
-tic 302 (302 frames total), including the first room. Both stay in chronological order
-at 35 Hz and use lossless FFV1 `rgb.mkv`; the manifest records frame count, tic,
-and ordered PPM names for alignment. `held_out` contains its own separate
-continuous frames for evaluation only. ViZDoom's weapon
+tic 302 (302 frames total), including the first room. Both stay in chronological
+order at 35 Hz and use lossless FFV1 `rgb.mkv`; each manifest's ordered frame
+records provide the tics for alignment, and `room_video` also records its frame
+count. `held_out` contains its own separate continuous frames for evaluation
+only. ViZDoom's weapon
 overlay is disabled through
 `set_render_weapon(False)` before engine initialization.
 

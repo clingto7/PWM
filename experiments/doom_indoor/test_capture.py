@@ -65,6 +65,8 @@ class CaptureContractTest(unittest.TestCase):
             self.assertEqual(single["tic"], 225)
             video_frames = json.loads((a / "observations/video/manifest.json").read_text())["frames"]
             self.assertEqual(len(video_frames), 122)
+            video_manifest = json.loads((a / "observations/video/manifest.json").read_text())
+            self.assertEqual(video_manifest["video"], {"file": "rgb.mkv", "codec": "ffv1", "fps": 35})
             room_video_manifest = json.loads((a / "observations/room_video/manifest.json").read_text())
             room_video_frames = room_video_manifest["frames"]
             self.assertEqual(room_video_manifest["route"], "survey")
@@ -84,6 +86,7 @@ class CaptureContractTest(unittest.TestCase):
             object_video = json.loads((a / "observations/object_video/manifest.json").read_text())
             self.assertEqual(object_video['route'], 'object_survey')
             self.assertEqual(object_video['video']['codec'], 'ffv1')
+            self.assertEqual(object_video['video'], {"file": "rgb.mkv", "codec": "ffv1", "fps": 35})
             self.assertEqual(object_video['frames'][0]['tic'], 211)
             self.assertEqual(object_video['frames'][-1]['tic'], object_multi['frames'][-1]['tic'])
             self.assertEqual([frame['file'] for frame in video_frames],

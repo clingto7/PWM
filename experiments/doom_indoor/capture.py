@@ -191,8 +191,9 @@ def capture(root):
                     'route': route_name, 'seed': SEED, 'camera': {'width': 320, 'height': 240, 'format': 'RGB24', 'fov_degrees': 90, 'pose': 'unknown'},
                     **({'mode': 'sparse-multiview'} if name == 'object_multi' else {}),
                     'actions': action_log[:max(indices)] if indices else [], 'frames': frames,
-                    'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35,
-                              'frame_count': len(frames)} if name in ('video', 'object_video', 'room_video') else None,
+                    'video': ({'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35,
+                               **({'frame_count': len(frames)} if name == 'room_video' else {})}
+                              if name in ('video', 'object_video', 'room_video') else None),
                 })
                 if name in ('video', 'object_video', 'room_video'):
                     subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
@@ -225,7 +226,10 @@ def check(root):
                  '-show_entries', 'stream=nb_read_frames',
                  '-of', 'default=nokey=1:noprint_wrappers=1', str(video)],
                 check=True, capture_output=True, text=True)
-            assert int(probe.stdout.strip()) == manifest['video']['frame_count'] == len(manifest['frames'])
+            decoded_frames = int(probe.stdout.strip())
+            assert decoded_frames == len(manifest['frames'])
+            if name == 'room_video':
+                assert manifest['video']['frame_count'] == decoded_frames
     assert (root / 'diagnostics' / 'engine.json').exists()
     print('capture check OK')
 

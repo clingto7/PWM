@@ -238,3 +238,31 @@ model weights or contact a remote server:
 ```sh
 python3 -m unittest experiments.indoor_static.test_da3_single_chain -v
 ```
+# Issue #41 window pose pilot
+
+`da3_window_pose.py` is the first diagnostic stage for Issue #41. It accepts a
+verified FFV1 35 fps Doom RGB observation package and local DA3 weights, selects
+the complete route at a deterministic five-frame stride (plus the final frame),
+and runs independent DA3 observations in windows of at most 12 frames with four
+shared frames between adjacent windows.
+
+Each window is calibrated from its own RGB-derived DA3 depth with
+`fit_floor_support` and the existing 1.6 m eye-height prior. Adjacent window
+camera centers are then compared in the calibrated floor basis using a proper
+2D similarity fit. Poor baselines, near-collinear overlap paths, implausible
+scale, and high residuals are recorded as abstentions. In particular, turning
+in place can yield four shared frames but no useful translational baseline; the
+pilot records that degeneracy and does not create a trusted global transform.
+
+Run with `python experiments/indoor_static/da3_window_pose.py run <ffv1-package>
+<output> --weights <local-da3-weights> --device cpu|cuda`. Validate an existing
+output with `python experiments/indoor_static/da3_window_pose.py check <output>`.
+The checker reauthenticates the source video/frame lineage, verifies each
+window's adapted RGB manifest and DA3 observation hashes, reruns the floor fit,
+and recomputes the alignment diagnostics.
+
+The manifest is versioned and records source, per-window, observation, and
+artifact hashes plus timing and failure stage. This pilot produces pose
+diagnostics only. It does not fuse window coordinate systems into a global
+trajectory or scene, and it does not use Doom engine poses, map geometry, or
+other engine truth. A completed pilot run is not completion of Issue #41.

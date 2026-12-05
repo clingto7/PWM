@@ -1,14 +1,48 @@
 import unittest
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from experiments.indoor_objects.da3_multiview_association import (
     associate_candidates,
+    candidate_eligibility,
+    check,
     robust_geometry,
 )
 
 
 class RobustGeometryTests(unittest.TestCase):
+    def test_candidate_eligibility_rejects_high_wall_texture_and_accepts_grounded_prop(self):
+        wall = np.zeros((100, 120), dtype=bool)
+        wall[12:46, 8:112] = True
+        result = candidate_eligibility(wall)
+        self.assertFalse(result['eligible'])
+        self.assertIn('bbox_too_wide_for_compact_candidate', result['abstention_reasons'])
+        self.assertIn('candidate_not_grounded_in_lower_image', result['abstention_reasons'])
+
+        prop = np.zeros_like(wall)
+        prop[60:84, 48:70] = True
+        result = candidate_eligibility(prop)
+        self.assertTrue(result['eligible'])
+        self.assertEqual(result['abstention_reasons'], [])
+        self.assertEqual(result['measurements']['bottom_fraction'], 0.84)
+
+    def test_checker_recomputes_artifact_and_rejects_tampering(self):
+        artifact = {'schema': 'synthetic', 'frames': [], 'status': 'abstained',
+                    'selected': None, 'policy': {'candidate_eligibility': True}}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            (output / 'association.json').write_text(json.dumps(artifact))
+            with patch('experiments.indoor_objects.da3_multiview_association.compute', return_value=artifact):
+                result = check(output, Path(tmp), Path(tmp), Path(tmp))
+                self.assertTrue(result['passed'])
+                artifact['policy']['candidate_eligibility'] = False
+                with self.assertRaisesRegex(ValueError, 'deterministic recomputation'):
+                    check(output, Path(tmp), Path(tmp), Path(tmp))
+
     def test_backprojects_metric_mask_to_shared_world_bounds(self):
         mask = np.zeros((12, 16), dtype=bool)
         mask[3:9, 5:11] = True

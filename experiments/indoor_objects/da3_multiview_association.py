@@ -23,6 +23,13 @@ MIN_PIXELS = 12
 MIN_PROPOSAL_IOU = 0.80
 MAX_DEPTH_SAMPLES = 4096
 MAX_CANDIDATE_EXTENT_M = 3.0
+ELIGIBILITY_POLICY = {'minimum_mask_pixels': 24, 'minimum_area_fraction': 0.002,
+                      'minimum_fill_fraction': 0.28, 'minimum_aspect_ratio': 0.18,
+                      'maximum_aspect_ratio': 5.0, 'minimum_bbox_width_px': 5,
+                      'minimum_bbox_height_px': 5, 'maximum_bbox_width_fraction': 0.55,
+                      'maximum_bbox_height_fraction': 0.48,
+                      'maximum_edge_margin_fraction': 0.01,
+                      'minimum_bottom_fraction': 0.58}
 
 
 def sha(path: Path) -> str:
@@ -31,6 +38,45 @@ def sha(path: Path) -> str:
 
 def mask_sha(mask: np.ndarray) -> str:
     return hashlib.sha256(np.packbits(mask.reshape(-1), bitorder='little').tobytes()).hexdigest()
+
+
+def candidate_eligibility(mask: np.ndarray) -> dict:
+    """Apply objective 2D compactness and lower-frame grounding checks."""
+    if mask.ndim != 2 or mask.dtype != np.bool_:
+        raise ValueError('eligibility mask must be a boolean HxW plane')
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    count = len(xs)
+    if count == 0:
+        return {'eligible': False, 'measurements': {'mask_pixels': 0},
+                'abstention_reasons': ['empty_mask']}
+    x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()+1), int(ys.max()+1)
+    bw, bh = x1-x0, y1-y0
+    fill = count / (bw * bh)
+    aspect = bw / max(1, bh)
+    edge = max(2, int(w * ELIGIBILITY_POLICY['maximum_edge_margin_fraction']))
+    reasons = []
+    if count < max(ELIGIBILITY_POLICY['minimum_mask_pixels'], int(w*h*ELIGIBILITY_POLICY['minimum_area_fraction'])):
+        reasons.append('mask_too_small')
+    if x0 < edge or y0 < edge or x1 > w-edge or y1 > h-edge: reasons.append('bbox_near_image_edge')
+    if fill < ELIGIBILITY_POLICY['minimum_fill_fraction']: reasons.append('bbox_fill_too_low')
+    if bw < ELIGIBILITY_POLICY['minimum_bbox_width_px'] or bh < ELIGIBILITY_POLICY['minimum_bbox_height_px']:
+        reasons.append('bbox_too_small')
+    if not ELIGIBILITY_POLICY['minimum_aspect_ratio'] <= aspect <= ELIGIBILITY_POLICY['maximum_aspect_ratio']:
+        reasons.append('aspect_ratio_out_of_range')
+    if bw >= w * ELIGIBILITY_POLICY['maximum_bbox_width_fraction']:
+        reasons.append('bbox_too_wide_for_compact_candidate')
+    if bh >= h * ELIGIBILITY_POLICY['maximum_bbox_height_fraction']:
+        reasons.append('bbox_too_tall_for_compact_candidate')
+    bottom_fraction = y1 / h
+    if bottom_fraction < ELIGIBILITY_POLICY['minimum_bottom_fraction']:
+        reasons.append('candidate_not_grounded_in_lower_image')
+    return {'eligible': not reasons,
+            'measurements': {'mask_pixels': int(count), 'bbox_xyxy': [x0, y0, x1, y1],
+                             'bbox_width_fraction': bw/w, 'bbox_height_fraction': bh/h,
+                             'fill_fraction': fill, 'aspect_ratio': aspect,
+                             'bottom_fraction': bottom_fraction},
+            'abstention_reasons': reasons}
 
 
 def robust_geometry(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
@@ -252,6 +298,7 @@ def compute(proposal_run: Path, da3_run: Path, rgb_source: Path, *,
                 'frames': frames, 'pose_diagnostics': poses,
                 'candidate_geometry': 'not_computed_mask_alignment_unverified',
                 'association_policy': {'minimum_independent_views': 3,
+                                       'candidate_eligibility': ELIGIBILITY_POLICY,
                                        'selected_view_support': 0,
                                        'required_evidence': ['geometric_consistency', 'high_sam2_iou',
                                                              'independent_view_support']},
@@ -277,6 +324,13 @@ def compute(proposal_run: Path, da3_run: Path, rgb_source: Path, *,
             aligned = da3_mask_proxy.align_mask(mask, first, final)
             item = {'proposal_index': j, 'mask_sha256': mask_sha(aligned),
                     'sam2_iou_score': float(scores[j]), 'status': 'candidate'}
+            eligibility = candidate_eligibility(aligned)
+            item['eligibility'] = eligibility
+            if not eligibility['eligible']:
+                item.update(status='abstained',
+                            abstention_reason=';'.join(eligibility['abstention_reasons']))
+                candidates.append(item)
+                continue
             if scores[j] < MIN_PROPOSAL_IOU:
                 item.update(status='abstained',
                             abstention_reason='sam2_iou_below_association_floor_0.80')
@@ -307,6 +361,7 @@ def compute(proposal_run: Path, da3_run: Path, rgb_source: Path, *,
             'pose_diagnostics': poses,
             'association': association,
             'association_policy': {'minimum_independent_views': 3,
+                                   'candidate_eligibility': ELIGIBILITY_POLICY,
                                    'selected_view_support': selected['independent_view_support'] if selected else 0,
                                    'required_evidence': ['geometric_consistency', 'high_sam2_iou',
                                                          'independent_view_support']},

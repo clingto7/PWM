@@ -41,6 +41,7 @@ class FramewiseProposals(unittest.TestCase):
         mask[0, 4:8, 5:9] = True
         np.savez_compressed(output, masks=mask, scores=np.array([0.75]),
                             points_xy=np.array([[6., 6.]], dtype=np.float32))
+        return output
 
     def test_eight_ordered_frames_roundtrip_and_hash_validation(self):
         out = self.root / 'proposals'
@@ -56,6 +57,45 @@ class FramewiseProposals(unittest.TestCase):
             stream.write(b'corrupt')
         with self.assertRaisesRegex(ValueError, 'hash mismatch'):
             mp.check(out, self.source)
+
+    def test_checker_rehashes_weights_and_rejects_nonfinite_timing(self):
+        out = self.root / 'proposals'
+        mp.run(self.source, self.weights, out, 'cpu', self.provider)
+        doc_path = out / 'manifest.json'
+        doc = json.loads(doc_path.read_text())
+        doc['inference_seconds_total'] = float('nan')
+        doc_path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'total inference timing'):
+            mp.check(out, self.source)
+        doc['inference_seconds_total'] = float('inf')
+        doc_path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'total inference timing'):
+            mp.check(out, self.source)
+        doc['inference_seconds_total'] = 1.0
+        doc['frames'][0]['inference_seconds'] = float('nan')
+        doc_path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'per-frame inference timing'):
+            mp.check(out, self.source)
+        doc['frames'][0]['inference_seconds'] = float('inf')
+        doc_path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'per-frame inference timing'):
+            mp.check(out, self.source)
+        doc['frames'][0]['inference_seconds'] = True
+        doc_path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'per-frame inference timing'):
+            mp.check(out, self.source)
+        doc['frames'][0]['inference_seconds'] = 0.1
+        doc_path.write_text(json.dumps(doc))
+        (self.weights / 'model.safetensors').write_bytes(b'tampered weights')
+        with self.assertRaisesRegex(ValueError, 'weights path or hash mismatch'):
+            mp.check(out, self.source)
+
+    def test_run_rejects_provider_output_path_escape(self):
+        def escaping_provider(rgb, weights, output, device):
+            self.provider(rgb, weights, output, device)
+            return self.root / 'outside.npz'
+        with self.assertRaisesRegex(ValueError, 'unexpected output path'):
+            mp.run(self.source, self.weights, self.root / 'escaped', 'cpu', escaping_provider)
 
     def test_source_manifest_change_fails_check(self):
         out = self.root / 'proposals'

@@ -102,6 +102,7 @@ def _version(package):
 
 def run(source: Path, weights: Path, output: Path, device='cuda', provider=None):
     source, output = Path(source).absolute(), Path(output).absolute()
+    weights = Path(weights).resolve()
     if output.exists():
         raise ValueError('output directory already exists')
     manifest, frames, source_manifest_sha = read_source(source)
@@ -120,9 +121,13 @@ def run(source: Path, weights: Path, output: Path, device='cuda', provider=None)
         for frame, filename in zip(frames, filenames):
             target = output / filename
             started = time.perf_counter()
-            provider(frame['path'], weights, target, device)
+            returned = provider(frame['path'], weights, target, device)
+            if returned is None or Path(returned).absolute() != target.absolute():
+                raise ValueError('proposal provider returned an unexpected output path')
             timings.append((target, time.perf_counter() - started))
     for index, (frame, filename, (target, inference_seconds)) in enumerate(zip(frames, filenames, timings)):
+        if Path(target).absolute() != (output / filename).absolute():
+            raise ValueError('proposal provider returned an unexpected output path')
         with np.load(target, allow_pickle=False) as arrays:
             masks = np.asarray(arrays['masks'])
             scores = np.asarray(arrays['scores'])
@@ -138,7 +143,7 @@ def run(source: Path, weights: Path, output: Path, device='cuda', provider=None)
                 'source_frame_order': [{'file': e['file'], 'sha256': e['sha256']} for e in frames],
                 'camera': manifest['camera'],
                 'sam2': {'model': 'facebook/sam2.1-hiera-large',
-                         'weights_sha256': model_hash, 'device': device,
+                         'weights_path': str(weights), 'weights_sha256': model_hash, 'device': device,
                          'transformers_version': _version('transformers'),
                          'torch_version': _version('torch'),
                          'point_grid': {'columns': 16, 'rows': 9,
@@ -183,6 +188,19 @@ def check(output: Path, source: Path):
         raise ValueError('proposal manifest frame cardinality is invalid')
     if not isinstance(camera, dict) or type(camera.get('width')) is not int or type(camera.get('height')) is not int:
         raise ValueError('proposal manifest camera is invalid')
+    if (type(doc.get('inference_seconds_total')) not in (int, float)
+            or not np.isfinite(doc['inference_seconds_total']) or doc['inference_seconds_total'] < 0):
+        raise ValueError('invalid total inference timing')
+    model = doc.get('sam2')
+    expected_grid = {'columns': 16, 'rows': 9, 'normalized_range': [0.04, 0.96]}
+    if (not isinstance(model, dict) or model.get('model') != 'facebook/sam2.1-hiera-large'
+            or model.get('point_grid') != expected_grid
+            or model.get('proposal_rule') != 'best_iou_multimask_per_uniform_point'
+            or model.get('device') not in ('cpu', 'cuda')):
+        raise ValueError('unsupported SAM2 model or proposal configuration')
+    weights_path = Path(model.get('weights_path', ''))
+    if not weights_path.is_absolute() or weights_sha256(weights_path) != model.get('weights_sha256'):
+        raise ValueError('SAM2 weights path or hash mismatch')
     source_manifest, source_entries, manifest_hash = read_source(source)
     if manifest_hash != doc.get('source_manifest_sha256'):
         raise ValueError('source RGB manifest hash mismatch')
@@ -207,7 +225,8 @@ def check(output: Path, source: Path):
         _validate_arrays(masks, scores, points, camera['height'], camera['width'])
         if list(masks.shape) != row.get('mask_shape') or masks.shape[0] != row.get('proposal_count'):
             raise ValueError('proposal manifest shape/count mismatch')
-        if type(row.get('inference_seconds')) not in (int, float) or row['inference_seconds'] < 0:
+        timing = row.get('inference_seconds')
+        if type(timing) not in (int, float) or not np.isfinite(timing) or timing < 0:
             raise ValueError('invalid per-frame inference timing')
     if {p.name for p in output.iterdir()} != expected_files:
         raise ValueError('proposal output contains missing or unexpected files')

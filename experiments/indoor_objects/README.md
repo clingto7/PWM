@@ -11,17 +11,23 @@ across frames.
 
 ```sh
 python3 experiments/indoor_objects/multiview_proposals.py run \
-  path/to/observations/multi path/to/sam2.1-hiera-large \
+  path/to/doom-multi-da3-chain/adapted_rgb path/to/sam2.1-hiera-large \
   path/to/framewise-proposals --device cuda
 python3 experiments/indoor_objects/multiview_proposals.py check \
-  path/to/framewise-proposals path/to/observations/multi
+  path/to/framewise-proposals path/to/doom-multi-da3-chain/adapted_rgb
 ```
+
+For the original #31 package, use the `adapted_rgb` directory emitted by
+`experiments/doom_indoor/multi_da3_chain.py`; the original
+`observations/multi` manifest does not declare the required sparse-multiview
+mode.
 
 The output contains one compressed NPZ per source frame and a manifest linking
 each artifact to the exact source manifest SHA, ordered frame names and hashes,
-weights-tree hash, provider versions, per-frame timing, and proposal shapes.
-The checker rereads the source package and verifies that linkage, array
-integrity, hashes, and exact output inventory. This stage establishes no claim
+resolved weights path and tree hash, provider versions, per-frame timing, and
+proposal shapes. The checker rereads the source package and rehashes the weights
+directory while verifying that linkage, array integrity, hashes, and exact
+output inventory. This stage establishes no claim
 that any proposal is a movable object.
 
 `object_physics.py` consumes a saved #32 `scene.json`, its anchor RGB image, a

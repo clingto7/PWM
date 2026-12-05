@@ -43,6 +43,56 @@ class ObjectPhysics(unittest.TestCase):
         self.assertTrue((out/'scene/object.obj').is_file())
         self.assertEqual(len(list((out/'proxy').glob('*.png'))),3)
 
+    def test_fixture_mask_backend_and_derived_collision_layer(self):
+        mask=np.zeros((1,120,160),dtype=bool); mask[0,84:104,70:90]=True
+        proposals=self.root/'fixture_masks.npz'; np.savez_compressed(proposals,masks=mask,scores=np.array([.93]),points_xy=np.array([[80.,94.]]))
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals)
+        self.assertEqual(obj['inference']['mask_backend'],'sam2_uniform_points')
+        layer=op.derive_collision_layer(self.scene,obj)
+        self.assertEqual(layer['schema'],op.COLLISION_SCHEMA)
+        self.assertEqual(self.scene['static_collision']['wall_segments_m'],[[[-4,12],[4,12]]])
+        fixture_scene={**self.scene,'static_collision':{**self.scene['static_collision'],'wall_segments_m':[[[-4,obj['pose']['position_m'][2]],[4,obj['pose']['position_m'][2]]]]}}
+        layer=op.derive_collision_layer(fixture_scene,obj)
+        self.assertEqual(len(layer['removed_wall_segments_m']),1)
+        actions={'initial_position_m':[obj['pose']['position_m'][0],0,obj['pose']['position_m'][2]-obj['dimensions_m'][2]/2-.18-.08],
+                 'actions':[{'move':{'forward':1},'look_delta_deg':[0,0],'jump':False,'dt_s':.1}]}
+        action_path=self.root/'mask-actions.json'; action_path.write_text(json.dumps(actions))
+        out=self.root/'mask-run'; op.run(self.scene_path,self.rgb_path,action_path,out,proposals)
+        checked=op.check(out)
+        self.assertTrue(checked['passed'],checked)
+        self.assertTrue((out/'collision_layer.json').is_file())
+
+    def test_shortened_wall_contacts_report_original_scene_index(self):
+        mask=np.zeros((1,120,160),dtype=bool); mask[0,84:104,70:90]=True
+        proposal=self.root/'index_masks.npz'; np.savez_compressed(proposal,masks=mask,scores=np.array([.93]),points_xy=np.array([[80.,94.]]))
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposal)
+        x,_,z=obj['pose']['position_m']; x0,z0,x1,z1=op.box2d(obj)
+        source={'static_collision':{**self.scene['static_collision'],'wall_segments_m':[
+            [[x-.1,z],[x+.1,z]], [[-4,z],[4,z]] ]},'trusted_extent':self.scene['trusted_extent'],
+            'camera':self.scene['camera'],'scale_prior':self.scene['scale_prior']}
+        layer=op.derive_collision_layer(source,obj)
+        self.assertEqual(layer['wall_segment_source_indices'],[1,1])
+        geometry=op.ObjectGeometry(source,obj,layer)
+        contacts=geometry.contact(x0-.12,0,z)
+        self.assertEqual(contacts['wall_segment_indices'],[1])
+        self.assertEqual(source['static_collision']['wall_segments_m'],[[[x-.1,z],[x+.1,z]],[[-4,z],[4,z]]])
+
+    def test_checker_returns_failure_for_missing_mask_provenance(self):
+        mask=np.zeros((1,120,160),dtype=bool); mask[0,84:104,70:90]=True
+        proposal=self.root/'missing-provenance-masks.npz'; np.savez_compressed(proposal,masks=mask,scores=np.array([.93]),points_xy=np.array([[80.,94.]]))
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposal); x,_,z=obj['pose']['position_m']
+        actions={'initial_position_m':[x,0,z-obj['dimensions_m'][2]/2-.18-.08],
+                 'actions':[{'move':{},'look_delta_deg':[0,0],'jump':False,'dt_s':.1}]}
+        action_path=self.root/'missing-provenance-actions.json'; action_path.write_text(json.dumps(actions))
+        out=self.root/'missing-provenance-run'; op.run(self.scene_path,self.rgb_path,action_path,out,proposal)
+        artifact=json.loads((out/'replay.json').read_text()); artifact['mask_path']=None
+        (out/'replay.json').write_text(json.dumps(artifact,sort_keys=True,indent=2)+'\n')
+        manifest=json.loads((out/'manifest.json').read_text()); manifest['outputs_sha256']['replay.json']=op.sha(out/'replay.json')
+        (out/'manifest.json').write_text(json.dumps(manifest,sort_keys=True,indent=2)+'\n')
+        checked=op.check(out)
+        self.assertFalse(checked['passed'])
+        self.assertFalse(checked['checks']['inputs'])
+
     def test_player_pushes_candidate_without_changing_static_geometry(self):
         obj=op.infer_object(self.scene,self.rgb_path); x,_,z=obj['pose']['position_m']
         action_path=self.root/'push.json'; action_path.write_text(json.dumps({'initial_position_m':[x,0,z-obj['dimensions_m'][2]/2-.18-.08],'actions':[

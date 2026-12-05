@@ -143,9 +143,19 @@ def run(source: Path, actions: Path, weights: Path, output: Path, device: str,
     }
     _write_json(output / "lineage.json", lineage)
     hashes, directories = _tree(output)
-    _write_json(output / "manifest.json", {"schema": ADAPTER_SCHEMA,
-        "status": chain_result.get("status"), "outputs_sha256": hashes,
-        "output_directories": directories})
+    manifest = {"schema": ADAPTER_SCHEMA, "status": chain_result.get("status"),
+        "outputs_sha256": hashes, "output_directories": directories}
+    _write_json(output / "manifest.json", manifest)
+    if chain_result.get("status") == "complete":
+        report = check(output)
+        if not report["passed"]:
+            lineage["status"] = "failed"
+            lineage["failure"] = {"stage": "adapter_check", "checks": report.get("checks", {})}
+            _write_json(output / "lineage.json", lineage)
+            hashes, directories = _tree(output)
+            manifest.update(status="failed", outputs_sha256=hashes,
+                            output_directories=directories)
+            _write_json(output / "manifest.json", manifest)
     return lineage
 
 

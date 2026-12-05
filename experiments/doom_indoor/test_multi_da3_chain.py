@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -115,6 +116,21 @@ class DoomMultiDa3Test(unittest.TestCase):
             adapter.run(self.source, self.actions, self.weights, output, "cpu",
                         observation_provider=Provider())
         self.assertEqual(marker.read_text(), "x")
+
+    def test_outer_adapter_check_failure_changes_completed_chain_to_failed(self):
+        output = self.root / "outer-check-failure"
+        with patch.object(adapter, "check", return_value={"passed": False,
+                "checks": {"synthetic_rejection": False}}) as check:
+            result = adapter.run(self.source, self.actions, self.weights, output, "cpu",
+                                 observation_provider=Provider())
+        self.assertEqual(check.call_count, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failure"], {"stage": "adapter_check",
+                         "checks": {"synthetic_rejection": False}})
+        manifest = json.loads((output / "manifest.json").read_text())
+        self.assertEqual(manifest["status"], "failed")
+        report = adapter.check(output)
+        self.assertFalse(report["passed"])
 
 
 if __name__ == "__main__":

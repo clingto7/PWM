@@ -11,6 +11,8 @@ import argparse
 import hashlib
 import json
 import math
+import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,8 @@ import controller as first_person
 SCHEMA = 'pwm.indoor-object-physics.v1'
 CHECK_SCHEMA = 'pwm.indoor-object-check.v1'
 COLLISION_SCHEMA = 'pwm.indoor-object-collision-layer.v1'
+VISUAL_SCHEMA = 'pwm.indoor-object-visual-candidate.v1'
+VISUAL_FACE_TARGET = 5000
 MASS_DENSITY = 180.0  # uniform nominal kg/m^3 for all inferred box proxies
 FRICTION = 0.55       # uniform Coulomb coefficient
 PLAYER_RADIUS = 0.18
@@ -428,7 +432,162 @@ def render(scene,obj,state,size=(160,120)):
     return image
 
 
-def run(scene_path,rgb_path,actions_path,out,mask_path=None):
+def build_visual_candidate(rgb_path, mask_path, baseline_obj, output, scene=None, provider='hunyuan3d21', weights=None,
+                           provider_fn=None):
+    """Generate an optional render-only Hunyuan shape, preserving baseline fallback.
+
+    The provider receives the automatically prepared RGBA crop and an output GLB
+    path. It must return revision/parameter/latency metadata. No visual result
+    participates in collision or pose estimation.
+    """
+    output=Path(output); output.mkdir(parents=True,exist_ok=True)
+    started=time.perf_counter(); record={'schema':VISUAL_SCHEMA,'status':'fallback',
+        'provider':provider,'model_revision':None,'weights_sha256':None,'parameters':{},
+        'latency_seconds':None,'failure':None,'baseline_mesh':'scene/object.obj',
+        'candidate_mesh':None,'baseline_sha256':sha(output/'scene/object.obj'),
+        'source_rgb_sha256':sha(Path(rgb_path)),'selected_mask_sha256':sha(Path(mask_path)) if mask_path else None,
+        'pose_source':'#36 RGB mask inference','collision_source':'#36 axis aligned box proxy'}
+    try:
+        if mask_path is None:
+            raise ValueError('Hunyuan shape requires an explicit selected mask; automatic model segmentation is unavailable')
+        proposal_index=baseline_obj['inference'].get('mask_proposal_index')
+        if proposal_index is None:
+            raise ValueError('selected proposal index is missing')
+        proposals,_,_=load_mask_proposals(mask_path,tuple(np.asarray(__import__('PIL.Image',fromlist=['Image']).open(rgb_path).convert('RGB')).shape[:2]))
+        if proposal_index<0 or proposal_index>=len(proposals): raise ValueError('selected proposal index is out of range')
+        selected_pixels_hash=hashlib.sha256(np.packbits(proposals[proposal_index]).tobytes()).hexdigest()
+        if selected_pixels_hash!=baseline_obj['inference'].get('selected_mask_pixels_sha256'):
+            raise ValueError('selected proposal pixels differ from #36 inference mask')
+        record['selected_mask_pixels_sha256']=selected_pixels_hash
+        from skeleton_mesh_bridge import prepare_rgba
+        rgba_path=output/'visual_input.png'
+        rgba,crop=prepare_rgba(rgb_path,proposals[proposal_index])
+        rgba.save(rgba_path)
+        record['visual_input_sha256']=sha(rgba_path)
+        candidate=output/'visual_candidate.glb'
+        if provider_fn is None:
+            raise ValueError('Hunyuan provider is unavailable in this local runtime; use the A800 CLI')
+        metadata=provider_fn(rgba_path,candidate,weights)
+        if not candidate.is_file() or candidate.stat().st_size==0:
+            raise ValueError('provider did not create a mesh')
+        # Reuse the repository GLB geometry validator while permitting open
+        # surfaces: render-only visual meshes need triangles, not volume.
+        validate_visual_glb(candidate)
+        decimation = decimate_visual_glb(candidate, VISUAL_FACE_TARGET)
+        comparison=visual_comparison(scene,baseline_obj,candidate,output/'visual_comparison.png') if scene is not None else None
+        record.update({'status':'candidate','model_revision':metadata.get('model_revision'),
+            'weights_sha256':metadata.get('weights_sha256'),'parameters':metadata.get('parameters',{}),
+            'latency_seconds':metadata.get('latency_seconds',time.perf_counter()-started),
+            'candidate_mesh':'visual_candidate.glb','candidate_sha256':sha(candidate),'crop':crop,
+            'decimation':decimation,
+            'comparison':comparison})
+    except Exception as exc:
+        record.update({'status':'fallback','failure':f'{type(exc).__name__}: {exc}',
+                       'latency_seconds':time.perf_counter()-started})
+        for stale in ('visual_candidate.glb','visual_comparison.png'):
+            (output/stale).unlink(missing_ok=True)
+    save(output/'visual_candidate.json',record)
+    return record
+
+
+def validate_visual_glb(path):
+    """Check basic GLB triangle buffers without requiring watertightness."""
+    import struct
+    path=Path(path)
+    with path.open('rb') as f:
+        header=f.read(20)
+        if len(header)!=20 or header[:4]!=b'glTF' or struct.unpack_from('<I',header,4)[0]!=2:
+            raise ValueError('invalid candidate GLB header')
+        size=struct.unpack_from('<I',header,12)[0]
+        if header[16:20]!=b'JSON': raise ValueError('invalid candidate GLB JSON chunk')
+        doc=json.loads(f.read(size))
+    accessors=doc.get('accessors',[]); triangles=0
+    for mesh in doc.get('meshes',[]):
+        for primitive in mesh.get('primitives',[]):
+            if primitive.get('mode',4)!=4: continue
+            pos=accessors[primitive['attributes']['POSITION']]
+            idx=accessors[primitive['indices']]
+            if pos.get('count',0)<3 or idx.get('count',0)<3 or idx['count']%3:
+                raise ValueError('candidate GLB has no valid triangles')
+            triangles+=idx['count']//3
+    if not triangles: raise ValueError('candidate GLB has no triangle primitives')
+    return {'triangles':triangles}
+
+
+def decimate_visual_glb(path, target_faces=VISUAL_FACE_TARGET):
+    """Reduce dense model output with the already provisioned PyMeshLab."""
+    before=validate_visual_glb(path)['triangles']
+    target=min(int(target_faces),before)
+    if before>target:
+        import pymeshlab
+        import trimesh
+        with tempfile.TemporaryDirectory(prefix='pwm-mesh-decimation-', dir=Path(path).parent) as tmpdir:
+            tmpdir=Path(tmpdir)
+            intermediate=tmpdir/'decimated.ply'
+            converted=tmpdir/'decimated.glb'
+            ms=pymeshlab.MeshSet(); ms.load_new_mesh(str(path))
+            ms.meshing_decimation_quadric_edge_collapse(targetfacenum=target, preservenormal=True,
+                preservetopology=True, optimalplacement=True)
+            ms.save_current_mesh(str(intermediate))
+            reduced=trimesh.load(intermediate,force='mesh')
+            reduced.export(converted,file_type='glb')
+            if validate_visual_glb(converted)['triangles']>target:
+                raise ValueError(f'low-poly decimation missed target: exported mesh exceeds {target} faces')
+            converted.replace(path)
+    after=validate_visual_glb(path)['triangles']
+    if after>target:
+        raise ValueError(f'low-poly decimation missed target: {after} faces > {target}')
+    return {'method':'pymeshlab_quadric_edge_collapse' if before>target else 'already_below_target',
+            'target_faces':target,'faces_before':before,'faces_after':after}
+
+
+def visual_comparison(scene,obj,mesh_path,output):
+    """Project baseline box and candidate GLB from one fixed camera pose."""
+    import trimesh
+    from PIL import Image, ImageDraw
+    state={'position_m':[0.0,float(scene['static_collision']['floor_y_m']),0.0],
+           'eye_height_m':float(scene['scale_prior']['player_eye_height_m']),
+           'yaw_deg':float(scene['camera'].get('yaw_deg',0)),
+           'pitch_deg':float(scene['camera'].get('pitch_deg',0))}
+    width,height=320,240
+    # Both panels start with the exact same static scene and camera. The left
+    # uses the baseline box renderer; the right replaces only that object.
+    baseline=render(scene,obj,state,(width,height))
+    candidate=first_person._render(scene,state,(width,height))
+    mesh=trimesh.load(mesh_path,force='mesh'); bounds=mesh.bounds; extent=bounds[1]-bounds[0]
+    target=np.asarray(obj['dimensions_m'],dtype=float)
+    if np.any(extent<=1e-8): raise ValueError('candidate mesh has degenerate bounds')
+    mesh.vertices=(mesh.vertices-(bounds[0]+bounds[1])/2)*(target/extent)
+    mesh.vertices+=np.asarray(obj['pose']['position_m'],dtype=float)
+    px,py,pz=state['position_m']; yaw,pitch=math.radians(state['yaw_deg']),math.radians(state['pitch_deg'])
+    points=mesh.vertices-np.array([px,py+state['eye_height_m'],pz])
+    forward=points[:,0]*math.sin(yaw)+points[:,2]*math.cos(yaw)
+    side=points[:,0]*math.cos(yaw)-points[:,2]*math.sin(yaw)
+    vertical=points[:,1]*math.cos(pitch)-forward*math.sin(pitch)
+    depth=forward*math.cos(pitch)+points[:,1]*math.sin(pitch)
+    focal=width/(2*math.tan(math.radians(scene['camera']['fov_degrees'])/2))
+    projected=np.column_stack((width/2+focal*side/np.maximum(depth,.04),height/2-focal*vertical/np.maximum(depth,.04)))
+    draw=ImageDraw.Draw(candidate)
+    ox,_,oz=obj['pose']['position_m']
+    blocked=False
+    ray_dx,ray_dz=ox-px,oz-pz
+    for a,b in scene['static_collision']['wall_segments_m']:
+        sxw,szw=b[0]-a[0],b[1]-a[1]
+        denom=ray_dx*szw-ray_dz*sxw
+        if abs(denom)<1e-10: continue
+        qx,qz=a[0]-px,a[1]-pz
+        t=(qx*szw-qz*sxw)/denom; u=(qx*ray_dz-qz*ray_dx)/denom
+        if 0<t<1 and 0<=u<=1: blocked=True; break
+    faces=mesh.faces[np.all(depth[mesh.faces]>.04,axis=1)]
+    if not blocked:
+        for tri in sorted(faces,key=lambda f:float(depth[f].mean()),reverse=True):
+            draw.polygon([tuple(projected[i]) for i in tri],fill=(190,130,65))
+    image=Image.new('RGB',(width*2,height)); image.paste(baseline,(0,0)); image.paste(candidate,(width,0)); image.save(output)
+    return {'image':'visual_comparison.png','sha256':sha(output),'baseline_panel':'left','candidate_panel':'right',
+            'camera_pose':state,'object_pose_m':obj['pose']['position_m'],'render':'mesh-triangle-perspective-projection'}
+
+
+def run(scene_path,rgb_path,actions_path,out,mask_path=None,visual_provider=None,visual_weights=None):
     scene_path,rgb_path,actions_path,out=map(lambda p:Path(p).resolve(),(scene_path,rgb_path,actions_path,out))
     scene=json.loads(scene_path.read_text()); actions_doc=json.loads(actions_path.read_text()); obj=infer_object(scene,rgb_path,scene_path,mask_path)
     with Image.open(rgb_path) as im:
@@ -438,6 +597,10 @@ def run(scene_path,rgb_path,actions_path,out,mask_path=None):
     if out.exists() and any(out.iterdir()): raise ValueError('output directory must be empty')
     out.mkdir(parents=True,exist_ok=True); (out/'proxy').mkdir(); (out/'scene').mkdir()
     write_obj(out/'scene'/'object.obj',artifact['object'])
+    visual=build_visual_candidate(rgb_path,mask_path,artifact['object'],out,scene=scene,
+                                  provider='fake' if visual_provider is fake_provider else 'hunyuan3d21',
+                                  weights=visual_weights,provider_fn=visual_provider)
+    artifact['visual_candidate']=visual
     for f in frames: render(scene,f['object'],f['player']).save(out/'proxy'/f"{f['index']:05d}.png")
     save(out/'collision_layer.json',collision_layer); save(out/'replay.json',artifact); hashes={str(p.relative_to(out)):sha(p) for p in sorted(out.rglob('*')) if p.is_file()}
     save(out/'manifest.json',{'schema':SCHEMA,'outputs_sha256':hashes}); return artifact
@@ -445,10 +608,43 @@ def run(scene_path,rgb_path,actions_path,out,mask_path=None):
 
 def check(out):
     out=Path(out).resolve(); m=json.loads((out/'manifest.json').read_text()); a=json.loads((out/'replay.json').read_text())
+    has_visual='visual_candidate' in a or (out/'visual_candidate.json').is_file()
     checks={'schema':a.get('schema')==SCHEMA==m.get('schema'),'outputs':False,'inputs':False,'object_recomputed':False,'deterministic_replay':False,'static_immutable':False,'collision_layer_recomputed':False,'rgb_proxy':False}
     expected={'replay.json','collision_layer.json','scene/object.obj'}|{f"proxy/{i:05d}.png" for i in range(len(a.get('steps',[])))}; hashes=m.get('outputs_sha256',{})
     actual={str(p.relative_to(out)) for p in out.rglob('*') if p.is_file() and p.name!='manifest.json'}
-    checks['outputs']=actual==expected==set(hashes) and all(sha(out/n)==v for n,v in hashes.items())
+    visual_names={'visual_candidate.json','visual_input.png','visual_candidate.glb','visual_comparison.png'}
+    checks['outputs']=expected.issubset(actual) and actual-expected <= visual_names and actual==set(hashes) and all(sha(out/n)==v for n,v in hashes.items())
+    # Optional visual candidate is independently provenance-checked. Its
+    # presence never changes the #36 box proxy, pose, or replay.
+    visual=a.get('visual_candidate',{})
+    if has_visual:
+        checks['visual_fallback_or_candidate']=visual.get('schema')==VISUAL_SCHEMA and visual.get('status') in ('fallback','candidate')
+        checks['visual_provenance']=visual.get('source_rgb_sha256')==a.get('rgb_sha256') and visual.get('selected_mask_sha256')==a.get('mask_sha256') and visual.get('pose_source')=='#36 RGB mask inference' and visual.get('collision_source')=='#36 axis aligned box proxy'
+        checks['visual_metadata_file']=(out/'visual_candidate.json').is_file()
+    if has_visual and checks['visual_metadata_file']:
+        try: checks['visual_metadata_file']=json.loads((out/'visual_candidate.json').read_text())==visual
+        except Exception: checks['visual_metadata_file']=False
+    if has_visual and visual.get('status')=='candidate':
+        checks['visual_provenance'] &= visual.get('selected_mask_pixels_sha256')==a.get('object',{}).get('inference',{}).get('selected_mask_pixels_sha256')
+    if has_visual and checks['visual_fallback_or_candidate']:
+        candidate=out/'visual_candidate.glb'
+        if visual['status']=='candidate':
+            try:
+                checks['visual_fallback_or_candidate']=(candidate.is_file() and sha(candidate)==visual.get('candidate_sha256')
+                    and validate_visual_glb(candidate)['triangles']>0
+                    and visual.get('baseline_sha256')==sha(out/'scene/object.obj')
+                    and (visual.get('weights_sha256') is not None or visual.get('provider')=='fake')
+                    and visual.get('model_revision') and isinstance(visual.get('parameters'),dict)
+                    and isinstance(visual.get('latency_seconds'),(int,float))
+                    and isinstance(visual.get('comparison'),dict)
+                    and visual.get('comparison',{}).get('sha256')==sha(out/'visual_comparison.png')
+                    and isinstance(visual.get('decimation'),dict)
+                    and visual['decimation'].get('faces_after',VISUAL_FACE_TARGET+1)<=visual['decimation'].get('target_faces',0)
+                    and validate_visual_glb(candidate)['triangles']==visual['decimation'].get('faces_after'))
+            except Exception: checks['visual_fallback_or_candidate']=False
+        else:
+            checks['visual_fallback_or_candidate']=(not candidate.exists() and isinstance(visual.get('failure'),str)
+                and visual.get('baseline_sha256')==sha(out/'scene/object.obj'))
     paths=[Path(a.get(k,'')) for k in ('scene_path','rgb_path','actions_path')]
     checks['inputs']=all(p.is_file() for p in paths) and [sha(p) for p in paths]==[a.get(k) for k in ('scene_sha256','rgb_sha256','actions_sha256')]
     inference=a.get('object',{}).get('inference',{})
@@ -461,6 +657,25 @@ def check(out):
     else:
         checks['inputs']=(checks['inputs'] and mask_name is None and mask_hash is None
                           and inference.get('mask_backend')=='rgb_component')
+    if has_visual and visual.get('status')=='candidate':
+        proposal_path=Path(mask_name) if isinstance(mask_name,str) else None
+        try:
+            proposals,_,_=load_mask_proposals(proposal_path,tuple(np.asarray(Image.open(paths[1]).convert('RGB')).shape[:2]))
+            index=inference.get('mask_proposal_index')
+            checks['visual_provenance'] &= (proposal_path is not None and proposal_path.is_file()
+                and index is not None and hashlib.sha256(np.packbits(proposals[index]).tobytes()).hexdigest()
+                    ==visual.get('selected_mask_pixels_sha256'))
+        except Exception:
+            checks['visual_provenance']=False
+        try:
+            from skeleton_mesh_bridge import prepare_rgba
+            expected_crop,crop=prepare_rgba(paths[1],proposals[index])
+            with Image.open(out/'visual_input.png') as actual_crop:
+                checks['visual_provenance'] &= (crop==visual.get('crop')
+                    and np.array_equal(np.asarray(actual_crop.convert('RGBA')),np.asarray(expected_crop.convert('RGBA')))
+                    and sha(out/'visual_input.png')==visual.get('visual_input_sha256'))
+        except Exception:
+            checks['visual_provenance']=False
     if checks['inputs']:
         try:
             scene=json.loads(paths[0].read_text()); mask_path=Path(mask_name) if mask_name else None
@@ -479,13 +694,44 @@ def check(out):
                     checks['rgb_proxy'] &= np.array_equal(np.asarray(im),np.asarray(expected_image))
         except Exception as exc:
             checks['recomputation_error']=f'{type(exc).__name__}: {exc}'
+    # New visual artifact files are included in output hash inventory, while
+    # the exact expected set remains derived from deterministic core outputs.
+    if has_visual: checks['outputs'] &= 'visual_candidate.json' in actual
     return {'schema':CHECK_SCHEMA,'checks':checks,'passed':all(checks.values()),
             'limitation':'RGB box dimensions and movability remain hypotheses; real paired RGB evidence was inspected but the current component inference abstains, and static #32 geometry may still contain the object footprint.'}
 
 
+def fake_provider(rgba_path,output,weights):
+    """Deterministic low-poly cube fixture; never loads model code or weights."""
+    import trimesh
+    mesh=trimesh.creation.icosphere(subdivisions=1,radius=.5); mesh.export(output)
+    return {'model_revision':'fake-provider-fixture-v1','weights_sha256':None,
+            'parameters':{'fixture':'icosphere-subdivisions-1','automatic_crop':True,'steps':0},'latency_seconds':0.0}
+
+
+def hunyuan_provider(rgba_path,output,weights):
+    """Invoke the repository's existing Hunyuan 2.1 shape pipeline locally."""
+    if weights is None: raise ValueError('--hunyuan-weights is required')
+    weights=Path(weights)
+    checkpoint=weights/'hunyuan3d-dit-v2-1/model.fp16.ckpt'
+    if not checkpoint.is_file(): raise ValueError(f'Hunyuan 2.1 checkpoint missing: {checkpoint}')
+    import torch
+    from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+    start=time.perf_counter(); pipeline=Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(str(weights))
+    load=time.perf_counter()-start; start=time.perf_counter()
+    mesh=pipeline(image=__import__('PIL.Image',fromlist=['Image']).open(rgba_path).convert('RGBA'),
+                  num_inference_steps=30,guidance_scale=5.0,octree_resolution=256)[0]
+    if torch.cuda.is_available(): torch.cuda.synchronize()
+    inference=time.perf_counter()-start; mesh.export(output)
+    return {'model_revision':'hunyuan3d-dit-v2-1','weights_sha256':sha(checkpoint),
+            'parameters':{'num_inference_steps':30,'guidance_scale':5.0,'octree_resolution':256,
+                          'shape_only':True,'automatic_crop':True},
+            'latency_seconds':load+inference,'load_seconds':load,'inference_seconds':inference}
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__); s=p.add_subparsers(dest='command',required=True)
-    r=s.add_parser('run'); r.add_argument('scene',type=Path); r.add_argument('rgb',type=Path); r.add_argument('actions',type=Path); r.add_argument('output',type=Path); r.add_argument('--mask-proposals',type=Path); r.add_argument('--sam2-weights',type=Path); r.add_argument('--generate-sam2-proposals',type=Path)
+    r=s.add_parser('run'); r.add_argument('scene',type=Path); r.add_argument('rgb',type=Path); r.add_argument('actions',type=Path); r.add_argument('output',type=Path); r.add_argument('--mask-proposals',type=Path); r.add_argument('--sam2-weights',type=Path); r.add_argument('--generate-sam2-proposals',type=Path); r.add_argument('--visual-hunyuan',action='store_true'); r.add_argument('--hunyuan-weights',type=Path); r.add_argument('--fake-visual-provider',action='store_true')
     c=s.add_parser('check'); c.add_argument('output',type=Path); a=p.parse_args()
     if a.command=='run':
         mask_path=a.mask_proposals
@@ -493,7 +739,13 @@ def main():
             if not a.sam2_weights: p.error('--sam2-weights is required with --generate-sam2-proposals')
             mask_path=sam2_proposals(a.rgb,a.sam2_weights,a.generate_sam2_proposals)
         if a.sam2_weights and not a.generate_sam2_proposals: p.error('--sam2-weights is only used with --generate-sam2-proposals')
-        print(json.dumps({'status':'complete','steps':len(run(a.scene,a.rgb,a.actions,a.output,mask_path)['steps'])}))
+        provider=fake_provider if a.fake_visual_provider else (hunyuan_provider if a.visual_hunyuan else None)
+        if a.visual_hunyuan and a.fake_visual_provider: p.error('choose --visual-hunyuan or --fake-visual-provider')
+        if a.hunyuan_weights and not a.visual_hunyuan: p.error('--hunyuan-weights requires --visual-hunyuan')
+        if a.visual_hunyuan and not a.hunyuan_weights: p.error('--hunyuan-weights is required with --visual-hunyuan')
+        artifact=run(a.scene,a.rgb,a.actions,a.output,mask_path,provider if (a.fake_visual_provider or a.visual_hunyuan) else None,a.hunyuan_weights)
+        print(json.dumps({'status':'complete','steps':len(artifact['steps']),
+                          'visual_status':artifact.get('visual_candidate',{}).get('status')}))
     else:
         result=check(a.output); print(json.dumps(result,sort_keys=True)); raise SystemExit(0 if result['passed'] else 1)
 

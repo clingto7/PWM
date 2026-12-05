@@ -1,5 +1,6 @@
 """RGB fixture contracts for conservative indoor object inference and replay."""
 import importlib.util
+import copy
 import json
 import tempfile
 import unittest
@@ -44,6 +45,35 @@ class ObjectPhysics(unittest.TestCase):
         self.assertTrue((out/'scene/object.obj').is_file())
         self.assertEqual(len(list((out/'proxy').glob('*.png'))),3)
         self.assertEqual(json.loads((out/'visual_candidate.json').read_text())['status'],'fallback')
+
+    def test_incremental_session_matches_replay_and_preserves_static_collision(self):
+        obj=op.infer_object(self.scene,self.rgb_path)
+        x,_,z=obj['pose']['position_m']; half_z=obj['dimensions_m'][2]/2
+        cases=(
+            {'initial_position_m':[x,0,z-half_z-.18-1.0], 'actions':[
+                {'move':{},'dt_s':.1}, {'move':{},'jump':True,'dt_s':.1}]},
+            {'initial_position_m':[x,0,z-half_z-.18-.08], 'actions':[
+                {'move':{'forward':1},'look_delta_deg':[0,0],'jump':False,'dt_s':.1}]},
+        )
+        original_static=copy.deepcopy(self.scene['static_collision'])
+        replay_runs=[]
+        for actions in cases:
+            session=op.ObjectSession(copy.deepcopy(self.scene),copy.deepcopy(obj),actions)
+            self.assertEqual(session.frames,[])
+            self.assertEqual(session.state['position_m'],actions['initial_position_m'])
+            with self.assertRaisesRegex(ValueError, 'declared order'):
+                session.advance(actions['actions'][0],1)
+            expected=op.replay(copy.deepcopy(self.scene),copy.deepcopy(obj),actions)
+            replay_runs.append(expected)
+            for index,action in enumerate(actions['actions']):
+                frame=session.advance(action,index)
+                self.assertEqual(frame,expected[index])
+            self.assertEqual(session.frames,expected)
+        self.assertEqual(self.scene['static_collision'],original_static)
+        self.assertEqual(replay_runs[0][0]['contact']['type'],'no_contact')
+        self.assertGreater(replay_runs[0][1]['player']['position_m'][1],0)
+        self.assertEqual(replay_runs[1][0]['contact']['type'],'player_object_contact')
+        self.assertIn('object_push',[event['type'] for event in replay_runs[1][0]['contacts']])
 
     def test_visual_provider_failure_falls_back_and_checker_keeps_exact_inventory(self):
         obj=op.infer_object(self.scene,self.rgb_path)

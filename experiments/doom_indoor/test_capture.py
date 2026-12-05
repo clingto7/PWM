@@ -50,7 +50,7 @@ class CaptureContractTest(unittest.TestCase):
                                    capture_output=True, text=True)
             self.assertNotEqual(rerun.returncode, 0)
             self.assertIn("nonempty", rerun.stderr)
-            for name in ("single", "multi", "video", "held_out", "object_multi", "object_video"):
+            for name in ("single", "multi", "video", "room_video", "held_out", "object_multi", "object_video"):
                 ma = json.loads((a / "observations" / name / "manifest.json").read_text())
                 mb = json.loads((b / "observations" / name / "manifest.json").read_text())
                 self.assertEqual(ma, mb)
@@ -65,6 +65,15 @@ class CaptureContractTest(unittest.TestCase):
             self.assertEqual(single["tic"], 225)
             video_frames = json.loads((a / "observations/video/manifest.json").read_text())["frames"]
             self.assertEqual(len(video_frames), 122)
+            room_video_manifest = json.loads((a / "observations/room_video/manifest.json").read_text())
+            room_video_frames = room_video_manifest["frames"]
+            self.assertEqual(room_video_manifest["route"], "survey")
+            self.assertEqual(room_video_manifest["video"],
+                             {"file": "rgb.mkv", "codec": "ffv1", "fps": 35, "frame_count": 302})
+            self.assertEqual(len(room_video_frames), 302)  # initial frame plus 301 route tics
+            self.assertEqual([frame['tic'] for frame in room_video_frames], list(range(1, 303)))
+            self.assertEqual([frame['file'] for frame in room_video_frames],
+                             [f'{index:04d}.ppm' for index in range(302)])
             object_multi = json.loads((a / "observations/object_multi/manifest.json").read_text())
             self.assertEqual(object_multi['mode'], 'sparse-multiview')
             self.assertEqual(object_multi['route'], 'object_survey')
@@ -122,6 +131,11 @@ class CaptureContractTest(unittest.TestCase):
                                     '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1',
                                     str(video)], check=True, capture_output=True, text=True)
             self.assertEqual(int(probe.stdout.strip()), len(video_frames))
+            room_video = a / "observations/room_video/rgb.mkv"
+            probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                                    '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1',
+                                    str(room_video)], check=True, capture_output=True, text=True)
+            self.assertEqual(int(probe.stdout.strip()), len(room_video_frames))
 
 
 if __name__ == "__main__":

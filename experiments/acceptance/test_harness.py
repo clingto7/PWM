@@ -20,6 +20,97 @@ def write(path, data):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_full_gate_manifest_evidence_accepts_complete_rgb_model_and_resource_fixture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_hashes = {}
+            for name in harness.INPUTS:
+                obs = root / name
+                frame = write(obs / 'frame.rgb', {'fixture': name})
+                manifest = write(obs / 'manifest.json', {'schema': 'pwm.rgb-observation.v1',
+                    'frames': [{'file': 'frame.rgb', 'sha256': harness.sha(frame)}]})
+                input_hashes[f'{name}.observation:manifest.json'] = {
+                    'path': str(manifest), 'sha256': harness.sha(manifest)}
+            config_path = write(root / 'run-config.json', {'schema': 'pwm.e2e-run.v1',
+                'runtime_python': 'python', 'edenlive_python': 'python',
+                'sam2_weights': str(root), 'edenlive_config': str(root / 'eden.yaml'),
+                'prompt_file': str(root / 'prompt'),
+                'routes': {name: {'observations': str(root / name), 'actions': str(root / (name + '.json'))}
+                           for name in harness.INPUTS}})
+            input_hashes['config'] = {'path': str(config_path)}
+            snapshots = []
+            routes = {}
+            sequences = {'single': ['pipeline', 'object', 'edenlive'],
+                         'multi': ['pipeline', 'controller', 'object', 'edenlive'],
+                         'video': ['pipeline', 'object', 'edenlive']}
+            for route_name, sequence in sequences.items():
+                stages = []
+                for stage_name in sequence:
+                    output = root / route_name / stage_name
+                    output.mkdir(parents=True)
+                    (output / 'artifact').write_bytes(b'checked')
+                    stage = {'name': stage_name, 'output': str(output), 'argv': ['python', 'run'], 'checker_argv': ['python', 'check'],
+                        'exit_code': 0, 'checker': {'passed': True}, 'seconds': 0.1, 'output_hashes': {'artifact': 'fixture'}}
+                    if stage_name == 'object':
+                        write(output / 'replay.json', {'object': {'inference': {'mask_backend': 'sam2_uniform_points'}}})
+                    elif stage_name == 'edenlive':
+                        write(output / 'action_timeline.json', {'status': 'complete', 'model_wall_s': 1, 'model_result': 'fixture', 'model_timeline': []})
+                    if stage_name in ('object', 'edenlive'):
+                        stage['seconds'] = 1
+                        ids = []
+                        for point in ('before', 'after'):
+                            sid = f'{route_name}-{stage_name}-{point}'
+                            ids.append(sid)
+                            snapshots.append({'id': sid, 'route': route_name, 'status': 'valid',
+                                'gpu_count': 1, 'gpus': [{'memory_used_mib': 12, 'memory_total_mib': 100}],
+                                'assigned_directory': '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777',
+                                'assigned_directory_bytes': 5, 'filesystem': {'free_bytes': 20},
+                                'probes': {key: {'status': 'valid'} for key in ('gpu_inventory', 'compute_jobs',
+                                    'shared_filesystem', 'assigned_directory')}})
+                        stage['resource_snapshots'] = {'before': ids[0], 'after': ids[1]}
+                    stages.append(stage)
+                routes[route_name] = {'status': 'complete', 'stages': stages}
+            manifest = {'schema': 'pwm.e2e-run.v1', 'code_revision': 'a' * 40,
+                'input_hashes': input_hashes, 'source_hashes': {'source.py': 'hash'},
+                'routes': routes, 'resource_evidence': {'assigned_directory': '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777', 'snapshots': snapshots}}
+            self.assertTrue(harness._e2e_rgb_provenance(manifest))
+            with patch.object(harness, '_stage_argv_matches', return_value=True):
+                self.assertTrue(harness._unattended_stage_contract(manifest))
+            self.assertTrue(harness._resource_evidence(manifest))
+            self.assertTrue(harness._stage_model_evidence(manifest))
+
+    def test_full_gate_rejects_rgb_tampering_missing_stage_and_unavailable_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hashes = {}
+            frame = None
+            for name in harness.INPUTS:
+                frame = write(root / name / 'frame.rgb', {'fixture': name})
+                manifest_file = write(root / name / 'manifest.json', {'schema': 'pwm.rgb-observation.v1',
+                    'frames': [{'file': 'frame.rgb', 'sha256': harness.sha(frame)}]})
+                hashes[f'{name}.observation:manifest.json'] = {
+                    'path': str(manifest_file), 'sha256': harness.sha(manifest_file)}
+            manifest = {'input_hashes': hashes}
+            self.assertTrue(harness._e2e_rgb_provenance(manifest))
+            frame.write_bytes(b'tampered')
+            self.assertFalse(harness._e2e_rgb_provenance(manifest))
+            self.assertFalse(harness._resource_evidence({'resource_evidence': {'snapshots': [
+                {'id': 'x', 'route': 'single', 'status': 'unavailable'}]}}))
+
+    def test_heldout_independence_uses_disjoint_frame_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            development = write(root / 'development.json', {'frames': [{'sha256': 'dev-frame'}]})
+            held_manifest = write(root / 'observations' / 'held_out' / 'manifest.json', {
+                'frames': [{'file': 'held.png', 'sha256': 'held-frame'}]})
+            matrix = {name: {'held_out_evaluation': {'hashes': {
+                'held_out_manifest_sha256': harness.sha(held_manifest)}}} for name in harness.INPUTS}
+            self.assertTrue(harness._heldout_independent_from_development(matrix, development, root))
+            write(held_manifest, {'frames': [{'file': 'held.png', 'sha256': 'dev-frame'}]})
+            for row in matrix.values():
+                row['held_out_evaluation']['hashes']['held_out_manifest_sha256'] = harness.sha(held_manifest)
+            self.assertFalse(harness._heldout_independent_from_development(matrix, development, root))
+
     def test_missing_runs_fail_closed_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

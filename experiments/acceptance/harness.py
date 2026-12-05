@@ -340,18 +340,276 @@ def evaluate(config_path):
     review_path = resolve(base, config.get('review_record'))
     review = read_json(review_path) if review_path and review_path.is_file() else {}
     reviewed = bool(len(generated) == len(INPUTS) and review.get('human_review') is True and
-                    review.get('decision') == 'pass' and review.get('reviewer') and
-                    set(review.get('reviewed_video_sha256', [])) == set(generated))
+                    review.get('decision') == 'pass' and isinstance(review.get('reviewer'), str) and review.get('reviewer').strip() and
+                    set(review.get('reviewed_video_sha256', [])) == set(generated) and
+                    isinstance(review.get('reviewed_videos'), dict) and
+                    all(review['reviewed_videos'].get(name, {}).get('sha256') == matrix[name].get('generated_video', {}).get('sha256') and
+                        review['reviewed_videos'].get(name, {}).get('action_sha256') ==
+                            (sha(resolve(base, config['inputs'][name].get('actions'))) if resolve(base, config['inputs'][name].get('actions')) and resolve(base, config['inputs'][name].get('actions')).is_file() else None)
+                        for name in INPUTS))
     checks = {'config_schema': config.get('schema') == 'pwm.acceptance-config.v1',
               'thresholds_frozen_to_development_sample': frozen,
               'same_semantic_action_class': same_class,
               'all_input_preflights': all(all(row['checks'].values()) for row in matrix.values()),
               'human_video_review': reviewed}
-    return {'schema': SCHEMA, 'status': 'incomplete', 'passed': False,
+    # Full acceptance is unlocked only by one immutable unattended runner
+    # manifest covering all three RGB routes. The legacy per-route paths stay
+    # useful for diagnostics, but are never sufficient for certification.
+    e2e_path = resolve(base, config.get('e2e_manifest'))
+    e2e = _verified_e2e(e2e_path) if e2e_path else {'valid': False, 'errors': ['verified run_e2e manifest not configured']}
+    e2e_runs = e2e.get('valid') is True
+    heldout_is_new = _heldout_independent_from_development(matrix, development, capture_root)
+    resources = _resource_evidence(e2e.get('manifest')) if e2e_runs else False
+    checks.update({
+        'verified_unattended_rgb_e2e_manifest': e2e_runs,
+        'source_rgb_provenance_all_routes': e2e_runs and _e2e_rgb_provenance(e2e.get('manifest')),
+        'stage_revision_and_model_evidence': e2e_runs and _stage_model_evidence(e2e.get('manifest')),
+        'resource_telemetry': resources,
+        'held_out_routes_independent': heldout_is_new,
+        'unattended_stage_contract': e2e_runs and _unattended_stage_contract(e2e.get('manifest')),
+    })
+    passed = all(checks.values()) and all(all(row['checks'].values()) for row in matrix.values())
+    return {'schema': SCHEMA, 'status': 'passed' if passed else 'incomplete', 'passed': passed,
             'checks': checks, 'input_matrix': matrix,
-            'missing_evidence': [key for key, value in checks.items() if not value],
+            'missing_evidence': [key for key, value in checks.items() if not value] +
+                ([] if passed else e2e.get('errors', [])),
+            'e2e_manifest': {'path': str(e2e_path) if e2e_path else None,
+                             'manifest_sha256': e2e.get('sha256'),
+                             'errors': e2e.get('errors', [])},
             'human_review': review or {'status': 'pending'},
             'limitation': 'Doom held-out geometry scores do not establish movable-body ground truth or full room recovery; no full acceptance is claimed.'}
+
+
+def _verified_e2e(manifest_path):
+    """Recheck a single run_e2e output root and bind the manifest bytes."""
+    if not manifest_path or not manifest_path.is_file():
+        return {'valid': False, 'errors': ['run_e2e manifest missing']}
+    try:
+        import importlib.util
+        runner_path = Path(__file__).with_name('run_e2e.py')
+        spec = importlib.util.spec_from_file_location('pwm_acceptance_run_e2e', runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        report = runner.check_output(manifest_path.parent)
+        manifest = read_json(manifest_path)
+        valid = (report.get('passed') is True and manifest.get('schema') == 'pwm.e2e-run.v1'
+                 and set(manifest.get('routes', {})) == set(INPUTS)
+                 and all(manifest['routes'][name].get('status') == 'complete' for name in INPUTS))
+        return {'valid': valid, 'manifest': manifest, 'sha256': sha(manifest_path),
+                'errors': [] if valid else ['run_e2e route or checker verification failed']}
+    except Exception as exc:
+        return {'valid': False, 'errors': [f'run_e2e verification failed: {type(exc).__name__}: {exc}']}
+
+
+def _e2e_rgb_provenance(manifest):
+    if not isinstance(manifest, dict):
+        return False
+    hashes = manifest.get('input_hashes', {})
+    for name in INPUTS:
+        obs = hashes.get(f'{name}.observation:manifest.json')
+        if not isinstance(obs, dict) or not isinstance(obs.get('sha256'), str):
+            return False
+        try:
+            source = read_json(obs['path'])
+            if source.get('schema') != 'pwm.rgb-observation.v1' or not source.get('frames'):
+                return False
+            for frame in source['frames']:
+                if not isinstance(frame, dict) or not isinstance(frame.get('file'), str) or not isinstance(frame.get('sha256'), str):
+                    return False
+                frame_path = Path(obs['path']).parent / frame['file']
+                if not frame_path.is_file() or sha(frame_path) != frame['sha256']:
+                    return False
+        except (OSError, ValueError, TypeError):
+            return False
+    return True
+
+
+def _stage_model_evidence(manifest):
+    revision = manifest.get('code_revision') if isinstance(manifest, dict) else None
+    if (not isinstance(revision, str) or len(revision) != 40 or
+            any(character not in '0123456789abcdef' for character in revision.lower())):
+        return False
+    source_hashes = manifest.get('source_hashes')
+    if not isinstance(source_hashes, dict) or not source_hashes:
+        return False
+    for route in manifest.get('routes', {}).values():
+        for stage in route.get('stages', []):
+            if not isinstance(stage.get('seconds'), (int, float)) or stage['seconds'] < 0:
+                return False
+            if stage.get('name') in ('object', 'edenlive'):
+                # Require actual model/provider metadata from generated outputs.
+                if stage['name'] == 'object':
+                    try:
+                        obj = read_json(Path(stage['output']) / 'replay.json')
+                    except (OSError, ValueError):
+                        return False
+                    model = obj.get('visual_candidate', {})
+                    inference = obj.get('object', {}).get('inference', {})
+                    if inference.get('mask_backend') != 'sam2_uniform_points':
+                        return False
+                else:
+                    ledger_path = Path(stage['output']) / 'action_timeline.json'
+                    try:
+                        ledger = read_json(ledger_path)
+                    except (OSError, ValueError):
+                        return False
+                    if not (ledger.get('status') == 'complete' and
+                            _finite_metric(ledger.get('model_wall_s')) and
+                            ledger.get('model_result') and ledger.get('model_timeline') is not None):
+                        return False
+    return True
+
+
+def _resource_evidence(manifest):
+    resources = manifest.get('resource_evidence') if isinstance(manifest, dict) else None
+    if (not isinstance(resources, dict) or not isinstance(resources.get('snapshots'), list) or
+            set(manifest.get('routes', {})) != set(INPUTS)):
+        return False
+    snapshots = {row.get('id'): row for row in resources['snapshots'] if isinstance(row, dict) and row.get('id')}
+    expected_directory = '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777'
+    if resources.get('assigned_directory') != expected_directory or not snapshots:
+        return False
+    for route_name, route in manifest.get('routes', {}).items():
+        for stage in route.get('stages', []):
+            if stage.get('name') not in ('pipeline', 'controller', 'object', 'edenlive'):
+                continue
+            binding = stage.get('resource_snapshots', {})
+            if stage.get('name') in ('object', 'edenlive'):
+                ids = [binding.get('before'), binding.get('after')]
+            else:
+                # Non-model CPU stages do not require per-stage GPU snapshots.
+                continue
+            for snapshot_id in ids:
+                row = snapshots.get(snapshot_id)
+                if not row or row.get('status') != 'valid' or row.get('route') != route_name:
+                    return False
+                if not isinstance(row.get('gpu_count'), int) or not isinstance(row.get('gpus'), list):
+                    return False
+                if not all(_finite_metric(gpu.get('memory_used_mib')) and
+                           _finite_metric(gpu.get('memory_total_mib')) for gpu in row['gpus']):
+                    return False
+                if (row.get('assigned_directory') != expected_directory or
+                        not isinstance(row.get('assigned_directory_bytes'), int) or
+                        not isinstance(row.get('filesystem'), dict) or
+                        not _finite_metric(row['filesystem'].get('free_bytes'))):
+                    return False
+                probes = row.get('probes', {})
+                if not all(isinstance(probes.get(key), dict) and probes[key].get('status') == 'valid'
+                           for key in ('gpu_inventory', 'compute_jobs', 'shared_filesystem', 'assigned_directory')):
+                    return False
+    return True
+
+
+def _unattended_stage_contract(manifest):
+    expected = {'single': ['pipeline', 'object', 'edenlive'],
+                'multi': ['pipeline', 'controller', 'object', 'edenlive'],
+                'video': ['pipeline', 'object', 'edenlive']}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('source_hashes'), dict):
+        return False
+    try:
+        config_path = Path(manifest['input_hashes']['config']['path']).resolve()
+        run_config = read_json(config_path)
+        base = config_path.parent
+        output_root = Path(manifest['routes']['single']['stages'][0]['output']).resolve().parents[1]
+    except (KeyError, OSError, ValueError, TypeError, IndexError):
+        return False
+    for name, sequence in expected.items():
+        route = manifest.get('routes', {}).get(name, {})
+        stages = route.get('stages', [])
+        if route.get('status') != 'complete' or [row.get('name') for row in stages] != sequence:
+            return False
+        for stage in stages:
+            argv = stage.get('argv')
+            checker_argv = stage.get('checker_argv')
+            if not isinstance(argv, list) or not argv or not isinstance(checker_argv, list) or not checker_argv:
+                return False
+            if stage.get('exit_code') != 0 or stage.get('checker', {}).get('passed') is not True:
+                return False
+            if not isinstance(stage.get('output_hashes'), dict) or not stage['output_hashes']:
+                return False
+            if not _stage_argv_matches(name, stage, output_root, run_config, base):
+                return False
+    return True
+
+
+def _stage_argv_matches(route, stage, output_root, config, base):
+    """Match logged execution commands to the runner's fixed route contract."""
+    from runpy import run_path
+    try:
+        runner = run_path(str(Path(__file__).with_name('run_e2e.py')))
+        runtime = str(config['runtime_python'])
+        eden_python = str(config.get('edenlive_python', runtime))
+        entry = config['routes'][route]
+        observations = str(Path(entry['observations']).expanduser().resolve()
+                           if Path(entry['observations']).is_absolute() else (base / entry['observations']).resolve())
+        actions = str(Path(entry['actions']).expanduser().resolve()
+                      if Path(entry['actions']).is_absolute() else (base / entry['actions']).resolve())
+        route_root = output_root / route
+        pipeline = route_root / 'pipeline'
+        stage_name = stage['name']
+        if stage_name == 'pipeline':
+            script, _, _ = runner['ROUTES'][route]['pipeline']
+            expected = [runtime, str(ROOT / script), 'run', observations]
+            if route != 'multi':
+                expected.append(actions)
+            expected.append(str(pipeline))
+        elif stage_name == 'controller':
+            scene = pipeline / runner['ROUTES'][route]['pipeline'][1]
+            expected = [runtime, str(ROOT / runner['ROUTES'][route]['controller']), 'run',
+                        str(scene), actions, str(route_root / 'controller')]
+        else:
+            scene = pipeline / runner['ROUTES'][route]['pipeline'][1]
+            anchor = _source_anchor(route, pipeline, read_json(scene))
+            if not anchor:
+                return False
+            if stage_name == 'object':
+                expected = [runtime, str(ROOT / runner['OBJECT']), 'run', str(scene), str(anchor), actions,
+                            str(route_root / 'object'), '--sam2-weights',
+                            str(Path(config['sam2_weights']).resolve() if Path(config['sam2_weights']).is_absolute()
+                                else (base / config['sam2_weights']).resolve()),
+                            '--generate-sam2-proposals', str(route_root / 'sam2-proposals.npz')]
+            else:
+                eden_conf = Path(config['edenlive_config'])
+                prompt = Path(config['prompt_file'])
+                eden_conf = eden_conf.resolve() if eden_conf.is_absolute() else (base / eden_conf).resolve()
+                prompt = prompt.resolve() if prompt.is_absolute() else (base / prompt).resolve()
+                expected = [eden_python, str(ROOT / runner['EDEN']), str(scene), actions, str(anchor),
+                            str(route_root / 'edenlive'), '--config', str(eden_conf), '--prompt',
+                            '<prompt-redacted>', '--object-run', str(route_root / 'object')]
+        return stage.get('argv') == expected
+    except (KeyError, OSError, ValueError, TypeError, IndexError):
+        return False
+
+
+def _heldout_independent_from_development(matrix, development, capture_root):
+    if not development or not development.is_file() or not capture_root or not capture_root.is_dir():
+        return False
+    try:
+        sample = read_json(development)
+        dev_frames = sample.get('frames') if isinstance(sample, dict) else None
+        if not isinstance(dev_frames, list):
+            return False
+        dev_hashes = {frame.get('sha256') for frame in dev_frames
+                      if isinstance(frame, dict) and isinstance(frame.get('sha256'), str)}
+        if not dev_hashes or len(dev_hashes) != len(dev_frames):
+            return False
+        held_manifest_path = capture_root / 'observations' / 'held_out' / 'manifest.json'
+        held_manifest = read_json(held_manifest_path)
+        held_frames = held_manifest.get('frames')
+        if not isinstance(held_frames, list) or not held_frames:
+            return False
+        held_hashes = {frame.get('sha256') for frame in held_frames
+                       if isinstance(frame, dict) and isinstance(frame.get('sha256'), str)}
+        if len(held_hashes) != len(held_frames) or dev_hashes.intersection(held_hashes):
+            return False
+        held_manifest_hash = sha(held_manifest_path)
+        for row in matrix.values():
+            evidence = row.get('held_out_evaluation', {}).get('hashes', {})
+            if not isinstance(evidence, dict) or evidence.get('held_out_manifest_sha256') != held_manifest_hash:
+                return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def review_queue(config_path):

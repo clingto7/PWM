@@ -73,8 +73,26 @@ python3 -m unittest discover -s experiments/acceptance -p 'test_*.py' -v
 
 The review queue contains only model-generated video that passes the #37
 checker and matches its saved hash. A human must review it against the action
-script; no automatic pass is possible. This preflight continues to report
-`status: incomplete` and `passed: false`: held-out scoring supplies evidence
-for geometry checks but does not confirm all #40 requirements. Full acceptance
-still requires the complete acceptance contract, real #36/#37 model outputs,
-frozen measured thresholds, and human review.
+script; no automatic pass is possible.
+
+Set `e2e_manifest` to the `manifest.json` from one `run_e2e.py run` output
+covering all three routes. The evaluator reruns `run_e2e.py check`, requires
+all routes and stages to be complete, and binds the report to the manifest
+hash. It separately confirms that each route's source manifest and every RGB
+frame still match the recorded hashes. A per-route path assembled from
+independent or manually edited runs cannot satisfy this gate.
+
+The gate derives unattended status from the exact route stage sequence,
+successful stage checkers, and saved output hashes. It requires valid before
+and after resource snapshots around each model stage, including GPU inventory,
+active jobs, shared filesystem, and the assigned directory. Missing telemetry
+is a hard failure. Stage timing, revision, SAM2 inference, and EdenLive model
+evidence are checked against the outputs. The human review record must bind
+each route's generated video hash and action script hash. Review records can
+be added after review; they cannot make a changed video pass.
+
+`passed: true` is emitted only when every per-input check passes, thresholds
+are frozen against the configured development sample, development RGB frame
+hashes are disjoint from every held-out RGB frame hash, and the complete
+unattended manifest and hash-bound human review are valid. Missing real model runs, resource evidence, fresh
+held-out evidence, or review remain fail-closed as `status: incomplete`.

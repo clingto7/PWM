@@ -217,9 +217,122 @@ class DA3ObservedGridFeed(ActionProxyFeed):
         return image
 
 
+class DA3MultiviewObjectFeed(DA3ObservedGridFeed):
+    """Chunk-lazy feed from an authenticated multiview object replay."""
+
+    def __init__(self, scene, actions_doc, output, *, scene_path, actions_path,
+                 replay_run, resize_rgb, tensor_ops):
+        experiments = str(Path(__file__).resolve().parents[1])
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        indoor_static = str(Path(experiments) / 'indoor_static')
+        if indoor_static not in sys.path:
+            sys.path.insert(0, indoor_static)
+        indoor_objects = str(Path(experiments) / 'indoor_objects')
+        if indoor_objects not in sys.path:
+            sys.path.insert(0, indoor_objects)
+        from indoor_static import (da3_multiview_object_replay as replay_mod,
+                                   da3_multiview_object_proxy_renderer as renderer_mod)
+
+        scene_path, actions_path, replay_run = map(
+            lambda value: Path(value).resolve(), (scene_path, actions_path, replay_run))
+        verified_scene, verified_run, _scene_doc, runtime_scene, replay_record = renderer_mod._verified(
+            scene_path, replay_run)
+        if verified_scene != scene_path or verified_run != replay_run:
+            raise ValueError('checked replay is bound to a different scene or replay directory')
+        if json.loads(scene_path.read_text()) != scene:
+            raise ValueError('checked DA3 replay scene differs from requested scene input')
+        if Path(replay_record['actions_path']).resolve() != actions_path:
+            raise ValueError('checked DA3 replay is bound to different action input')
+        actions_hash = hashlib.sha256(actions_path.read_bytes()).hexdigest()
+        if replay_record['actions_sha256'] != actions_hash:
+            raise ValueError('checked DA3 replay action hash differs from requested actions')
+        if actions_doc != json.loads(actions_path.read_text()):
+            raise ValueError('requested action document differs from authenticated action input')
+        proxy_path = Path(replay_record['proxy_path']).resolve()
+        proxy_artifact = json.loads(proxy_path.read_text())
+        shape = proxy_artifact.get('proxy', {})
+        if len(actions_doc.get('actions', [])) != len(replay_record.get('steps', [])):
+            raise ValueError('checked replay frame count differs from requested actions')
+
+        self.scene, self.actions_doc = scene, actions_doc
+        self.physics = replay_mod
+        self.actions = iter(actions_doc['actions'])
+        self.frame_count = len(actions_doc['actions'])
+        self.output = Path(output)
+        self.resize_rgb, self.tensor_ops = resize_rgb, tensor_ops
+        self.object_session = replay_mod.ObjectPlayerSession(scene, shape, proxy_artifact, actions_doc)
+        camera = scene.get('camera', {})
+        self.renderer = renderer_mod.ObjectGridRenderer(runtime_scene,
+            (camera.get('image_width', 160), camera.get('image_height', 120)))
+        self.next_frame = 0
+        self.started = time.perf_counter()
+        self.events, self.spans = [], []
+        self.next_latent = 0
+        self.output.mkdir(parents=True, exist_ok=True)
+        (self.output / 'proxy').mkdir(exist_ok=True)
+        self.state = self.object_session.state
+        self.simulation_time_s = 0.0
+        self.lineage = {
+            'mode': 'da3-multiview-object-session-v1',
+            'scene_path': str(scene_path), 'scene_sha256': hashlib.sha256(scene_path.read_bytes()).hexdigest(),
+            'actions_path': str(actions_path), 'actions_sha256': actions_hash,
+            'replay_run_path': str(replay_run),
+            'replay_sha256': hashlib.sha256((replay_run / 'replay.json').read_bytes()).hexdigest(),
+            'proxy_path': str(proxy_path), 'proxy_sha256': hashlib.sha256(proxy_path.read_bytes()).hexdigest(),
+            'scene_builder_run_path': replay_record['scene_builder_run_path'],
+            'scene_builder_run_sha256': replay_record['scene_builder_run_sha256'],
+            'scene_dir_path': replay_record['scene_dir_path'],
+            'scene_run_sha256': replay_record['scene_run_sha256'],
+            'da3_run_path': replay_record['da3_run_path'],
+            'da3_run_sha256': replay_record['da3_run_sha256'],
+            'association_run_path': replay_record['association_run_path'],
+            'association_sha256': replay_record['association_sha256'],
+            'proposal_run_path': replay_record['proposal_run_path'],
+            'proposal_manifest_sha256': replay_record['proposal_manifest_sha256'],
+            'rgb_source_path': replay_record['rgb_source_path'],
+            'rgb_manifest_sha256': replay_record['rgb_manifest_sha256'],
+        }
+
+    def _advance(self):
+        index = self.next_frame
+        frame_started = time.perf_counter()
+        action_started = time.perf_counter()
+        action = next(self.actions)
+        player_object_started = time.perf_counter()
+        step = self.object_session.advance(action)
+        player_object_elapsed = time.perf_counter() - player_object_started
+        self.state = step['player']
+        render_started = time.perf_counter()
+        image = self.renderer.render_object(step['player'], step['object'])
+        render_elapsed = time.perf_counter() - render_started
+        proxy_path = self.output / 'proxy' / f'{index:05d}.png'
+        save_started = time.perf_counter()
+        image.save(proxy_path)
+        review_frame = self.output / 'proxy_frames' / f'{index:04d}'
+        review_frame.mkdir(parents=True, exist_ok=True)
+        image.save(review_frame / 'proxy_rgb.png')
+        save_elapsed = time.perf_counter() - save_started
+        self.simulation_time_s += float(action['dt_s'])
+        row = {'index': index, 'action': action, 'dt_s': float(action['dt_s']),
+               'frame_time_s': round(self.simulation_time_s, 9),
+               'action_received_wall_s': action_started - self.started,
+               'player': step['player'], 'object': step['object'],
+               'contacts': step['contacts'], 'player_object_wall_s': player_object_elapsed,
+               'proxy_render_wall_s': render_elapsed, 'proxy_save_wall_s': save_elapsed,
+               'frame_wall_s': time.perf_counter() - frame_started,
+               'proxy_png': str(proxy_path.relative_to(self.output)),
+               'proxy_sha256': hashlib.sha256(proxy_path.read_bytes()).hexdigest()}
+        self.events.append(row)
+        with (self.output / 'steps.jsonl').open('a') as stream:
+            stream.write(json.dumps(row, sort_keys=True) + '\n')
+        self.next_frame += 1
+        return image
+
+
 def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
                tensor_ops, initial_state=None, feed_factory=None, object_run=None,
-               first_frame=None):
+               first_frame=None, multiview_object_replay_run=None):
     """Run a supplied chunk model callback and always leave a stage ledger.
 
     ``model_runner(feed)`` must call ``feed.chunk(start, count)`` in latent
@@ -231,6 +344,8 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
                                           (scene_path, actions_path, output))
     scene = json.loads(scene_path.read_text())
     actions_doc = json.loads(actions_path.read_text())
+    if multiview_object_replay_run is not None and (object_run is not None or initial_state is not None):
+        raise ValueError('multiview object replay mode does not accept legacy object-run or initial-state inputs')
     first_frame = Path(first_frame).resolve() if first_frame is not None else None
     first_frame_sha256 = hashlib.sha256(first_frame.read_bytes()).hexdigest() if first_frame else None
     object_module = object_session = object_artifact = None
@@ -274,7 +389,15 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
     stage = 'physics_proxy'
     feed = None
     try:
-        feed = (feed_factory(scene, actions_doc, output, object_session, object_module, object_run) if feed_factory else
+        if feed_factory:
+            feed = feed_factory(scene, actions_doc, output, object_session, object_module, object_run)
+        elif multiview_object_replay_run is not None:
+            feed = DA3MultiviewObjectFeed(scene, actions_doc, output,
+                scene_path=scene_path, actions_path=actions_path,
+                replay_run=multiview_object_replay_run,
+                resize_rgb=resize_rgb, tensor_ops=tensor_ops)
+        else:
+            feed = (
                 ActionProxyFeed(scene, actions_doc, output, resize_rgb=resize_rgb,
                                 tensor_ops=tensor_ops, initial_state=initial_state,
                                 object_session=object_session, object_physics=object_module,
@@ -359,7 +482,7 @@ def load_runner(path=None):
 
 def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
                  prompt='', initial_state=None, runner=None, tensor_ops=None, object_run=None,
-                 da3_scene_run=None):
+                 da3_scene_run=None, da3_multiview_object_replay_run=None):
     """Concrete entrypoint using the existing skeleton EdenLive model code."""
     import yaml
     import torch
@@ -367,6 +490,10 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
     scene_path, actions_path, first_frame, output, config_path = map(
         lambda value: Path(value).resolve(),
         (scene_path, actions_path, first_frame, output, config_path))
+    if da3_multiview_object_replay_run is not None:
+        if da3_scene_run is not None or object_run is not None or initial_state is not None:
+            raise ValueError('multiview object replay mode cannot be combined with other scene/object modes')
+        da3_multiview_object_replay_run = Path(da3_multiview_object_replay_run).resolve()
     if da3_scene_run is not None:
         if object_run is not None or initial_state is not None:
             raise ValueError('DA3 observed-grid mode does not accept object-run or RGB initial-state inputs')
@@ -398,6 +525,11 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
         resize_frame = resize
 
     feed_factory = (lambda scene_doc, actions_doc, root, session, physics, obj_path:
+        DA3MultiviewObjectFeed(scene_doc, actions_doc, root,
+            scene_path=scene_path, actions_path=actions_path,
+            replay_run=da3_multiview_object_replay_run,
+            resize_rgb=resize_frame, tensor_ops=tensor_ops)) if da3_multiview_object_replay_run is not None else (
+        lambda scene_doc, actions_doc, root, session, physics, obj_path:
         DA3ObservedGridFeed(scene_doc, actions_doc, root, scene_run=da3_scene_run,
                             actions_path=actions_path, resize_rgb=resize_frame,
                             tensor_ops=tensor_ops)) if da3_scene_run is not None else (
@@ -429,10 +561,13 @@ def main():
     parser.add_argument('--object-run', type=Path, help='authenticated #36 object physics artifact directory')
     parser.add_argument('--da3-scene-run', type=Path,
                         help='opt in to an authenticated DA3 observed-grid scene run')
+    parser.add_argument('--da3-multiview-object-replay-run', type=Path,
+                        help='opt in to an authenticated incremental DA3 multiview object replay')
     args = parser.parse_args()
     run_edenlive(args.scene, args.actions, args.first_frame, args.output, args.config,
                  prompt=args.prompt, runner=load_runner(args.runner) if args.runner else None,
-                 object_run=args.object_run, da3_scene_run=args.da3_scene_run)
+                 object_run=args.object_run, da3_scene_run=args.da3_scene_run,
+                 da3_multiview_object_replay_run=args.da3_multiview_object_replay_run)
 
 
 if __name__ == '__main__':

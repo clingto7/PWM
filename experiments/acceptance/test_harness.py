@@ -86,6 +86,39 @@ class PreflightTests(unittest.TestCase):
         behavior = harness._replay_behavior({'steps': []}, object_replay, 0)
         self.assertTrue(behavior['object_contact_displacement'])
 
+    def test_source_manifest_follows_each_route_stage_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chain_paths = {'single': 'scene-chain/chain.json', 'multi': 'chain.json',
+                           'video': 'reconstruction/chain.json'}
+            for name, relative in chain_paths.items():
+                pipeline = root / name
+                chain_path = pipeline / relative
+                observations = root / (name + '-observations')
+                observations.mkdir()
+                manifest = write(observations / 'manifest.json', {'frames': []})
+                write(chain_path, {'inputs': {'observation_directory': str(observations)}})
+                self.assertEqual(harness._source_manifest(name, pipeline), manifest)
+            broken = root / 'missing'
+            self.assertIsNone(harness._source_manifest('single', broken))
+
+    def test_missing_truth_and_invalid_or_below_threshold_metrics_fail_closed(self):
+        missing = {'valid': False, 'metrics': {}}
+        self.assertEqual(harness._heldout_checks(missing, {
+            'minimum_supported_route_fraction': .8,
+            'minimum_doorway_sample_passability_fraction': 1}), (False, False))
+        report = {'valid': True, 'metrics': {
+            'supported_route_fraction': .79,
+            'doorway_sample_passability_fraction': 1,
+            'fixed_column_in_trusted_extent': True,
+            'fixed_column_blocked_by_wall': True}}
+        self.assertEqual(harness._heldout_checks(report, {
+            'minimum_supported_route_fraction': .8,
+            'minimum_doorway_sample_passability_fraction': 1}), (True, False))
+        self.assertEqual(harness._heldout_checks(report, {
+            'minimum_supported_route_fraction': None,
+            'minimum_doorway_sample_passability_fraction': 1}), (True, False))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -22,6 +22,8 @@ ROUTES = {
 # estimation, plus wider views that show the route across both rooms.
 MULTI_SURVEY_WAYPOINTS = [0, 10, 100, 125, 126, 225, 226]
 SEED = 31030
+DOORWAY = {'x': 3 * 128, 'y_min': 128, 'y_max': 256}
+FIXED_COLUMN = {'x': 210, 'y': 180}
 
 
 def wad_bytes():
@@ -63,7 +65,7 @@ def wad_bytes():
     things = [
         'thing { x = 64; y = 64; angle = 0; type = 1; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
         'thing { x = 832; y = 320; angle = 0; type = 2035; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
-        'thing { x = 210; y = 180; angle = 0; type = 2028; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
+        f'thing {{ x = {FIXED_COLUMN["x"]}; y = {FIXED_COLUMN["y"]}; angle = 0; type = 2028; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }}',
     ]
     textmap = '\n'.join(['namespace = "ZDoom";'] + vertices + linedefs + sidedefs + sectors + things).encode()
     lumps = [(b'MAP01', b''), (b'TEXTMAP', textmap), (b'ENDMAP', b'')]
@@ -111,7 +113,9 @@ def capture(root):
         game.add_available_button(button)
     previous_cwd = Path.cwd()
     os.chdir(scenario.parent)  # ViZDoom writes _vizdoom.ini in its working directory.
-    diagnostics = {'scene_sha256': digest(map_data), 'seed': SEED, 'routes': {}, 'engine': 'ViZDoom', 'version': vzd.__version__}
+    diagnostics = {'scene_sha256': digest(map_data), 'seed': SEED, 'routes': {},
+                   'engine': 'ViZDoom', 'version': vzd.__version__,
+                   'evaluation_geometry': {'doorway': DOORWAY, 'fixed_column': FIXED_COLUMN}}
     try:
         game.init()
         for route_name, script in ROUTES.items():
@@ -137,6 +141,12 @@ def capture(root):
                     'y': game.get_game_variable(vzd.GameVariable.POSITION_Y),
                     'z': game.get_game_variable(vzd.GameVariable.POSITION_Z),
                     'angle': game.get_game_variable(vzd.GameVariable.ANGLE),
+                    'camera_x': game.get_game_variable(vzd.GameVariable.CAMERA_POSITION_X),
+                    'camera_y': game.get_game_variable(vzd.GameVariable.CAMERA_POSITION_Y),
+                    'camera_z': game.get_game_variable(vzd.GameVariable.CAMERA_POSITION_Z),
+                    'camera_angle': game.get_game_variable(vzd.GameVariable.CAMERA_ANGLE),
+                    'camera_pitch': game.get_game_variable(vzd.GameVariable.CAMERA_PITCH),
+                    'view_height': game.get_game_variable(vzd.GameVariable.VIEW_HEIGHT),
                     'depth_sha256': digest(state.depth_buffer.tobytes()),
                     'objects': [{'name': o.name, 'x': o.position_x, 'y': o.position_y} for o in state.objects],
                 })

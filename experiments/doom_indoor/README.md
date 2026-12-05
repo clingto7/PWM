@@ -37,7 +37,8 @@ for aligning decoded frames. ViZDoom's weapon overlay is disabled through
 `set_render_weapon(False)` before engine initialization.
 
 `diagnostics/` contains the generated WAD and `engine.json` with player
-coordinates, angle, object locations and depth hashes. Never pass that
+coordinates, camera pose/view height, private doorway and fixed-column scoring
+landmarks, object locations and depth hashes. Never pass that
 directory to a reconstruction process. The scene hash in each input manifest
 identifies the version, but cannot recover the map. Engine pose and depth are
 diagnostic truth; the RGB camera pose remains unknown to inference. This

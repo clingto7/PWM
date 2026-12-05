@@ -91,3 +91,25 @@ reconstructed floor. The external checker returns `outcome: finite_success`,
 `scene_failure`, or `collision_failure` so a bounded successful run is distinct
 from an inference or contact failure. A lack of visible floor/seam evidence
 remains an explicit failed run.
+
+## DA3 first-person RGB proxy
+
+`da3_proxy_renderer.py` is an opt-in RGB view of the verified DA3 grid replay.
+It ray-casts only the scene builder's measured floor cells and repeated static
+occupancy voxels. Unobserved rays keep the dark unknown color; no enclosing
+walls or room bounds are added. Each frame uses that replay step's yaw, pitch,
+foot position, and eye height.
+Surfaces use neutral proxy colors; DA3 geometry alone does not provide the
+source RGB appearance or textures needed for V2V quality.
+
+```sh
+python3 experiments/indoor_static/da3_proxy_renderer.py run \
+  path/to/verified-da3-scene path/to/verified-da3-replay path/to/proxy
+python3 experiments/indoor_static/da3_proxy_renderer.py check path/to/proxy
+```
+
+Run rechecks both upstream stages before rendering. The frame ledger and
+manifest bind per-step time, pose, RGB hashes, scene lineage, replay, and
+actions. Check reruns the stages and every frame, and rejects changed or extra
+outputs. This renderer is a deterministic implementation experiment; it does
+not establish video-to-video or acceptance success.

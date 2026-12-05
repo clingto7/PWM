@@ -106,6 +106,10 @@ class ActionProxyFeed:
         return image
 
     def chunk(self, latent_start, latent_count):
+        if (not isinstance(latent_start, int) or isinstance(latent_start, bool)
+                or not isinstance(latent_count, int) or isinstance(latent_count, bool)
+                or latent_count < 1 or latent_count > 3 or latent_start != self.next_latent):
+            raise ValueError('online proxy chunks must be requested once, in latent order, in sizes 1..3')
         samples = [4 * index for index in range(latent_start, latent_start + latent_count)]
         if (not samples or samples[-1] >= self.frame_count
                 or (self.spans and latent_start != self.spans[-1]['latent_start'] +
@@ -133,6 +137,84 @@ class ActionProxyFeed:
     def finish(self):
         while self.next_frame < self.frame_count:
             self._advance()
+
+
+class DA3ObservedGridFeed(ActionProxyFeed):
+    """Chunk-lazy first-person feed over an authenticated DA3 observed grid."""
+
+    def __init__(self, scene, actions_doc, output, *, scene_run, actions_path,
+                 resize_rgb, tensor_ops):
+        experiments = str(Path(__file__).resolve().parents[1])
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        from indoor_static import da3_first_person, da3_scene_builder, da3_proxy_renderer
+
+        self.scene, self.actions_doc = scene, actions_doc
+        self.geometry = da3_first_person.DA3GridGeometry(scene)
+        self.physics = da3_first_person
+        self.actions = iter(actions_doc['actions'])
+        self.frame_count = len(actions_doc['actions'])
+        self.output = Path(output)
+        self.resize_rgb, self.tensor_ops = resize_rgb, tensor_ops
+        self.object_session = self.object_physics = self.object_run = None
+        self.next_frame = 0
+        self.started = time.perf_counter()
+        self.events, self.spans = [], []
+        self.next_latent = 0
+        self.output.mkdir(parents=True, exist_ok=True)
+        (self.output / 'proxy').mkdir(exist_ok=True)
+        self.state = da3_first_person.initial_state(self.geometry, actions_doc)
+        camera = scene.get('camera', {})
+        self.renderer = da3_proxy_renderer.GridRenderer(scene,
+            (camera.get('image_width', 160), camera.get('image_height', 120)))
+        scene_run = Path(scene_run).resolve()
+        scene_record = da3_scene_builder.check(scene_run)
+        scene_path = scene_run / 'scene.json'
+        if json.loads(scene_path.read_text()) != scene:
+            raise ValueError('DA3 scene-run scene differs from requested scene input')
+        self.lineage = {
+            'scene_run_path': str(scene_run),
+            'scene_run_sha256': hashlib.sha256((scene_run / 'run.json').read_bytes()).hexdigest(),
+            'observation_run_path': str(Path(scene_record['observation_dir']).resolve() / 'run.json'),
+            'observation_run_sha256': scene_record['observation_run_sha256'],
+            'observation_manifest_sha256': scene_record['observation_manifest_sha256'],
+            'scene_path': str(scene_path.resolve()),
+            'scene_sha256': hashlib.sha256(scene_path.read_bytes()).hexdigest(),
+            'actions_path': str(Path(actions_path).resolve()),
+            'actions_sha256': hashlib.sha256(Path(actions_path).read_bytes()).hexdigest(),
+            'physics': 'da3-observed-grid-capsule-v1',
+        }
+
+    def _advance(self):
+        index = self.next_frame
+        action_started = time.perf_counter()
+        action = next(self.actions)
+        step = self.physics.advance(self.geometry, self.state, action, index)
+        self.state = step['player']
+        physics_elapsed = time.perf_counter() - action_started
+        render_started = time.perf_counter()
+        image = self.renderer.render(self.state)
+        render_elapsed = time.perf_counter() - render_started
+        proxy_path = self.output / 'proxy' / f'{index:05d}.png'
+        save_started = time.perf_counter()
+        image.save(proxy_path)
+        review_frame = self.output / 'proxy_frames' / f'{index:04d}'
+        review_frame.mkdir(parents=True, exist_ok=True)
+        image.save(review_frame / 'proxy_rgb.png')
+        save_elapsed = time.perf_counter() - save_started
+        row = {'index': index, 'action': action, 'dt_s': float(action['dt_s']),
+               'action_received_wall_s': action_started - self.started,
+               'player': step['player'], 'support': step['support'],
+               'obstacle': step['obstacle'],
+               'physics_wall_s': physics_elapsed, 'proxy_render_wall_s': render_elapsed,
+               'proxy_save_wall_s': save_elapsed,
+               'proxy_png': str(proxy_path.relative_to(self.output)),
+               'proxy_sha256': hashlib.sha256(proxy_path.read_bytes()).hexdigest()}
+        self.events.append(row)
+        with (self.output / 'steps.jsonl').open('a') as stream:
+            stream.write(json.dumps(row, sort_keys=True) + '\n')
+        self.next_frame += 1
+        return image
 
 
 def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
@@ -197,6 +279,8 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
                                 tensor_ops=tensor_ops, initial_state=initial_state,
                                 object_session=object_session, object_physics=object_module,
                                 object_run=object_run))
+        if getattr(feed, 'lineage', None):
+            ledger['observed_grid'] = feed.lineage
         stage = 'model_chunks'
         model_started = time.perf_counter()
         result = model_runner(feed)
@@ -250,6 +334,8 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
                            (output / 'steps.jsonl').read_text().splitlines()]
                            if (output / 'steps.jsonl').is_file() else [],
                        'spans': feed.spans if feed else []})
+        if feed is not None and getattr(feed, 'lineage', None):
+            ledger['observed_grid'] = feed.lineage
         raise
     finally:
         (output / 'action_timeline.json').write_text(
@@ -272,7 +358,8 @@ def load_runner(path=None):
 
 
 def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
-                 prompt='', initial_state=None, runner=None, tensor_ops=None, object_run=None):
+                 prompt='', initial_state=None, runner=None, tensor_ops=None, object_run=None,
+                 da3_scene_run=None):
     """Concrete entrypoint using the existing skeleton EdenLive model code."""
     import yaml
     import torch
@@ -280,6 +367,12 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
     scene_path, actions_path, first_frame, output, config_path = map(
         lambda value: Path(value).resolve(),
         (scene_path, actions_path, first_frame, output, config_path))
+    if da3_scene_run is not None:
+        if object_run is not None or initial_state is not None:
+            raise ValueError('DA3 observed-grid mode does not accept object-run or RGB initial-state inputs')
+        da3_scene_run = Path(da3_scene_run).resolve()
+        if scene_path != (da3_scene_run / 'scene.json').resolve():
+            raise ValueError('--scene must be the scene.json inside --da3-scene-run')
     scene = json.loads(scene_path.read_text())
     actions_doc = json.loads(actions_path.read_text())
     validate_frame_count(len(actions_doc.get('actions', [])))
@@ -304,6 +397,14 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
     else:
         resize_frame = resize
 
+    feed_factory = (lambda scene_doc, actions_doc, root, session, physics, obj_path:
+        DA3ObservedGridFeed(scene_doc, actions_doc, root, scene_run=da3_scene_run,
+                            actions_path=actions_path, resize_rgb=resize_frame,
+                            tensor_ops=tensor_ops)) if da3_scene_run is not None else (
+        lambda scene_doc, actions_doc, root, session, physics, obj_path: ActionProxyFeed(
+            scene_doc, actions_doc, root, resize_rgb=resize_frame,
+            tensor_ops=tensor_ops, initial_state=initial_state,
+            object_session=session, object_physics=physics, object_run=obj_path))
     return run_online(scene_path, actions_path, output,
                       lambda feed: model_runner.run_with_feed(
                           first_frame, output, config, feed,
@@ -312,10 +413,7 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
                       resize_rgb=resize_frame, tensor_ops=tensor_ops,
                       initial_state=initial_state,
                       object_run=object_run, first_frame=first_frame,
-                      feed_factory=lambda scene_doc, actions_doc, root, session, physics, obj_path: ActionProxyFeed(
-                          scene_doc, actions_doc, root, resize_rgb=resize_frame,
-                          tensor_ops=tensor_ops, initial_state=initial_state,
-                          object_session=session, object_physics=physics, object_run=obj_path))
+                      feed_factory=feed_factory)
 
 
 def main():
@@ -329,10 +427,12 @@ def main():
     parser.add_argument('--prompt', default='')
     parser.add_argument('--runner', type=Path, help='existing skeleton edenlive_online.py')
     parser.add_argument('--object-run', type=Path, help='authenticated #36 object physics artifact directory')
+    parser.add_argument('--da3-scene-run', type=Path,
+                        help='opt in to an authenticated DA3 observed-grid scene run')
     args = parser.parse_args()
     run_edenlive(args.scene, args.actions, args.first_frame, args.output, args.config,
                  prompt=args.prompt, runner=load_runner(args.runner) if args.runner else None,
-                 object_run=args.object_run)
+                 object_run=args.object_run, da3_scene_run=args.da3_scene_run)
 
 
 if __name__ == '__main__':

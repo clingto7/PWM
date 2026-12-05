@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 import subprocess
 import hashlib
+import importlib.util
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
@@ -162,6 +163,87 @@ class OnlineAdapterTests(unittest.TestCase):
                     online.run_online(scene, actions, root/'out', lambda _feed: called.append(True),
                         resize_rgb=lambda image: image, tensor_ops=Ops, object_run=obj_root)
             self.assertEqual(called, [])
+
+    def test_da3_observed_grid_feed_advances_only_on_fake_chunk_requests_and_checks(self):
+        experiments = str(HERE.parent)
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        from indoor_static import da3_scene_builder
+        from indoor_static.da3_first_person import replay as da3_replay
+        scene_doc = {'schema': 'pwm.da3-indoor-static-scene.v1',
+            'coordinate_convention': {'x': 'right', 'y': 'up', 'z': 'forward', 'units': 'meters'},
+            'camera': {'image_width': 48, 'image_height': 36},
+            'floor': {'plane': [0., 1., 0., 0.], 'cell_size_m': .1,
+                'cells_xz': [[x, z] for x in range(12) for z in range(12)]},
+            'static_geometry': {'voxels_xzh': []}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene_run = root/'scene'; scene_run.mkdir()
+            scene_path = scene_run/'scene.json'; scene_path.write_text(json.dumps(scene_doc))
+            for name in ('visual.obj', 'collision.obj'):
+                (scene_run/name).write_text('# test\n')
+            output_hashes = {name: hashlib.sha256((scene_run/name).read_bytes()).hexdigest()
+                             for name in ('scene.json', 'visual.obj', 'collision.obj')}
+            obs_dir = root/'observation'; obs_dir.mkdir()
+            (obs_dir/'run.json').write_text('{}')
+            scene_record = {'schema': 'pwm.da3-indoor-static-scene-run.v1', 'status': 'complete',
+                'outputs': output_hashes, 'observation_dir': str(obs_dir),
+                'observation_run_sha256': hashlib.sha256((obs_dir/'run.json').read_bytes()).hexdigest(),
+                'observation_manifest_sha256': 'a'*64}
+            (scene_run/'run.json').write_text(json.dumps(scene_record))
+            actions = root/'actions.json'
+            actions_doc = {'initial_position_grid_m': [.55, .55], 'actions': [
+                {'move': {}, 'look_delta_deg': [0, 0], 'jump': False, 'dt_s': .1}
+                for _ in range(13)]}
+            actions.write_text(json.dumps(actions_doc))
+            output = root/'online'; requested = []
+            with patch.object(da3_scene_builder, 'check', return_value=scene_record):
+                bad_feed = online.DA3ObservedGridFeed(scene_doc, actions_doc, root/'bad',
+                    scene_run=scene_run, actions_path=actions, resize_rgb=lambda image: image,
+                    tensor_ops=Ops)
+                with self.assertRaisesRegex(ValueError, 'latent order'):
+                    bad_feed.chunk(1, 1)
+                self.assertEqual(bad_feed.events, [])
+                def model(feed):
+                    self.assertEqual(feed.events, [])
+                    feed.chunk(0, 1)
+                    self.assertEqual([row['index'] for row in feed.events], [0])
+                    requested.append(1)
+                    feed.chunk(1, 2)
+                    self.assertEqual([row['index'] for row in feed.events], list(range(9)))
+                    requested.append(2)
+                    feed.chunk(3, 1)
+                    self.assertEqual(len(feed.events), 13)
+                    requested.append(3)
+                    return write_complete_model_fixture(feed, output, 13)
+
+                online.run_online(scene_path, actions, output, model,
+                    resize_rgb=lambda image: image.resize((32, 24)), tensor_ops=Ops,
+                    feed_factory=lambda scene, doc, target, *_: online.DA3ObservedGridFeed(
+                        scene, doc, target, scene_run=scene_run, actions_path=actions,
+                        resize_rgb=lambda image: image.resize((32, 24)), tensor_ops=Ops))
+                self.assertEqual(requested, [1, 2, 3])
+                events = [json.loads(line) for line in (output/'steps.jsonl').read_text().splitlines()]
+                expected = da3_replay(scene_doc, actions_doc)['steps']
+                self.assertEqual([event['player'] for event in events],
+                                 [step['player'] for step in expected])
+                self.assertTrue(all(event['physics_wall_s'] >= 0 and
+                                    event['proxy_render_wall_s'] >= 0 and
+                                    event['proxy_save_wall_s'] >= 0 for event in events))
+                checker_spec = importlib.util.spec_from_file_location(
+                    'pwm_da3_online_checker', HERE/'edenlive_online_check.py')
+                checker_module = importlib.util.module_from_spec(checker_spec)
+                checker_spec.loader.exec_module(checker_module)
+                checked = checker_module.check(output, scene_path, actions)
+                self.assertEqual(checked['frames'], 13)
+                ledger = json.loads((output/'action_timeline.json').read_text())
+                self.assertEqual(ledger['observed_grid']['scene_sha256'],
+                                 hashlib.sha256(scene_path.read_bytes()).hexdigest())
+                original_timeline = (output/'action_timeline.json').read_bytes()
+                ledger['observed_grid']['observation_manifest_sha256'] = 'bad'
+                (output/'action_timeline.json').write_text(json.dumps(ledger))
+                with self.assertRaisesRegex(ValueError, 'lineage'):
+                    checker_module.check(output, scene_path, actions)
+                (output/'action_timeline.json').write_bytes(original_timeline)
 
     def test_real_object_physics_artifact_drives_lazy_online_proxy(self):
         # This is the same small RGB-only indoor scene used by #36's CPU tests.

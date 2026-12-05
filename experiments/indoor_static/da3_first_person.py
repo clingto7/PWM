@@ -202,93 +202,13 @@ def replay(scene, actions_doc, *, radius_m=RADIUS_M, height_m=HEIGHT_M,
     actions = actions_doc.get('actions') if isinstance(actions_doc, dict) else None
     if not isinstance(actions, list) or not actions:
         raise ValueError('action script must contain a nonempty actions list')
-    if not math.isfinite(eye_height_m) or not 0 < eye_height_m < height_m:
-        raise ValueError('invalid eye height')
-    if actions_doc.get('initial_position_grid_m') is None:
-        u, v = _first_supported(geometry)
-    else:
-        start = actions_doc['initial_position_grid_m']
-        if (not isinstance(start, list) or len(start) != 2 or
-                any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in start)):
-            raise ValueError('initial_position_grid_m must be a finite [u, v] pair')
-        u, v = map(float, start)
-        if not geometry.can_occupy(u, 0.0, v):
-            raise ValueError('initial player footprint is unsupported or obstructed')
-    state = {'grid_position_m': [u, 0.0, v], 'position_m': geometry.world_position(u, 0.0, v),
-             'velocity_y_m_s': 0.0, 'yaw_deg': 0.0, 'pitch_deg': 0.0,
-             'grounded': True, 'upright': True, 'camera_up': list(UP),
-             'eye_height_m': float(eye_height_m)}
+    state = initial_state(geometry, actions_doc, eye_height_m=eye_height_m)
     initial = dict(state)
     steps = []
     for index, action in enumerate(actions):
-        if not isinstance(action, dict):
-            raise ValueError(f'action {index} must be an object')
-        dt = action.get('dt_s')
-        move = action.get('move', {})
-        look = action.get('look_delta_deg', [0, 0])
-        if (not isinstance(dt, (int, float)) or isinstance(dt, bool) or
-                not math.isfinite(dt) or not 0 < dt <= 0.25):
-            raise ValueError(f'action {index} dt_s must be in (0, 0.25]')
-        if not isinstance(move, dict) or not isinstance(look, list) or len(look) != 2:
-            raise ValueError(f'action {index} has invalid movement or look fields')
-        right, forward = float(move.get('right', 0)), float(move.get('forward', 0))
-        yaw_delta, pitch_delta = map(float, look)
-        if not all(math.isfinite(x) for x in (right, forward, yaw_delta, pitch_delta)):
-            raise ValueError(f'action {index} has nonfinite movement or look values')
-        length = math.hypot(right, forward)
-        if length > 1:
-            right, forward = right / length, forward / length
-        yaw = (state['yaw_deg'] + yaw_delta) % 360
-        pitch = max(-89.0, min(89.0, state['pitch_deg'] + pitch_delta))
-        du, dv = _rotate_local(right, forward, yaw)
-        distance = WALK_SPEED_M_S * dt
-        count = max(1, math.ceil(distance / max(geometry.radius * 0.35, 0.02)))
-        u, foot, v = state['grid_position_m']
-        contacts = []
-        for _ in range(count):
-            nu, nv = u + du * distance / count, v + dv * distance / count
-            if geometry.can_occupy(nu, foot, nv):
-                u, v = nu, nv
-                continue
-            obstacle = geometry.obstacle_contact(nu, foot, nv)
-            if obstacle is not None:
-                contacts.append({'type': 'observed_obstacle', 'voxel': list(obstacle)})
-            elif not geometry.supported(nu, nv):
-                contacts.append({'type': 'unknown_or_unsupported_floor'})
-            # Axis-separated conservative slide; never cross unsupported cells.
-            if geometry.can_occupy(nu, foot, v):
-                u = nu
-            if geometry.can_occupy(u, foot, nv):
-                v = nv
-
-        velocity = float(state['velocity_y_m_s'])
-        was_grounded = abs(foot) <= EPS and velocity <= EPS and geometry.supported(u, v)
-        if action.get('jump') is True and was_grounded:
-            velocity = JUMP_SPEED_M_S
-        velocity -= GRAVITY_M_S2 * dt
-        next_foot = foot + velocity * dt
-        if next_foot <= 0 and velocity <= 0:
-            next_foot, velocity = 0.0, 0.0
-        elif next_foot > 0:
-            # Reject upward motion into observed voxel tops/sides; unknown space
-            # has no collision claim, while floor support remains required.
-            hit = geometry.obstacle_contact(u, next_foot, v)
-            if hit is not None:
-                next_foot, velocity = foot, 0.0
-                contacts.append({'type': 'observed_obstacle', 'voxel': list(hit)})
-        foot = next_foot
-        grounded = abs(foot) <= EPS and geometry.supported(u, v)
-        if grounded:
-            contacts.append({'type': 'floor', 'event': 'supported'})
-        state = {'grid_position_m': [round(u, 7), round(foot, 7), round(v, 7)],
-                 'position_m': geometry.world_position(u, foot, v),
-                 'velocity_y_m_s': round(velocity, 7), 'yaw_deg': round(yaw, 7),
-                 'pitch_deg': round(pitch, 7), 'grounded': grounded,
-                 'upright': True, 'camera_up': list(UP), 'eye_height_m': float(eye_height_m),
-                 'contacts': contacts}
-        steps.append({'index': index, 'action': action, 'player': dict(state),
-                      'support': geometry.supported(u, v),
-                      'obstacle': geometry.obstacle_contact(u, foot, v)})
+        step = advance(geometry, state, action, index, eye_height_m=eye_height_m)
+        state = step['player']
+        steps.append(step)
     return {'schema': SCHEMA, 'implementation': 'da3-observed-grid-capsule-v1',
             'scene': scene, 'player': {'radius_m': geometry.radius,
                 'height_m': geometry.height, 'eye_height_m': float(eye_height_m),
@@ -300,6 +220,97 @@ def replay(scene, actions_doc, *, radius_m=RADIUS_M, height_m=HEIGHT_M,
                 'no unobserved walls, doors, ceilings, or room boundaries are inferred',
                 'authenticate scene lineage with da3_scene_builder.check before treating this replay as DA3-verified']}
 
+
+def initial_state(geometry, actions_doc, *, eye_height_m=EYE_HEIGHT_M):
+    """Create the exact initial state used by :func:`replay` for online stepping."""
+    if not math.isfinite(eye_height_m) or not 0 < eye_height_m < geometry.height:
+        raise ValueError('invalid eye height')
+    if actions_doc.get('initial_position_grid_m') is None:
+        u, v = _first_supported(geometry)
+    else:
+        start = actions_doc['initial_position_grid_m']
+        if (not isinstance(start, list) or len(start) != 2 or
+                any(not isinstance(x, (int, float)) or not math.isfinite(x) for x in start)):
+            raise ValueError('initial_position_grid_m must be a finite [u, v] pair')
+        u, v = map(float, start)
+        if not geometry.can_occupy(u, 0.0, v):
+            raise ValueError('initial player footprint is unsupported or obstructed')
+    return {'grid_position_m': [u, 0.0, v], 'position_m': geometry.world_position(u, 0.0, v),
+            'velocity_y_m_s': 0.0, 'yaw_deg': 0.0, 'pitch_deg': 0.0,
+            'grounded': True, 'upright': True, 'camera_up': list(UP),
+            'eye_height_m': float(eye_height_m)}
+
+
+def advance(geometry, state, action, index, *, eye_height_m=EYE_HEIGHT_M):
+    """Apply one validated action using deterministic observed-grid physics."""
+    if not isinstance(action, dict):
+        raise ValueError(f'action {index} must be an object')
+    dt = action.get('dt_s')
+    move = action.get('move', {})
+    look = action.get('look_delta_deg', [0, 0])
+    if (not isinstance(dt, (int, float)) or isinstance(dt, bool) or
+            not math.isfinite(dt) or not 0 < dt <= 0.25):
+        raise ValueError(f'action {index} dt_s must be in (0, 0.25]')
+    if not isinstance(move, dict) or not isinstance(look, list) or len(look) != 2:
+        raise ValueError(f'action {index} has invalid movement or look fields')
+    right, forward = float(move.get('right', 0)), float(move.get('forward', 0))
+    yaw_delta, pitch_delta = map(float, look)
+    if not all(math.isfinite(x) for x in (right, forward, yaw_delta, pitch_delta)):
+        raise ValueError(f'action {index} has nonfinite movement or look values')
+    length = math.hypot(right, forward)
+    if length > 1:
+        right, forward = right / length, forward / length
+    yaw = (state['yaw_deg'] + yaw_delta) % 360
+    pitch = max(-89.0, min(89.0, state['pitch_deg'] + pitch_delta))
+    du, dv = _rotate_local(right, forward, yaw)
+    distance = WALK_SPEED_M_S * dt
+    count = max(1, math.ceil(distance / max(geometry.radius * 0.35, 0.02)))
+    u, foot, v = state['grid_position_m']
+    contacts = []
+    for _ in range(count):
+        nu, nv = u + du * distance / count, v + dv * distance / count
+        if geometry.can_occupy(nu, foot, nv):
+            u, v = nu, nv
+            continue
+        obstacle = geometry.obstacle_contact(nu, foot, nv)
+        if obstacle is not None:
+            contacts.append({'type': 'observed_obstacle', 'voxel': list(obstacle)})
+        elif not geometry.supported(nu, nv):
+            contacts.append({'type': 'unknown_or_unsupported_floor'})
+        # Axis-separated conservative slide; never cross unsupported cells.
+        if geometry.can_occupy(nu, foot, v):
+            u = nu
+        if geometry.can_occupy(u, foot, nv):
+            v = nv
+
+    velocity = float(state['velocity_y_m_s'])
+    was_grounded = abs(foot) <= EPS and velocity <= EPS and geometry.supported(u, v)
+    if action.get('jump') is True and was_grounded:
+        velocity = JUMP_SPEED_M_S
+    velocity -= GRAVITY_M_S2 * dt
+    next_foot = foot + velocity * dt
+    if next_foot <= 0 and velocity <= 0:
+        next_foot, velocity = 0.0, 0.0
+    elif next_foot > 0:
+        # Reject upward motion into observed voxel tops/sides; unknown space
+        # has no collision claim, while floor support remains required.
+        hit = geometry.obstacle_contact(u, next_foot, v)
+        if hit is not None:
+            next_foot, velocity = foot, 0.0
+            contacts.append({'type': 'observed_obstacle', 'voxel': list(hit)})
+    foot = next_foot
+    grounded = abs(foot) <= EPS and geometry.supported(u, v)
+    if grounded:
+        contacts.append({'type': 'floor', 'event': 'supported'})
+    state = {'grid_position_m': [round(u, 7), round(foot, 7), round(v, 7)],
+             'position_m': geometry.world_position(u, foot, v),
+             'velocity_y_m_s': round(velocity, 7), 'yaw_deg': round(yaw, 7),
+             'pitch_deg': round(pitch, 7), 'grounded': grounded,
+             'upright': True, 'camera_up': list(UP), 'eye_height_m': float(eye_height_m),
+             'contacts': contacts}
+    return {'index': index, 'action': action, 'player': dict(state),
+            'support': geometry.supported(u, v),
+            'obstacle': geometry.obstacle_contact(u, foot, v)}
 
 def run(scene_path, actions_path, output):
     scene_path, actions_path, output = map(lambda p: Path(p).resolve(),

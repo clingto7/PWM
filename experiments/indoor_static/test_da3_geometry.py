@@ -34,13 +34,16 @@ def _w2c(rotation, center):
 class DA3GeometryTest(unittest.TestCase):
     def test_backproject_uses_optical_z_and_inverse_intrinsics(self):
         depth = np.array([[2.0]])
-        intrinsics = np.array([[2.0, 0.0, 0.5], [0.0, 4.0, 0.0], [0.0, 0.0, 1.0]])
+        intrinsics = np.array([[2.0, 0.25, 0.5], [0.0, 4.0, 0.0], [0.0, 0.0, 1.0]])
         points, valid = backproject_depth(depth, intrinsics)
         np.testing.assert_array_equal(valid, [[True]])
         np.testing.assert_allclose(points, [[-0.5, 0.0, 2.0]])
 
         off_center, _ = backproject_depth(np.array([[2.0, 2.0]]), intrinsics)
         np.testing.assert_allclose(off_center[1], [0.5, 0.0, 2.0])
+        depth_grid = np.array([[2.0, 3.0], [4.0, 5.0]])
+        grid_points, grid_valid = backproject_depth(depth_grid, intrinsics)
+        np.testing.assert_allclose(grid_points[:, 2], depth_grid[grid_valid])
 
     def test_two_camera_pose_round_trip_into_first_camera_anchor(self):
         angle = np.deg2rad(90.0)
@@ -87,6 +90,18 @@ class DA3GeometryTest(unittest.TestCase):
             path = Path(temporary) / "prediction.npz"
             np.savez(path, depth=depth, intrinsics=np.zeros_like(good_k), extrinsics=good_pose)
             with self.assertRaisesRegex(ValueError, "invertible"):
+                load_prediction(path)
+
+            nonstandard_k = good_k.copy()
+            nonstandard_k[0, 2, 0] = 0.1
+            np.savez(path, depth=depth, intrinsics=nonstandard_k, extrinsics=good_pose)
+            with self.assertRaisesRegex(ValueError, "bottom row \[0,0,1\]"):
+                load_prediction(path)
+
+            negative_focal_k = good_k.copy()
+            negative_focal_k[0, 0, 0] = -1.0
+            np.savez(path, depth=depth, intrinsics=negative_focal_k, extrinsics=good_pose)
+            with self.assertRaisesRegex(ValueError, "focal lengths fx and fy must be positive"):
                 load_prediction(path)
 
             bad_pose = good_pose.copy()

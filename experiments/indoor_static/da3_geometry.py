@@ -18,6 +18,19 @@ import numpy as np
 
 _ROTATION_ATOL = 1e-3
 _INTRINSICS_CONDITION_LIMIT = 1e12
+
+
+def _validate_intrinsics(matrix: np.ndarray, frame: int | None = None) -> None:
+    label = "intrinsics" if frame is None else f"intrinsics[{frame}]"
+    condition = np.linalg.cond(matrix)
+    if not np.isfinite(condition) or condition > _INTRINSICS_CONDITION_LIMIT:
+        raise ValueError(f"{label} must be invertible and well-conditioned")
+    if not np.allclose(matrix[2, :], [0.0, 0.0, 1.0], atol=1e-8, rtol=0):
+        raise ValueError(f"{label} must use standard camera form with bottom row [0,0,1]")
+    if matrix[0, 0] <= 0 or matrix[1, 1] <= 0:
+        raise ValueError(f"{label} focal lengths fx and fy must be positive")
+
+
 @dataclass(frozen=True)
 class DA3Prediction:
     """Validated DA3 arrays. Extrinsics are normalized to 3x4 w2c matrices."""
@@ -57,9 +70,7 @@ def _validate_prediction(depth: Any, intrinsics: Any, extrinsics: Any) -> DA3Pre
         raise ValueError("extrinsics must contain only finite values")
 
     for frame, matrix in enumerate(intrinsics):
-        condition = np.linalg.cond(matrix)
-        if not np.isfinite(condition) or condition > _INTRINSICS_CONDITION_LIMIT:
-            raise ValueError(f"intrinsics[{frame}] must be invertible and well-conditioned")
+        _validate_intrinsics(matrix, frame)
 
     for frame, matrix in enumerate(extrinsics):
         rotation = matrix[:, :3]
@@ -95,9 +106,7 @@ def backproject_depth(depth: np.ndarray, intrinsics: np.ndarray) -> tuple[np.nda
         raise ValueError(f"depth must have shape (H,W) with positive sizes; got {depth.shape}")
     if intrinsics.shape != (3, 3) or not np.all(np.isfinite(intrinsics)):
         raise ValueError("intrinsics must be a finite 3x3 matrix")
-    condition = np.linalg.cond(intrinsics)
-    if not np.isfinite(condition) or condition > _INTRINSICS_CONDITION_LIMIT:
-        raise ValueError("intrinsics must be invertible and well-conditioned")
+    _validate_intrinsics(intrinsics)
 
     valid = np.isfinite(depth) & (depth > 0)
     rows, columns = np.nonzero(valid)

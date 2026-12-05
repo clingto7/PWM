@@ -162,6 +162,21 @@ support cells apply only to the object footprint. Player movement still
 requires observed floor cells. This bridge does not accept a forced movable
 setting or a legacy single-image object run.
 
+Render the checked multiview replay with its moving box and static scene:
+
+```sh
+python3 experiments/indoor_static/da3_multiview_object_proxy_renderer.py run \
+  path/to/checked-multiview-scene/scene.json path/to/multiview-object-replay \
+  path/to/multiview-object-frames
+python3 experiments/indoor_static/da3_multiview_object_proxy_renderer.py check \
+  path/to/multiview-object-frames
+```
+
+The renderer removes only the proxy's checked residual object voxels from its
+runtime static copy, draws the moving box at each replay pose, and keeps nearer
+static surfaces in front. Frames use neutral colors and do not reconstruct the
+source RGB texture.
+
 ```sh
 python3 experiments/indoor_static/da3_proxy_renderer.py run \
   path/to/verified-da3-scene path/to/verified-da3-replay path/to/proxy

@@ -111,7 +111,7 @@ class ObjectGridRenderer(base.GridRenderer):
                 continue
             t0,t1=(a-o)/d,(b-o)/d
             enter=max(enter,min(t0,t1)); leave=min(leave,max(t0,t1))
-        return enter if enter>1e-5 and enter<=leave else float('inf')
+        return enter if 1e-5 < enter <= min(leave, base.FAR_M) else float('inf')
 
 
 def _verified(scene_path, replay_run):
@@ -171,13 +171,19 @@ def check(output):
         files={str(p.relative_to(output)) for p in output.rglob('*') if p.is_file()}
         expected={'render.json','manifest.json'}|{f"{f['index']:05d}.png" for f in result['frames']}
         checks={'schema':result.get('schema')==SCHEMA==manifest.get('schema'),
-                'output_inventory':files==expected and not any(p.is_symlink() for p in output.rglob('*')),
+                'output_inventory':files==expected and not any(p.is_dir() or p.is_symlink() for p in output.rglob('*')),
                 'output_hashes':set(manifest.get('outputs_sha256',{}))==expected-{'manifest.json'} and
                     all(sha(output/n)==h for n,h in manifest['outputs_sha256'].items()),
                 'deterministic_frames':False,'verified_replay':False}
         scene_path,replay_run,scene,runtime,replay=_verified(result['scene_path'],result['replay_run_dir'])
-        checks['verified_replay']=result['scene_sha256']==sha(scene_path) and result['replay_sha256']==sha(replay_run/'replay.json')
+        checks['verified_replay']=(result['scene_sha256']==sha(scene_path)
+            and result['replay_sha256']==sha(replay_run/'replay.json')
+            and result['proxy_path']==replay['proxy_path']
+            and result['proxy_sha256']==replay['proxy_sha256'])
         camera=result['camera']; renderer=ObjectGridRenderer(runtime,(camera['width'],camera['height']),camera['horizontal_fov_degrees'])
+        checks['camera_metadata']=(camera.get('far_m')==base.FAR_M
+            and camera.get('unknown_rgb')==list(base.UNKNOWN_RGB)
+            and camera.get('object_rgb')==list(OBJECT_RGB))
         rows=_frames(replay,renderer); ok=len(rows)==len(result['frames'])
         for row,expected_row in zip(result['frames'],rows):
             idx,t,p,o,img=expected_row; name=f'{idx:05d}.png'

@@ -26,8 +26,12 @@ def _json(path: Path, value):
 
 def _read_inputs(folder: Path):
     from PIL import Image
+    if folder.is_symlink():
+        raise ValueError('RGB observation directory must not be a symlink')
     folder = folder.resolve()
     manifest_path = folder / 'manifest.json'
+    if manifest_path.is_symlink():
+        raise ValueError('RGB observation manifest must not be a symlink')
     manifest = json.loads(manifest_path.read_text())
     if not isinstance(manifest, dict) or manifest.get('schema') != 'pwm.rgb-observation.v1':
         raise ValueError('unsupported RGB observation manifest')
@@ -50,6 +54,8 @@ def _read_inputs(folder: Path):
             raise ValueError('invalid or duplicate RGB frame path')
         seen.add(name)
         path = folder / name
+        if path.is_symlink():
+            raise ValueError(f'RGB frame must not be a symlink: {name}')
         if not path.is_file() or frame.get('sha256') != sha256(path):
             raise ValueError(f'missing frame or RGB frame hash mismatch: {name}')
         with Image.open(path) as image:
@@ -106,8 +112,13 @@ def _validate_prediction(prediction, frame_count: int):
         raise ValueError('DA3 intrinsics contain a singular camera matrix')
     for matrix in extrinsics:
         rotation = matrix[:3, :3]
-        if abs(float(np.linalg.det(rotation))) < 1e-10:
-            raise ValueError('DA3 extrinsics contain a singular camera transform')
+        determinant = float(np.linalg.det(rotation))
+        if not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0, atol=1e-3):
+            raise ValueError('DA3 extrinsics rotation is not orthonormal')
+        if not np.isclose(determinant, 1.0, rtol=0, atol=1e-3):
+            raise ValueError('DA3 extrinsics rotation is not right-handed')
+        if matrix.shape == (4, 4) and not np.allclose(matrix[3], [0, 0, 0, 1], rtol=0, atol=1e-5):
+            raise ValueError('DA3 4x4 extrinsics must have a homogeneous rigid-transform row')
     if getattr(prediction, 'is_metric', None) is not True:
         raise ValueError('DA3 prediction is not explicitly metric; refusing to invent scale')
     return depth.astype(np.float32), intrinsics.astype(np.float64), extrinsics.astype(np.float64)
@@ -145,9 +156,12 @@ def run(input_dir: Path, output_dir: Path, weights: Path, device: str, provider=
                    'intrinsics': {'shape': list(intrinsics.shape), 'finite': bool(np.isfinite(intrinsics).all()),
                                   'nonsingular': True},
                    'extrinsics': {'shape': list(extrinsics.shape), 'finite': bool(np.isfinite(extrinsics).all()),
-                                  'rotation_nonsingular': True}}
+                                  'rotation_orthonormal': True, 'rotation_right_handed': True,
+                                  'homogeneous_row_valid': bool(extrinsics.shape[-2:] != (4, 4) or
+                                                               np.allclose(extrinsics[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-5))}}
         status = {'schema': SCHEMA, 'status': 'complete', 'metric': True,
                   'input': {'manifest_sha256': manifest_hash,
+                            'source_dir': str(input_dir.resolve()),
                             'frames': [{'file': n, 'sha256': h} for n, _, h in frames],
                             'camera': manifest['camera']},
                   'model': {'name': 'depth-anything/DA3NESTED-GIANT-LARGE-1.1',
@@ -185,6 +199,14 @@ def check(output_dir: Path):
         raise ValueError('input RGB hashes or frame order mismatch')
     if manifest['camera'] != record['input']['camera']:
         raise ValueError('input camera differs from recorded camera')
+    source_dir = Path(record['input']['source_dir'])
+    source_manifest, source_frames, source_manifest_hash = _read_inputs(source_dir)
+    if source_manifest_hash != record['input']['manifest_sha256']:
+        raise ValueError('original RGB observation manifest hash mismatch')
+    if source_manifest != manifest:
+        raise ValueError('original RGB observation manifest differs from saved input')
+    if [(n, h) for n, _, h in source_frames] != [(n, h) for n, _, h in frames]:
+        raise ValueError('original RGB frame hashes or frame order differ from saved input')
     weights_hash = record['model']['weight_sha256']
     if not isinstance(weights_hash, str) or len(weights_hash) != 64:
         raise ValueError('invalid recorded model weight hash')
@@ -209,7 +231,10 @@ def check(output_dir: Path):
         depth, intrinsics, extrinsics = _validate_prediction(pred, len(frames))
         expected = {'depth': {'shape': list(depth.shape), 'finite': True, 'positive': True, 'units': 'meters'},
                     'intrinsics': {'shape': list(intrinsics.shape), 'finite': True, 'nonsingular': True},
-                    'extrinsics': {'shape': list(extrinsics.shape), 'finite': True, 'rotation_nonsingular': True}}
+                    'extrinsics': {'shape': list(extrinsics.shape), 'finite': True,
+                                   'rotation_orthonormal': True, 'rotation_right_handed': True,
+                                   'homogeneous_row_valid': bool(extrinsics.shape[-2:] != (4, 4) or
+                                                                np.allclose(extrinsics[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-5))}}
         if expected != record['outputs']['prediction.npz']['arrays']:
             raise ValueError('prediction shape or validity summary mismatch')
     if not record.get('metric'):

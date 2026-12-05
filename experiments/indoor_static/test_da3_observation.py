@@ -10,21 +10,24 @@ import da3_observation as stage
 
 
 class Prediction:
-    def __init__(self, count, width, height, metric=True):
+    def __init__(self, count, width, height, metric=True, extrinsics=None):
         self.depth = np.ones((count, height, width), dtype=np.float32) * 2
         self.intrinsics = np.repeat(np.eye(3)[None], count, axis=0)
         self.extrinsics = np.repeat(np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)[None], count, axis=0)
+        if extrinsics is not None:
+            self.extrinsics = extrinsics
         self.is_metric = metric
 
 
 class FakeProvider:
-    def __init__(self, metric=True):
+    def __init__(self, metric=True, extrinsics=None):
         self.metric = metric
+        self.extrinsics = extrinsics
         self.names = None
 
     def __call__(self, frames, weights, device):
         self.names = [p.name for p in frames]
-        return Prediction(len(frames), 32, 32, self.metric), .01
+        return Prediction(len(frames), 32, 32, self.metric, self.extrinsics), .01
 
 
 class Da3ObservationContractTest(unittest.TestCase):
@@ -84,6 +87,46 @@ class Da3ObservationContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'NPZ hash mismatch'):
             stage.check(output2)
 
+    def test_check_revalidates_original_manifest_and_frames(self):
+        self.make_input(1)
+        output = self.root / 'out'
+        stage.run(self.source, output, self.weights, 'cpu', FakeProvider())
+        manifest_path = self.source / 'manifest.json'
+        manifest_path.write_text(manifest_path.read_text() + ' ')
+        with self.assertRaisesRegex(ValueError, 'original RGB observation manifest hash mismatch'):
+            stage.check(output)
+
+        self.make_input(1)
+        output2 = self.root / 'out2'
+        stage.run(self.source, output2, self.weights, 'cpu', FakeProvider())
+        (self.source / '0.png').write_bytes(b'changed original frame')
+        with self.assertRaisesRegex(ValueError, 'RGB frame hash mismatch'):
+            stage.check(output2)
+
+        self.make_input(1)
+        output3 = self.root / 'out3'
+        stage.run(self.source, output3, self.weights, 'cpu', FakeProvider())
+        (self.source / '0.png').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing frame'):
+            stage.check(output3)
+
+    def test_input_manifest_and_frame_symlinks_are_rejected(self):
+        self.make_input(1)
+        real_manifest = self.root / 'real-manifest.json'
+        (self.source / 'manifest.json').rename(real_manifest)
+        (self.source / 'manifest.json').symlink_to(real_manifest)
+        with self.assertRaisesRegex(ValueError, 'manifest must not be a symlink'):
+            stage._read_inputs(self.source)
+
+        (self.source / 'manifest.json').unlink()
+        shutil_manifest = json.loads(real_manifest.read_text())
+        (self.source / 'manifest.json').write_text(json.dumps(shutil_manifest))
+        external_frame = self.root / 'external.png'
+        (self.source / '0.png').rename(external_frame)
+        (self.source / '0.png').symlink_to(external_frame)
+        with self.assertRaisesRegex(ValueError, 'frame must not be a symlink'):
+            stage._read_inputs(self.source)
+
     def test_nonmetric_prediction_fails_explicitly(self):
         self.make_input(1)
         output = self.root / 'out'
@@ -104,6 +147,17 @@ class Da3ObservationContractTest(unittest.TestCase):
         record = json.loads((output / 'run.json').read_text())
         self.assertEqual(record['status'], 'failed')
         self.assertEqual(record['phase'], 'input_validation')
+
+    def test_nonrigid_or_left_handed_extrinsics_are_rejected(self):
+        self.make_input(1)
+        scaled = np.concatenate([np.diag([2., 1., 1.]), np.zeros((3, 1))], axis=1)[None]
+        output = self.root / 'scaled'
+        with self.assertRaisesRegex(ValueError, 'not orthonormal'):
+            stage.run(self.source, output, self.weights, 'cpu', FakeProvider(extrinsics=scaled))
+        reflected = np.concatenate([np.diag([-1., 1., 1.]), np.zeros((3, 1))], axis=1)[None]
+        output2 = self.root / 'reflected'
+        with self.assertRaisesRegex(ValueError, 'not right-handed'):
+            stage.run(self.source, output2, self.weights, 'cpu', FakeProvider(extrinsics=reflected))
 
     def test_nonempty_output_is_rejected_without_overwrite(self):
         self.make_input(1)

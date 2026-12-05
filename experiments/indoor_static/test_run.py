@@ -12,6 +12,7 @@ from PIL import Image
 
 
 SCRIPT = Path(__file__).with_name('run.py')
+SINGLE_SCRIPT = Path(__file__).with_name('single_input.py')
 
 
 class IndoorStaticChainTest(unittest.TestCase):
@@ -53,7 +54,30 @@ class IndoorStaticChainTest(unittest.TestCase):
             checked = json.loads(report.stdout)
             self.assertTrue(checked['passed'])
             self.assertEqual(checked['outcome'], 'finite_success')
+            self.assertTrue(checked['checks']['floor_support'])
+            self.assertEqual(checked['evidence']['wall_collision'], 'not_certified_single_view')
+            actions = root / 'semantic-actions.json'
+            actions.write_text(json.dumps({'initial_position_m': [0, 0, 0.8], 'actions': [
+                {'move': {'forward': 0.2}, 'look_delta_deg': [0, 0], 'jump': False, 'dt_s': 0.1}]}))
+            combined_output = root / 'combined'
+            combined = subprocess.run([sys.executable, SINGLE_SCRIPT, 'run', observations, actions, combined_output],
+                                      capture_output=True, text=True)
+            self.assertEqual(combined.returncode, 0, combined.stdout + combined.stderr)
+            combined_report = subprocess.run([sys.executable, SINGLE_SCRIPT, 'check', combined_output],
+                                             capture_output=True, text=True)
+            self.assertEqual(combined_report.returncode, 0, combined_report.stdout + combined_report.stderr)
+            combined_manifest_path = combined_output / 'manifest.json'
+            combined_manifest = json.loads(combined_manifest_path.read_text())
+            self.assertEqual(combined_manifest['actions_sha256'], hashlib.sha256(actions.read_bytes()).hexdigest())
+            self.assertTrue(json.loads(combined_report.stdout)['checks']['chain_hash_link'])
+            combined_manifest['actions_sha256'] = 'forged'
+            combined_manifest_path.write_text(json.dumps(combined_manifest))
+            forged_combined = subprocess.run([sys.executable, SINGLE_SCRIPT, 'check', combined_output],
+                                             capture_output=True, text=True)
+            self.assertEqual(forged_combined.returncode, 1)
+            self.assertFalse(json.loads(forged_combined.stdout)['checks']['script_hash_link'])
             chain_path = output / 'chain.json'
+            original_chain = chain_path.read_text()
             chain = json.loads(chain_path.read_text())
             chain.update(status='failed', stage='replay',
                          failure={'stage': 'replay', 'error_type': 'ValueError',
@@ -62,7 +86,8 @@ class IndoorStaticChainTest(unittest.TestCase):
             failed = subprocess.run([sys.executable, SCRIPT, 'check', output],
                                     capture_output=True, text=True)
             self.assertEqual(failed.returncode, 1)
-            self.assertEqual(json.loads(failed.stdout)['outcome'], 'collision_failure')
+            self.assertEqual(json.loads(failed.stdout)['outcome'], 'unverified')
+            self.assertIsNone(json.loads(failed.stdout)['verified_failure_stage'])
             chain.update(status='failed', stage='scene',
                          failure={'stage': 'scene', 'error_type': 'ValueError',
                                   'reason': 'no supported seam'})
@@ -70,7 +95,34 @@ class IndoorStaticChainTest(unittest.TestCase):
             failed_scene = subprocess.run([sys.executable, SCRIPT, 'check', output],
                                           capture_output=True, text=True)
             self.assertEqual(failed_scene.returncode, 1)
-            self.assertEqual(json.loads(failed_scene.stdout)['outcome'], 'scene_failure')
+            self.assertEqual(json.loads(failed_scene.stdout)['outcome'], 'unverified')
+            self.assertIsNone(json.loads(failed_scene.stdout)['verified_failure_stage'])
+            chain_path.write_text(original_chain)
+
+            # Genuine scene failure is recomputed from the hashed RGB package.
+            genuine_scene_obs = root / 'genuine-scene-failure'
+            genuine_scene_obs.mkdir()
+            bad = np.zeros((height, width, 3), dtype=np.uint8)
+            bad_frame = genuine_scene_obs / 'bad.ppm'
+            Image.fromarray(bad).save(bad_frame)
+            (genuine_scene_obs / 'manifest.json').write_text(json.dumps({
+                'schema': 'pwm.rgb-observation.v1', 'scene_version': 'bad-scene',
+                'camera': {'format': 'RGB24', 'width': width, 'height': height,
+                           'fov_degrees': 90, 'pose': 'unknown'},
+                'frames': [{'file': bad_frame.name, 'sha256': hashlib.sha256(bad_frame.read_bytes()).hexdigest(),
+                            'tic': 1, 'time_seconds': 0}],
+                'actions': [], 'route': 'bad', 'video': None,
+            }))
+            genuine_scene_output = root / 'genuine-scene-output'
+            failed_run = subprocess.run([sys.executable, SCRIPT, 'run', genuine_scene_obs, genuine_scene_output],
+                                        capture_output=True, text=True)
+            self.assertNotEqual(failed_run.returncode, 0)
+            genuine_scene_check = subprocess.run([sys.executable, SCRIPT, 'check', genuine_scene_output],
+                                                 capture_output=True, text=True)
+            self.assertEqual(genuine_scene_check.returncode, 1, genuine_scene_check.stderr)
+            self.assertEqual(json.loads(genuine_scene_check.stdout)['outcome'], 'scene_failure')
+
+            chain_path.write_text(original_chain)
 
     def test_registered_rgb_views_build_reloadable_bounded_scene(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -109,6 +161,7 @@ class IndoorStaticChainTest(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(report.returncode, 0, report.stderr)
             self.assertTrue(json.loads(report.stdout)['passed'])
+            self.assertEqual(json.loads(report.stdout)['evidence']['wall_collision'], 'verified')
             scene = json.loads((output / 'scene' / 'scene.json').read_text())
             self.assertEqual(scene['schema'], 'pwm.indoor-static-scene.v1')
             self.assertGreaterEqual(len(scene['evidence']['contributing_views']), 2)

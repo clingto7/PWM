@@ -682,11 +682,17 @@ def run(observations, output):
 
 def check(output):
     output = output.resolve()
-    chain = json.loads((output / 'chain.json').read_text())
+    try:
+        chain = json.loads((output / 'chain.json').read_text())
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return {'passed': False, 'outcome': 'unverified', 'checks': {'chain_manifest': False},
+                'failure': None, 'reasons': {'chain_manifest': f'{type(exc).__name__}: {exc}'}}
     if not isinstance(chain, dict):
-        raise ValueError('indoor chain manifest must be an object')
+        return {'passed': False, 'outcome': 'unverified', 'checks': {'chain_manifest': False},
+                'failure': None, 'reasons': {'chain_manifest': 'indoor chain manifest must be an object'}}
     checks = {}
     reasons = {}
+    checks['chain_manifest'] = True
     checks['complete'] = chain.get('schema') == 'pwm.indoor-static-chain.v1' and chain.get('status') == 'complete'
     inputs = chain.get('inputs')
     inputs = inputs if isinstance(inputs, dict) else {}
@@ -694,9 +700,10 @@ def check(output):
     input_root = Path(input_directory if isinstance(input_directory, str) else '/missing').resolve()
     input_hashes = inputs.get('files_sha256')
     input_hashes = input_hashes if isinstance(input_hashes, dict) else {}
-    checks['input_hashes'] = bool(input_hashes) and all(
-        Path(name).name == name and (input_root / name).is_file()
-        and sha256(input_root / name) == digest for name, digest in input_hashes.items())
+    checks['input_hashes'] = (bool(input_hashes) and all(
+        isinstance(name, str) and Path(name).name == name and isinstance(digest, str)
+        and (input_root / name).is_file() and sha256(input_root / name) == digest
+        for name, digest in input_hashes.items()))
     expected = chain.get('outputs')
     expected = expected if isinstance(expected, dict) else {}
     actual_files = {str(path.relative_to(output)) for path in output.rglob('*')
@@ -705,6 +712,7 @@ def check(output):
                                 and actual_files == EXPECTED_OUTPUT_FILES
                                 and all((output / name).is_file()
                                         and (output / name).resolve().is_relative_to(output)
+                                        and isinstance(digest, str)
                                         and sha256(output / name) == digest for name, digest in expected.items()))
     stages = chain.get('stages', {})
     timings = chain.get('timings_s')
@@ -722,35 +730,37 @@ def check(output):
                          and isinstance(inputs.get('camera'), dict)
                          and scale_prior.get('source') == 'scene_independent_prior')
     for name in ('scene_contract', 'rgb_scene_lineage', 'visual_mesh_lineage',
-                 'replay_consistency', 'player_move', 'wall_and_floor',
-                 'proxy_rgb', 'proxy_lineage'):
+                 'replay_consistency', 'player_move',
+                 'proxy_rgb', 'proxy_lineage', 'floor_support'):
         checks[name] = False
+    wall_collision_verified = False
+    single_view = False
     if checks['complete'] and checks['output_hashes']:
-        scene = json.loads((output / 'scene' / 'scene.json').read_text())
-        replay_data = json.loads((output / 'replay.json').read_text())
-        single_view = scene.get('trusted_extent', {}).get('source') == 'single_rgb_floor_seam'
-        checks['scene_contract'] = (scene.get('schema') == SCHEMA and
-                                    len(scene['evidence']['contributing_views']) >= (1 if single_view else 2) and
-                                    scene['trusted_extent']['area_m2'] > 0 and
-                                    (single_view or bool(scene['static_collision']['wall_segments_m'])) and
-                                    scene['scale_prior'] == chain.get('scale_prior'))
-        if checks['input_hashes']:
-            try:
-                original_manifest, original_images, original_hashes = image_inputs(input_root)
-                checks['input_hashes'] = original_hashes == input_hashes
-                if checks['input_hashes']:
-                    reconstructed = infer_scene(original_manifest, original_images, original_hashes)
-                    checks['rgb_scene_lineage'] = reconstructed == scene
-                else:
-                    reasons['input_hashes'] = 'recorded input hash set differs from RGB observation package'
-                if checks['input_hashes'] and not checks['rgb_scene_lineage']:
-                    reasons['rgb_scene_lineage'] = 'saved scene differs from deterministic RGB inference'
-            except Exception as exc:
-                reasons['rgb_scene_lineage'] = f'RGB inference cannot be reproduced: {type(exc).__name__}: {exc}'
-        else:
-            reasons['rgb_scene_lineage'] = 'RGB inputs missing or hashes changed'
-        checks['visual_mesh_lineage'] = ((output / 'scene' / 'visual.obj').read_text() == write_obj(scene))
         try:
+            scene = json.loads((output / 'scene' / 'scene.json').read_text())
+            replay_data = json.loads((output / 'replay.json').read_text())
+            single_view = scene.get('trusted_extent', {}).get('source') == 'single_rgb_floor_seam'
+            checks['scene_contract'] = (scene.get('schema') == SCHEMA and
+                                        len(scene['evidence']['contributing_views']) >= (1 if single_view else 2) and
+                                        scene['trusted_extent']['area_m2'] > 0 and
+                                        (single_view or bool(scene['static_collision']['wall_segments_m'])) and
+                                        scene['scale_prior'] == chain.get('scale_prior'))
+            if checks['input_hashes']:
+                try:
+                    original_manifest, original_images, original_hashes = image_inputs(input_root)
+                    checks['input_hashes'] = original_hashes == input_hashes
+                    if checks['input_hashes']:
+                        reconstructed = infer_scene(original_manifest, original_images, original_hashes)
+                        checks['rgb_scene_lineage'] = reconstructed == scene
+                    else:
+                        reasons['input_hashes'] = 'recorded input hash set differs from RGB observation package'
+                    if checks['input_hashes'] and not checks['rgb_scene_lineage']:
+                        reasons['rgb_scene_lineage'] = 'saved scene differs from deterministic RGB inference'
+                except Exception as exc:
+                    reasons['rgb_scene_lineage'] = f'RGB inference cannot be reproduced: {type(exc).__name__}: {exc}'
+            else:
+                reasons['rgb_scene_lineage'] = 'RGB inputs missing or hashes changed'
+            checks['visual_mesh_lineage'] = ((output / 'scene' / 'visual.obj').read_text() == write_obj(scene))
             expected_replay = replay(scene)
             checks['replay_consistency'] = replay_data == expected_replay
             checks['player_move'] = (replay_data['after']['position_m'] != replay_data['initial']['position_m']
@@ -758,12 +768,12 @@ def check(output):
             forward_step = PARAMETERS['script_forward_step_m']
             floor_ok = (replay_data['floor_supported'] and
                         floor_contact(scene, *replay_data['after']['position_m']))
-            if single_view:
-                checks['wall_and_floor'] = floor_ok and replay_data.get('outcome') == 'finite_success'
-            else:
-                checks['wall_and_floor'] = (replay_data['wall_blocked'] and floor_ok
+            checks['floor_support'] = bool(floor_ok and replay_data.get('outcome') == 'finite_success')
+            if not single_view:
+                wall_collision_verified = (replay_data['wall_blocked']
                                             and replay_data['block_reason'] == 'measured_wall'
                                             and wall_contact(scene, 0, replay_data['wall_probe_final_z_m'] + forward_step))
+                checks['wall_collision'] = wall_collision_verified
             proxy_matches = []
             rgb_valid = []
             for name in ('initial', 'after'):
@@ -775,17 +785,50 @@ def check(output):
             checks['proxy_rgb'] = all(rgb_valid)
             checks['proxy_lineage'] = all(proxy_matches)
         except Exception as exc:
-            reasons['replay_or_proxy'] = f'saved scene cannot be replayed or rendered: {type(exc).__name__}: {exc}'
+            reasons['replay_or_proxy'] = f'malformed or unreadable artifacts: {type(exc).__name__}: {exc}'
+            checks['artifact_validation'] = False
+    else:
+        checks['floor_support'] = False
     passed = bool(checks) and all(checks.values())
-    failure = chain.get('failure')
-    failure = failure if isinstance(failure, dict) else {}
+    failure = chain.get('failure') if isinstance(chain.get('failure'), dict) else None
+    verified_failure = None
+    if chain.get('status') == 'failed' and checks['input_hashes']:
+        # Authenticate a stage failure by replaying the deterministic producer
+        # from the hashed observation package. Mutable failure metadata alone
+        # is never evidence of scene or collision failure.
+        try:
+            manifest, images, hashes = image_inputs(input_root)
+            if hashes == input_hashes:
+                try:
+                    replay_scene = infer_scene(manifest, images, hashes)
+                except Exception:
+                    verified_failure = 'scene'
+                else:
+                    replay_chain = output
+                    scene_artifact = replay_chain / 'scene' / 'scene.json'
+                    if scene_artifact.is_file():
+                        try:
+                            saved_scene = json.loads(scene_artifact.read_text())
+                            if saved_scene != replay_scene:
+                                verified_failure = 'unverified'
+                            else:
+                                replay(replay_scene)
+                        except Exception:
+                            verified_failure = 'replay'
+                    else:
+                        verified_failure = 'replay'
+        except Exception:
+            verified_failure = 'unverified'
     outcome = ('finite_success' if passed else
-               'collision_failure' if failure.get('stage') == 'replay' else
-               'scene_failure' if failure.get('stage') == 'scene' else
-               'collision_failure' if not checks.get('player_move', True) or
-               not checks.get('wall_and_floor', True) else 'scene_failure')
+               'collision_failure' if verified_failure == 'replay' else
+               'scene_failure' if verified_failure == 'scene' else 'unverified')
+    evidence = {'floor_supported_move': bool(checks.get('floor_support')),
+                'wall_collision': ('verified' if wall_collision_verified else
+                                   'not_certified_single_view' if single_view
+                                   else 'not_verified')}
     report = {'passed': passed, 'outcome': outcome, 'checks': checks,
-              'failure': chain.get('failure'), 'reasons': reasons}
+              'failure': failure, 'verified_failure_stage': verified_failure,
+              'evidence': evidence, 'reasons': reasons}
     return report
 
 

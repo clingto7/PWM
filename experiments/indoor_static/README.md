@@ -31,6 +31,35 @@ Local contract test:
 python3 -m unittest discover -s experiments/indoor_static -p 'test_*.py' -v
 ```
 
+For a single observation package and an externally supplied #33 action script,
+the top-level entrypoint runs both chains and checks their hash linkage:
+
+```sh
+python3 experiments/indoor_static/single_input.py run \
+  path/to/observations/single path/to/actions.json path/to/single-input-run
+python3 experiments/indoor_static/single_input.py check path/to/single-input-run
+```
+
+The checker verifies the #32 output read-only, then verifies the #33 replay,
+including its hash of the exact supplied action file and the scene file produced
+by #32. For single-view geometry, `finite_success` means only that the bounded
+scripted move stayed supported by the inferred floor. The report keeps wall
+collision evidence separate and marks it `not_certified_single_view`.
+
+Manual replay-failure validation for the RGB-only paired barrel package (when
+that local fixture is available):
+
+```sh
+python3 experiments/indoor_static/run.py run \
+  /Users/m1zu/Documents/tmp/PWM-spec30-issue36-barrel-pair \
+  /tmp/pwm32-barrel-replay-failure
+python3 experiments/indoor_static/run.py check /tmp/pwm32-barrel-replay-failure
+```
+
+The run is expected to stop at replay with `no supported initial player
+footprint`; the read-only check should report `outcome: collision_failure`
+after reproducing scene inference and replay from the hashed RGB inputs.
+
 With two or more frames, the baseline detects a floor/wall seam in each image, chooses an anchor with
 visible floor, registers another view using RGB translation or feature
 homography, and accepts only mutually supported floor rays. Identical and

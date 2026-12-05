@@ -76,6 +76,27 @@ class MultiviewObjectProxyTests(unittest.TestCase):
         self.assertFalse(result['movable'])
         self.assertEqual(result['mobility_reason'],'insufficient_multiview_depth_support')
 
+    def test_occluded_object_support_does_not_change_player_floor(self):
+        pred,mask=self.fixture()
+        floor={(x,z) for x in range(-30,31) for z in range(-30,31)}
+        clear=_infer(mask,pred,np.array([0.,1.,0.,.5]),set(),.1,1.,floor,True)
+        cx,_,cz=clear['center_world_m'];sx,_,sz=clear['dimensions_m']
+        xs=_positive_cells(cx-sx/2,cx+sx/2,.1)
+        zs=_positive_cells(cz-sz/2,cz+sz/2,.1)
+        occluded={(x,z) for x in xs[::2] for z in zs}
+        observed=floor-occluded
+        before=set(observed)
+        result=_infer(mask,pred,np.array([0.,1.,0.,.5]),set(),.1,1.,observed,True)
+        self.assertTrue(result['movable'])
+        self.assertEqual(result['support_mode'],'inferred_object_only_from_floor_ring_and_contact')
+        self.assertTrue(result['inferred_object_support_cells_xz'])
+        self.assertEqual(observed,before)
+        # A missing outer side is not treated as an occluded interior footprint.
+        no_far_side=observed-{(x,max(zs)+1) for x in xs}
+        blocked=_infer(mask,pred,np.array([0.,1.,0.,.5]),set(),.1,1.,no_far_side,True)
+        self.assertFalse(blocked['movable'])
+        self.assertEqual(blocked['support_mode'],'unsupported')
+
     def test_compact_depth_supported_residual_is_removed_from_static_overlap(self):
         pred,mask=self.fixture(); floor={(x,z) for x in range(-20,21) for z in range(-20,21)}
         voxel,_=self.supported_overlap_voxel(pred,mask)

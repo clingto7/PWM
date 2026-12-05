@@ -66,6 +66,12 @@ backprojects the selected depths in the shared DA3 frame, applies the scene
 scale once, and checks static voxel clearance and complete observed floor
 support. Uncertain geometry is recorded as `immovable` rather than forced into
 a dynamic body. Its `check` command recomputes the proxy from the same inputs.
+Compact static remnants may be reclassified only when their projected centers
+agree with the selected masks and depth in several views; the original scene
+remains immutable. When a resting object hides part of its underlying floor,
+object-only support can be inferred from near-floor object depth and observed
+floor around all four sides. Inferred support cells are recorded in the proxy
+and never added to the player's traversable floor.
 
 ```sh
 python3 -m experiments.indoor_objects.da3_multiview_object_proxy run \

@@ -186,16 +186,50 @@ def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels:
     footprint = {(x,z) for x in fx for z in fz}; covered = footprint & floor_cells
     coverage = len(covered)/len(footprint) if footprint else 0.
     full_support = bool(footprint) and covered == footprint
-    movable = bool(excludes_mask and support >= .12 and not overlaps and full_support and total_kept >= 24 and sum(c>=12 for c in frame_counts)>=2)
+    # A resting object occludes its own underlying floor. Infer support for
+    # this object only when the fitted floor is observed around its footprint
+    # and its depth includes near-floor contact. Never add these cells to the
+    # scene's player-traversable floor.
+    outer_ring = ({(x,z) for x in range(min(fx)-1, max(fx)+2)
+                   for z in range(min(fz)-1, max(fz)+2)} - footprint) if footprint else set()
+    ring_coverage = len(outer_ring & floor_cells) / len(outer_ring) if outer_ring else 0.0
+    sides = {
+        'left': [(min(fx)-1,z) for z in fz] if footprint else [],
+        'right': [(max(fx)+1,z) for z in fz] if footprint else [],
+        'near': [(x,min(fz)-1) for x in fx] if footprint else [],
+        'far': [(x,max(fz)+1) for x in fx] if footprint else [],
+    }
+    side_counts = {name: sum(cell in floor_cells for cell in cells) for name,cells in sides.items()}
+    occlusion_support = bool(footprint and coverage >= .5 and ring_coverage >= .5
+                             and all(count > 0 for count in side_counts.values())
+                             and support >= .12)
+    support_mode = ('observed_full_footprint' if full_support else
+                    'inferred_object_only_from_floor_ring_and_contact' if occlusion_support else
+                    'unsupported')
+    movable = bool(excludes_mask and support >= .12 and not overlaps and
+                   (full_support or occlusion_support) and total_kept >= 24 and
+                   sum(c>=12 for c in frame_counts)>=2)
     reason = ('object_voxels_may_be_included_in_static_scene' if overlaps else
               'scene_does_not_prove_object_voxels_excluded' if not excludes_mask else
-              'incomplete_observed_floor_coverage' if not full_support else
+              'incomplete_observed_floor_coverage' if support_mode == 'unsupported' else
               'supported_clearance_and_explicit_static_exclusion' if movable else
               'uncertain_support_or_static_geometry_overlap')
     return {'shape':'axis_aligned_box_proxy','status':'movable' if movable else 'immovable',
         'dimensions_m':np.round(dims,5).tolist(),'center_world_m':np.round(center_world,5).tolist(),
         'floor_support_fraction':round(support,6),'footprint_floor_coverage':round(coverage,6),
         'footprint_floor_cells':len(footprint),'depth_samples':total_kept,
+        'support_mode':support_mode,
+        'inferred_object_support_cells_xz':[list(cell) for cell in sorted(footprint-floor_cells)]
+            if support_mode == 'inferred_object_only_from_floor_ring_and_contact' else [],
+        'support_evidence':{'observed_footprint_cells':len(covered),
+            'outer_ring_observed_cells':len(outer_ring & floor_cells),
+            'outer_ring_cells':len(outer_ring),'outer_ring_coverage':round(ring_coverage,6),
+            'observed_side_cells':side_counts,
+            'policy':{'minimum_observed_footprint_fraction':.5,
+                      'minimum_outer_ring_fraction':.5,
+                      'minimum_observed_cells_per_side':1,
+                      'minimum_near_floor_depth_fraction':.12,
+                      'inferred_cells_are_player_traversable':False}},
         'supporting_frames':sum(c>=12 for c in frame_counts),'per_frame_depth_samples':frame_counts,
         'movable':movable,'mobility_reason':reason,
         'ignored_static_voxels_xzh':[list(v) for v in sorted(overlapping_voxels-residual_voxels)],

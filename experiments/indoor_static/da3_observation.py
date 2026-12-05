@@ -119,7 +119,9 @@ def _validate_prediction(prediction, frame_count: int):
             raise ValueError('DA3 extrinsics rotation is not right-handed')
         if matrix.shape == (4, 4) and not np.allclose(matrix[3], [0, 0, 0, 1], rtol=0, atol=1e-5):
             raise ValueError('DA3 4x4 extrinsics must have a homogeneous rigid-transform row')
-    if getattr(prediction, 'is_metric', None) is not True:
+    metric_flag = getattr(prediction, 'is_metric', None)
+    # DA3's Prediction declares this field as int and sets 1 for metric output.
+    if not isinstance(metric_flag, (bool, np.bool_, int, np.integer)) or metric_flag != 1:
         raise ValueError('DA3 prediction is not explicitly metric; refusing to invent scale')
     optional = {}
     conf = getattr(prediction, 'conf', None)

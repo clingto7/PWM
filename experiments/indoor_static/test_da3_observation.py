@@ -178,6 +178,12 @@ class Da3ObservationContractTest(unittest.TestCase):
         self.assertEqual(record['phase'], 'prediction_validation')
         self.assertIn('scale', record['failure']['reason'])
 
+    def test_integer_metric_flag_matches_da3_prediction_contract(self):
+        self.make_input(1)
+        output = self.root / 'out'
+        stage.run(self.source, output, self.weights, 'cpu', FakeProvider(metric=1))
+        stage.check(output)
+
     def test_missing_local_weights_fail_without_model_download(self):
         self.make_input(1)
         empty_weights = self.root / 'empty_weights'

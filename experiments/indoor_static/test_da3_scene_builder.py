@@ -14,26 +14,36 @@ except ImportError:
     from da3_scene_builder import SCHEMA, build, check as check_scene, run as run_scene
 
 
-def _prediction():
+def _prediction(camera_centers=((0.0, 0.0, 0.0),)):
     height, width = 64, 80
     fx = fy = 70.0
     cx, cy = width / 2, height / 2
     cols, rows = np.meshgrid(np.arange(width), np.arange(height))
     # Camera is at y=1.6 m and looks along +z. Pixels below the horizon hit the
     # floor. A measured vertical panel at z=3 m occupies a small image patch.
-    xray = (cols - cx) / fx
     yray = -(rows - cy) / fy
-    with np.errstate(divide="ignore", invalid="ignore"):
-        floor_depth = 1.6 / -yray
-    depth = np.where(yray < -0.02, floor_depth, 8.0)
-    depth = np.where(np.isfinite(depth), depth, 8.0)
-    panel = (rows >= 17) & (rows <= 30) & (cols >= 32) & (cols <= 46)
-    depth[panel] = 3.0
+    depths = []
+    poses = []
+    for center_x, _, center_z in camera_centers:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            floor_depth = 1.6 / -yray
+        depth = np.where(yray < -0.02, floor_depth, 8.0)
+        depth = np.where(np.isfinite(depth), depth, 8.0)
+        z_panel = 3.0 - center_z
+        column_shift = round(fx * center_x / z_panel)
+        panel = ((rows >= 17) & (rows <= 30) &
+                 (cols >= 32 - column_shift) & (cols <= 46 - column_shift))
+        depth[panel] = z_panel
+        depths.append(depth)
+        pose = np.eye(4)
+        pose[:3, 3] = [-center_x, 0.0, -center_z]
+        poses.append(pose)
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "prediction.npz"
         k = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=float)[None]
-        pose = np.eye(4)[None]
-        np.savez(path, depth=depth[None].astype(float), intrinsics=k, extrinsics=pose)
+        intrinsics = np.repeat(k, len(depths), axis=0)
+        np.savez(path, depth=np.stack(depths).astype(float), intrinsics=intrinsics,
+                 extrinsics=np.stack(poses))
         yield path, temp
 
 
@@ -67,6 +77,29 @@ class DA3SceneBuilderTest(unittest.TestCase):
                 build(path, output)
         finally:
             context.close()
+
+    def test_translated_two_frame_scene_uses_frame_zero_world_anchor(self):
+        context = _prediction(((0.0, 0.0, 0.0), (0.3, 0.0, 0.2)))
+        path, temp = next(context)
+        single_context = _prediction()
+        single_path, single_temp = next(single_context)
+        try:
+            output = Path(temp) / "scene"
+            scene = build(path, output)
+            x_indices = [x for x, _ in scene["floor"]["cells_xz"]]
+            z_indices = [z for _, z in scene["floor"]["cells_xz"]]
+            single = build(single_path, Path(single_temp) / "single")
+            single_x = [x for x, _ in single["floor"]["cells_xz"]]
+            single_z = [z for _, z in single["floor"]["cells_xz"]]
+            # The second camera's positive x/z translation must extend the
+            # observed patch in the shared frame. A per-frame local transform
+            # would collapse both views onto the first camera's extent.
+            self.assertGreater(max(x_indices), max(single_x) + 1)
+            self.assertGreater(max(z_indices), max(single_z) + 1)
+            self.assertGreater(scene["floor"]["observed_cell_count"], 250)
+        finally:
+            context.close()
+            single_context.close()
 
     def test_run_records_lineage_and_checker_rejects_prediction_change(self):
         context = _prediction()

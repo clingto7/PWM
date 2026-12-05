@@ -12,6 +12,11 @@ except ImportError:  # unittest discovery with -s experiments/indoor_static
     from da3_geometry import backproject_depth, camera_centers_shared_world, camera_to_shared_world
 
 
+def _dot_points(points: np.ndarray, vector: np.ndarray) -> np.ndarray:
+    """Project rows onto a vector without NumPy's problematic matmul path."""
+    return points[:, 0] * vector[0] + points[:, 1] * vector[1] + points[:, 2] * vector[2]
+
+
 @dataclass(frozen=True)
 class FloorSupport:
     """Observed floor plane and per-frame evidence, in calibrated shared coordinates."""
@@ -91,8 +96,8 @@ def fit_floor_support(
             normal = -normal
         if normal[1] < np.cos(np.deg2rad(25)):
             continue
-        offset = -float(normal @ sample[0])
-        residual = np.abs(points @ normal + offset)
+        offset = -float(_dot_points(sample[0:1], normal)[0])
+        residual = np.abs(_dot_points(points, normal) + offset)
         inliers = residual <= 0.04
         score = int(inliers.sum())
         if best is None or score > best[0]:
@@ -111,17 +116,17 @@ def fit_floor_support(
         normal = -normal
     if normal[1] < np.cos(np.deg2rad(25)):
         raise ValueError("no trustworthy floor: refined plane exceeds allowed slope")
-    offset = -float(normal @ center)
-    model_height = float(np.median(np.abs(camera_centers @ normal + offset)))
+    offset = -float(_dot_points(center[None, :], normal)[0])
+    model_height = float(np.median(np.abs(_dot_points(camera_centers, normal) + offset)))
     scale = 1.6 / model_height if model_height > 1e-8 else np.inf
     if not np.isfinite(scale) or not 0.1 <= scale <= 10.0:
         raise ValueError(f"floor scale is implausible (model eye height {model_height:.4g}, scale {scale:.4g})")
-    residual = np.abs(inlier_points @ normal + offset)
+    residual = np.abs(_dot_points(inlier_points, normal) + offset)
 
     frames = []
     for index, (candidate, pixels) in enumerate(zip(candidate_points, candidate_pixels)):
         count = len(candidate)
-        local_residual = np.abs(candidate @ normal + offset)
+        local_residual = np.abs(_dot_points(candidate, normal) + offset)
         observed = local_residual <= 0.04
         # Grid cells are asserted only where observed inlier pixels exist.
         scaled = candidate[observed] * scale

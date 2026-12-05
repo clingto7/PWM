@@ -17,10 +17,10 @@ import numpy as np
 
 try:
     from .da3_geometry import backproject_depth, camera_to_shared_world, load_prediction
-    from .da3_floor_support import fit_floor_support
+    from .da3_floor_support import fit_floor_support, _dot_points
 except ImportError:  # unittest discovery with -s experiments/indoor_static
     from da3_geometry import backproject_depth, camera_to_shared_world, load_prediction
-    from da3_floor_support import fit_floor_support
+    from da3_floor_support import fit_floor_support, _dot_points
 
 
 SCHEMA = "pwm.da3-indoor-static-scene.v1"
@@ -75,13 +75,11 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     origin = -plane[3] * normal
     axis_x, axis_z = _basis(normal)
 
-    clouds = []
+    camera_clouds = []
     floor_flags = []
     for frame_index, (depth, intrinsics) in enumerate(zip(prediction.depth, prediction.intrinsics)):
         camera, valid = backproject_depth(depth, intrinsics)
-        # Backprojected order is row-major, as is boolean indexing below.
-        world = camera_to_shared_world(camera[None, ...], prediction.extrinsics[frame_index])[0]
-        clouds.append(world)
+        camera_clouds.append(camera)
         supported = np.zeros(len(camera), dtype=bool)
         pixels = np.asarray(support.frames[frame_index]["observed_pixel_xy"], dtype=np.int64)
         if pixels.size:
@@ -92,15 +90,27 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
                 raise ValueError("floor evidence pixels do not map to DA3 depth samples")
             supported[positions] = True
         floor_flags.append(supported)
-    points = np.concatenate(clouds, axis=0)
+    # One batched transform is essential: camera_to_shared_world uses frame 0
+    # as the common origin. Transforming each frame alone would reset every
+    # camera to a local origin and misregister multi-view geometry.
+    counts_by_frame = [len(camera) for camera in camera_clouds]
+    max_count = max(counts_by_frame)
+    padded = np.zeros((len(camera_clouds), max_count, 3), dtype=np.float64)
+    for frame_index, camera in enumerate(camera_clouds):
+        padded[frame_index, :len(camera)] = camera
+    transformed = camera_to_shared_world(padded, prediction.extrinsics)
+    points = np.concatenate([
+        transformed[index, :count]
+        for index, count in enumerate(counts_by_frame)
+    ], axis=0)
     floor_evidence = np.concatenate(floor_flags, axis=0)
-    signed_height = points @ normal + plane[3]
+    signed_height = _dot_points(points, normal) + plane[3]
     floor = floor_evidence & (np.abs(signed_height) <= FLOOR_TOLERANCE_M)
     if int(floor.sum()) < 30:
         raise ValueError("no trustworthy metric floor points")
     relative = points - origin
-    gx = np.floor((relative @ axis_x) / cell_m).astype(np.int64)
-    gz = np.floor((relative @ axis_z) / cell_m).astype(np.int64)
+    gx = np.floor(_dot_points(relative, axis_x) / cell_m).astype(np.int64)
+    gz = np.floor(_dot_points(relative, axis_z) / cell_m).astype(np.int64)
     floor_cells = sorted({(int(x), int(z)) for x, z in zip(gx[floor], gz[floor])})
     if len(floor_cells) < 4:
         raise ValueError("observed floor covers too few cells")
@@ -258,7 +268,7 @@ def check(output_dir: str | Path) -> dict:
             raise ValueError("DA3 scene artifact hash mismatch")
     if set(record["outputs"]) != {"scene.json", "visual.obj", "collision.obj"}:
         raise ValueError("invalid DA3 scene output hash list")
-    with tempfile.TemporaryDirectory(prefix="pwm-da3-scene-check-") as temp:
+    with tempfile.TemporaryDirectory(prefix="pwm-da3-scene-check-", dir=output.parent) as temp:
         rebuilt = Path(temp) / "rebuilt"
         rebuilt.mkdir()
         scene = build(source / "prediction.npz", rebuilt, cell_m=float(record["cell_size_m"]))

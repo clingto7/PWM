@@ -244,5 +244,7 @@ def main():
     else:
         result=check(a.artifact_dir,a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json)
     print(json.dumps(result,sort_keys=True))
+    if a.command == 'check' and result['status'] != 'complete':
+        raise SystemExit(1)
 
 if __name__ == '__main__': main()

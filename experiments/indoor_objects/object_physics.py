@@ -94,7 +94,7 @@ def load_mask_proposals(mask_path, shape):
     return masks, scores, points
 
 
-def sam2_proposals(rgb_path, weights, output):
+def sam2_proposals(rgb_path, weights, output, device='cuda'):
     """Generate class agnostic proposals from a uniform point grid (A800 CLI)."""
     if not weights or not (Path(weights)/'model.safetensors').is_file():
         raise ValueError('SAM 2.1 Large local weights required; no model download is permitted')
@@ -106,11 +106,11 @@ def sam2_proposals(rgb_path, weights, output):
     pixels=(pixels-np.array([.485,.456,.406]))/np.array([.229,.224,.225])
     points=np.array([(x*w,y*h) for y in np.linspace(.04,.96,9) for x in np.linspace(.04,.96,16)],dtype=np.float32)
     _,_,rw,rh,left,top=transform; prompt=points*np.array([rw/w,rh/h],dtype=np.float32)+[left,top]
-    model=Sam2Model.from_pretrained(str(weights),local_files_only=True).cuda().eval()
+    model=Sam2Model.from_pretrained(str(weights),local_files_only=True).to(device).eval()
     with torch.inference_mode():
-        result=model(pixel_values=torch.from_numpy(pixels.transpose(2,0,1).copy()).float()[None].cuda(),input_points=torch.from_numpy(prompt).cuda()[None,:,None],multimask_output=True)
+        result=model(pixel_values=torch.from_numpy(pixels.transpose(2,0,1).copy()).float()[None].to(device),input_points=torch.from_numpy(prompt).to(device)[None,:,None],multimask_output=True)
     scores_all=result.iou_scores[0].float().cpu().numpy(); best=scores_all.argmax(axis=1)
-    logits=result.pred_masks[0,torch.arange(len(points)),torch.from_numpy(best).cuda()]
+    logits=result.pred_masks[0,torch.arange(len(points),device=device),torch.from_numpy(best).to(device)]
     masks=logits.gt(0).cpu().numpy()
     masks=np.stack([align_sam_mask(mask,(w,h),transform) for mask in masks])
     out=Path(output); out.parent.mkdir(parents=True,exist_ok=True)
@@ -764,13 +764,14 @@ def hunyuan_provider(rgba_path,output,weights):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); s=p.add_subparsers(dest='command',required=True)
-    r=s.add_parser('run'); r.add_argument('scene',type=Path); r.add_argument('rgb',type=Path); r.add_argument('actions',type=Path); r.add_argument('output',type=Path); r.add_argument('--mask-proposals',type=Path); r.add_argument('--sam2-weights',type=Path); r.add_argument('--generate-sam2-proposals',type=Path); r.add_argument('--visual-hunyuan',action='store_true'); r.add_argument('--hunyuan-weights',type=Path); r.add_argument('--fake-visual-provider',action='store_true')
+    r=s.add_parser('run'); r.add_argument('scene',type=Path); r.add_argument('rgb',type=Path); r.add_argument('actions',type=Path); r.add_argument('output',type=Path); r.add_argument('--mask-proposals',type=Path); r.add_argument('--sam2-weights',type=Path); r.add_argument('--generate-sam2-proposals',type=Path); r.add_argument('--sam2-device',choices=('cpu','cuda'),default=None); r.add_argument('--visual-hunyuan',action='store_true'); r.add_argument('--hunyuan-weights',type=Path); r.add_argument('--fake-visual-provider',action='store_true')
     c=s.add_parser('check'); c.add_argument('output',type=Path); a=p.parse_args()
     if a.command=='run':
         mask_path=a.mask_proposals
         if a.generate_sam2_proposals:
             if not a.sam2_weights: p.error('--sam2-weights is required with --generate-sam2-proposals')
-            mask_path=sam2_proposals(a.rgb,a.sam2_weights,a.generate_sam2_proposals)
+            mask_path=sam2_proposals(a.rgb,a.sam2_weights,a.generate_sam2_proposals,a.sam2_device or 'cuda')
+        if a.sam2_device and not a.generate_sam2_proposals: p.error('--sam2-device is only used with --generate-sam2-proposals')
         if a.sam2_weights and not a.generate_sam2_proposals: p.error('--sam2-weights is only used with --generate-sam2-proposals')
         provider=fake_provider if a.fake_visual_provider else (hunyuan_provider if a.visual_hunyuan else None)
         if a.visual_hunyuan and a.fake_visual_provider: p.error('choose --visual-hunyuan or --fake-visual-provider')

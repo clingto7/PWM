@@ -4,6 +4,8 @@ import copy
 import json
 import tempfile
 import unittest
+import contextlib
+import sys
 from unittest import mock
 from pathlib import Path
 
@@ -27,6 +29,57 @@ class ObjectPhysics(unittest.TestCase):
         d.rectangle((0,60,159,119),fill=(80,90,70)); d.rectangle((70,84,89,103),fill=(220,45,30)); image.save(self.rgb_path)
         self.scene['evidence']['anchor_sha256']=op.sha(self.rgb_path)
         self.scene_path=self.root/'scene.json'; self.scene_path.write_text(json.dumps(self.scene))
+
+    def test_sam2_cpu_device_is_applied_without_cuda_calls(self):
+        weights=self.root/'weights'; weights.mkdir(); (weights/'model.safetensors').write_bytes(b'fixture')
+        class Tensor:
+            def __init__(self, value=None, device=None): self.value=value; self.device=device
+            def float(self): return self
+            def to(self, device):
+                self.device=device; seen['tensor_devices'].append(device); return self
+            def cpu(self): return self
+            def numpy(self):
+                if self.value is None: return np.tile([.1,.8,.2],(144,1))
+                return np.asarray(self.value)
+            def __getitem__(self, key):
+                if self.value is None and key == 0: return Tensor(np.tile([.1,.8,.2],(144,1)),self.device)
+                return Tensor(np.zeros((144,1,1)),self.device)
+            def gt(self, value): return Tensor(np.zeros((144,1,1),dtype=bool),self.device)
+        seen={'tensor_devices':[],'arange_device':None,'model_device':None}
+        class FakeModel:
+            def to(self, device): seen['model_device']=device; return self
+            def eval(self): return self
+            def __call__(self, **kwargs):
+                self.args=kwargs
+                return type('Result',(),{'iou_scores':Tensor(), 'pred_masks':Tensor()})()
+        fake_model=FakeModel()
+        class FakeSam2:
+            @staticmethod
+            def from_pretrained(*args,**kwargs): return fake_model
+        class FakeTorch:
+            @staticmethod
+            def from_numpy(value): return Tensor(value)
+            @staticmethod
+            def arange(length,device=None): seen['arange_device']=device; return Tensor(np.arange(length),device)
+            @staticmethod
+            def inference_mode(): return contextlib.nullcontext()
+            @staticmethod
+            def cuda(*args,**kwargs): raise AssertionError('CPU inference touched CUDA')
+        from unittest.mock import patch
+        fake_transformers=type('Transformers',(),{'Sam2Model':FakeSam2})
+        with patch.dict(sys.modules,{'torch':FakeTorch,'transformers':fake_transformers}):
+            op.sam2_proposals(self.rgb_path,weights,self.root/'proposals.npz',device='cpu')
+        self.assertEqual(seen['model_device'],'cpu')
+        self.assertEqual(seen['arange_device'],'cpu')
+        self.assertTrue(seen['tensor_devices'])
+        self.assertEqual(set(seen['tensor_devices']),{'cpu'})
+
+    def test_sam2_device_option_requires_proposal_generation(self):
+        from unittest.mock import patch
+        with patch.object(sys,'argv',['object_physics.py','run','scene','rgb','actions','out','--sam2-device','cpu']):
+            with self.assertRaises(SystemExit) as exc:
+                op.main()
+        self.assertEqual(exc.exception.code,2)
 
     def tearDown(self): self.tmp.cleanup()
 

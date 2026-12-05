@@ -28,7 +28,12 @@ unknown camera poses, and the capture does not provide reconstructed geometry.
 The only inference inputs are the directories under `observations/`. Each has
 a manifest with scene SHA-256 version, camera image dimensions and format,
 nominal 90 degree FOV, explicit unknown pose, one-tic actions, frame tic/time,
-and RGB PPM files. `single` has the first frame; `multi` has sparse survey
+and RGB PPM files. For the first-round single-image pilot, `single` deliberately
+selects the predetermined survey frame at tic 225, a view containing the
+independent barrel in the second room. This fixed waypoint makes the pilot
+exercise a movable object from one RGB image; selection does not inspect engine
+objects, coordinates, depth, or other diagnostics. The manifest records the
+selected tic and hashes the unchanged source RGB bytes. `multi` has sparse survey
 frames; `video` has every successive 35 Hz survey frame and a lossless FFV1
 `rgb.mkv` in frame order. A consumer may read `rgb.mkv` at 35 fps or the
 manifest's PPM list in order. `held_out` contains its own continuous frames

@@ -21,6 +21,9 @@ ROUTES = {
 # Keep neighboring views at three survey waypoints for RGB-only overlap
 # estimation, plus wider views that show the route across both rooms.
 MULTI_SURVEY_WAYPOINTS = [0, 10, 100, 125, 126, 225, 226]
+# First-round single-image pilot uses the predetermined survey view at tic 225,
+# which includes the independent barrel in the second room.
+SINGLE_SURVEY_WAYPOINT = 224  # observation index 224 is recorded at episode tic 225
 SEED = 31030
 DOORWAY = {'x': 3 * 128, 'y_min': 128, 'y_max': 256}
 FIXED_COLUMN = {'x': 210, 'y': 180}
@@ -150,7 +153,7 @@ def capture(root):
                     'depth_sha256': digest(state.depth_buffer.tobytes()),
                     'objects': [{'name': o.name, 'x': o.position_x, 'y': o.position_y} for o in state.objects],
                 })
-            selections = {'single': [0], 'multi': [*MULTI_SURVEY_WAYPOINTS, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
+            selections = {'single': [SINGLE_SURVEY_WAYPOINT], 'multi': [*MULTI_SURVEY_WAYPOINTS, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
             for name, indices in selections.items():
                 folder = root / 'observations' / name
                 folder.mkdir(parents=True, exist_ok=True)

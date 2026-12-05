@@ -61,6 +61,8 @@ class CaptureContractTest(unittest.TestCase):
                 self.assertFalse(any(key in ma for key in ("depth", "map", "engine_state", "position")))
                 self.assertGreater(len({f['sha256'] for f in ma['frames']}), 1 if name != 'single' else 0)
             self.assertEqual(len(json.loads((a / "observations/single/manifest.json").read_text())["frames"]), 1)
+            single = json.loads((a / "observations/single/manifest.json").read_text())["frames"][0]
+            self.assertEqual(single["tic"], 225)
             self.assertGreater(len(json.loads((a / "observations/video/manifest.json").read_text())["frames"]),
                                len(json.loads((a / "observations/multi/manifest.json").read_text())["frames"]))
             multi = json.loads((a / 'observations/multi/manifest.json').read_text())['frames']
@@ -96,9 +98,9 @@ class CaptureContractTest(unittest.TestCase):
             # The first camera should see a room through the internal sector
             # seams. An opaque midtexture there leaves the center of the image
             # looking like wall from ceiling to floor despite valid movement.
-            first_rgb = (a / 'observations/single/0000.ppm').read_bytes()
-            self.assertGreater(mean_red_green(first_rgb, 0, 35), 12)
-            self.assertGreater(mean_red_green(first_rgb, 205, 240), 12)
+            single_rgb = (a / 'observations/single' / single['file']).read_bytes()
+            self.assertGreater(mean_red_green(single_rgb, 0, 35), 12)
+            self.assertGreater(mean_red_green(single_rgb, 205, 240), 12)
             video = a / 'observations/video/rgb.mkv'
             probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
                                     '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1',

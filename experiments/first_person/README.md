@@ -116,3 +116,19 @@ The audit checks action and scene hashes, step timing/order, proxy PNG hashes,
 latent sample order, condition/model/proxy video frames and FPS, output hashes,
 and completed stage manifests. The skeleton live-session checker is not
 applicable to this action-script feed.
+
+For an opt-in DA3 observed-grid rollout, pass the verified scene builder run
+instead of the optional #36 object run:
+
+```sh
+... experiments/first_person/edenlive_online.py \
+  DA3_SCENE_RUN/scene.json ACTIONS.json TARGET_FIRST_FRAME.png EMPTY_OUTPUT_DIR \
+  --da3-scene-run DA3_SCENE_RUN --config PINNED_5B_RESOLVED_YAML
+```
+
+This mode authenticates the scene builder and its DA3 observation lineage
+before the first model callback. Each requested condition chunk advances the
+observed-grid physics and renders only the newly needed proxy frames. The
+post-run checker replays actions, checks observation/scene/action hashes,
+compares every player state and proxy pixel, and audits per-step timings. The
+existing RGB/#33 and optional #36 paths remain available without this flag.

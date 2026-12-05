@@ -88,6 +88,43 @@ def check(root, scene_path, actions_path):
         replay = object_physics.replay(scene_doc,
             json.loads(json.dumps(object_artifact['object'])), actions_doc,
             object_artifact['collision_layer'])
+    grid_binding = ledger.get('observed_grid')
+    grid_replay = grid_renderer = grid_module = None
+    input_scene_doc = json.loads(scene_path.read_text())
+    is_da3_scene = input_scene_doc.get('schema') == 'pwm.da3-indoor-static-scene.v1'
+    if is_da3_scene != (grid_binding is not None):
+        raise ValueError('DA3 observed-grid runs require their authenticated lineage binding')
+    if grid_binding is not None and object_binding is not None:
+        raise ValueError('online run cannot mix DA3 observed-grid and #36 object bindings')
+    if grid_binding is not None:
+        experiments = str(Path(__file__).resolve().parents[1])
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        from indoor_static import da3_first_person, da3_scene_builder, da3_proxy_renderer
+        scene_run = Path(grid_binding.get('scene_run_path', '')).resolve()
+        scene_run_record = da3_scene_builder.check(scene_run)
+        scene_record_path = scene_run / 'run.json'
+        scene_record = json.loads(scene_record_path.read_text())
+        observation_record_path = Path(scene_record['observation_dir']).resolve() / 'run.json'
+        scene_doc = input_scene_doc
+        if (scene_path != (scene_run / 'scene.json').resolve()
+                or grid_binding.get('scene_path') != str(scene_path)
+                or grid_binding.get('scene_sha256') != digest(scene_path)
+                or grid_binding.get('scene_run_sha256') != digest(scene_record_path)
+                or grid_binding.get('observation_run_path') != str(observation_record_path)
+                or grid_binding.get('observation_run_sha256') != scene_record.get('observation_run_sha256')
+                or grid_binding.get('observation_manifest_sha256') != scene_record.get('observation_manifest_sha256')
+                or grid_binding.get('actions_path') != str(actions_path)
+                or grid_binding.get('actions_sha256') != digest(actions_path)
+                or grid_binding.get('physics') != 'da3-observed-grid-capsule-v1'):
+            raise ValueError('DA3 observed-grid scene/observation/action lineage differs from online ledger')
+        if not scene_run_record or not observation_record_path.is_file():
+            raise ValueError('DA3 scene or observation lineage is incomplete')
+        grid_module = da3_first_person
+        grid_replay = da3_first_person.replay(scene_doc, actions_doc)
+        camera = scene_doc.get('camera', {})
+        grid_renderer = da3_proxy_renderer.GridRenderer(scene_doc,
+            (camera.get('image_width', 160), camera.get('image_height', 120)))
     expected_actions = actions
     for index, (event, action) in enumerate(zip(events, expected_actions)):
         if event.get('index') != index or event.get('action') != action or event.get('dt_s') != float(action['dt_s']):
@@ -112,6 +149,22 @@ def check(root, scene_path, actions_path):
                     raise ValueError(f'object proxy pixels differ at step {index}')
         if index and event.get('action_received_wall_s', -1) < events[index - 1].get('action_received_wall_s', -1):
             raise ValueError('step event timing is out of order')
+        if any(not isinstance(event.get(key), (int, float)) or event[key] < 0
+               for key in ('action_received_wall_s', 'physics_wall_s', 'proxy_render_wall_s', 'proxy_save_wall_s')):
+            raise ValueError(f'step {index} is missing nonnegative online timing measurements')
+        if grid_replay is not None:
+            expected = grid_replay['steps'][index]
+            if (event.get('player') != expected['player']
+                    or event.get('support') != expected['support']
+                    or event.get('obstacle') != expected['obstacle']):
+                raise ValueError(f'DA3 observed-grid replay differs at step {index}')
+            from PIL import Image
+            import numpy as np
+            with Image.open(proxy) as saved:
+                actual = np.asarray(saved.convert('RGB'))
+            expected_image = np.asarray(grid_renderer.render(expected['player']).convert('RGB'))
+            if not np.array_equal(actual, expected_image):
+                raise ValueError(f'DA3 observed-grid proxy pixels differ at step {index}')
         if digest(proxy) != event.get('proxy_sha256'):
             raise ValueError(f'proxy PNG hash differs at step {index}')
 

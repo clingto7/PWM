@@ -1,7 +1,10 @@
 """Conservative first-person replay over observed DA3 floor cells and voxels.
 
 This adapter deliberately treats every missing floor cell as unknown. It never
-fills gaps or converts a bounding box into walkable space.
+fills gaps or converts a bounding box into walkable space. The caller must run
+``da3_scene_builder.check(scene_path.parent)`` before replaying a production
+scene: this module authenticates the scene file against a replay, but does not
+certify that scene's DA3 observation lineage itself.
 """
 
 from __future__ import annotations
@@ -95,7 +98,9 @@ class DA3GridGeometry:
             raise ValueError('DA3 scene needs observed floor cells and voxel list')
         self.floor = self._integer_cells(cells, 2, 'floor')
         self.obstacles = self._integer_cells(voxels, 3, 'obstacle')
-        self.origin_height = 0.0
+        self.obstacle_index = {}
+        for i, j, h in sorted(self.obstacles):
+            self.obstacle_index.setdefault((i, j), []).append(h)
 
     @staticmethod
     def _integer_cells(rows, width, label):
@@ -133,12 +138,13 @@ class DA3GridGeometry:
 
     def obstacle_contact(self, u, foot, v):
         low, high = foot, foot + self.height
-        for i, j, h in self.obstacles:
-            bottom, top = h * self.cell, (h + 1) * self.cell
-            if high <= bottom + EPS or low >= top - EPS:
-                continue
-            if self._distance_to_cell(u, v, i, j) < self.radius - EPS:
-                return (i, j, h)
+        for i, j in self._nearby_cells(u, v):
+            for h in self.obstacle_index.get((i, j), ()):
+                bottom, top = h * self.cell, (h + 1) * self.cell
+                if high <= bottom + EPS or low >= top - EPS:
+                    continue
+                if self._distance_to_cell(u, v, i, j) < self.radius - EPS:
+                    return (i, j, h)
         return None
 
     def can_occupy(self, u, foot, v):
@@ -265,7 +271,8 @@ def replay(scene, actions_doc, *, radius_m=RADIUS_M, height_m=HEIGHT_M,
             'initial': initial, 'steps': steps,
             'limitations': ['missing floor cells remain unknown and block the player footprint',
                 'only repeated observed DA3 voxels are collision obstacles',
-                'no unobserved walls, doors, ceilings, or room boundaries are inferred']}
+                'no unobserved walls, doors, ceilings, or room boundaries are inferred',
+                'authenticate scene lineage with da3_scene_builder.check before treating this replay as DA3-verified']}
 
 
 def run(scene_path, actions_path, output):
@@ -278,7 +285,8 @@ def run(scene_path, actions_path, output):
     artifact = replay(scene, actions)
     output.mkdir(parents=True, exist_ok=True)
     artifact.update(scene_path=str(scene_path), scene_sha256=sha(scene_path),
-                    actions_path=str(actions_path), actions_sha256=sha(actions_path))
+                    actions_path=str(actions_path), actions_sha256=sha(actions_path),
+                    scene_provenance='caller_must_verify_with_da3_scene_builder_check')
     (output / 'replay.json').write_text(json.dumps(artifact, sort_keys=True, indent=2) + '\n')
     (output / 'manifest.json').write_text(json.dumps({'schema': SCHEMA,
         'outputs_sha256': {'replay.json': sha(output / 'replay.json')}},
@@ -305,7 +313,8 @@ def check(output):
     if checks['scene_hash'] and checks['actions_hash']:
         expected = replay(json.loads(scene_path.read_text()), json.loads(actions_path.read_text()))
         expected.update(scene_path=str(scene_path), scene_sha256=sha(scene_path),
-                        actions_path=str(actions_path), actions_sha256=sha(actions_path))
+                        actions_path=str(actions_path), actions_sha256=sha(actions_path),
+                        scene_provenance='caller_must_verify_with_da3_scene_builder_check')
         checks['deterministic_replay'] = record == expected
     return {'schema': CHECK_SCHEMA, 'passed': all(checks.values()), 'checks': checks}
 

@@ -45,6 +45,14 @@ class DA3FirstPersonTest(unittest.TestCase):
         self.assertLess(player['grid_position_m'][0], .5)
         self.assertTrue(any(c['type'] == 'observed_obstacle' for c in player['contacts']))
 
+    def test_obstacle_lookup_ignores_distant_voxels_and_keeps_stable_contact(self):
+        obstacles = [[3, 2, 1], [3, 2, 0]]
+        obstacles.extend([1000 + index, 1000, 0] for index in range(5000))
+        geometry = fp.DA3GridGeometry(scene(obstacles=obstacles))
+        self.assertEqual(len(geometry.obstacles), 5002)
+        self.assertEqual(len(geometry.obstacle_index[(3, 2)]), 2)
+        self.assertEqual(geometry.obstacle_contact(.25, 0, .25), (3, 2, 0))
+
     def test_unknown_floor_gap_blocks_footprint_even_during_jump(self):
         cells = [[x, z] for x in range(-5, 8) for z in range(-5, 8) if not (4 <= x <= 5)]
         sample = scene()

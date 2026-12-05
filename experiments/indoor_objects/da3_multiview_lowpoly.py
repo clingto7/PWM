@@ -153,7 +153,13 @@ def build(association_run, proposal_run, rgb_source, da3_run, scene_dir,
 
 
 def check(artifact_dir, association_run, proposal_run, rgb_source, da3_run, scene_dir, proxy_json):
-    root = Path(artifact_dir); doc = json.loads((root/'artifact.json').read_text())
+    root = Path(artifact_dir)
+    try:
+        doc = json.loads((root/'artifact.json').read_text())
+        if not isinstance(doc, dict) or doc.get('status') not in ('candidate', 'fallback'):
+            return {'schema':CHECK_SCHEMA,'status':'failed','checks':{'artifact_status':False}}
+    except (OSError, ValueError, TypeError):
+        return {'schema':CHECK_SCHEMA,'status':'failed','checks':{'artifact_readable':False}}
     assoc, proposals, rgb, observation, scene = map(Path,
         (association_run, proposal_run, rgb_source, da3_run, scene_dir))
     try:
@@ -203,6 +209,7 @@ def check(artifact_dir, association_run, proposal_run, rgb_source, da3_run, scen
         checks['fallback_box'] = (doc.get('visual',{}).get('type') == 'box' and
             doc.get('visual',{}).get('dimensions_m') == proxy_doc['proxy'].get('dimensions_m') and
             doc.get('visual',{}).get('center_world_m') == proxy_doc['proxy'].get('center_world_m'))
+        checks['candidate_absent'] = not mesh.exists()
     return {'schema':CHECK_SCHEMA,'status':'complete' if all(checks.values()) else 'failed','checks':checks}
 
 
@@ -210,10 +217,24 @@ def main():
     p=argparse.ArgumentParser(description=__doc__); s=p.add_subparsers(dest='command',required=True)
     r=s.add_parser('run')
     for name in ('association_run','proposal_run','rgb_source','da3_run','scene_dir','proxy_json','output_dir'): r.add_argument(name,type=Path)
+    r.add_argument('--visual-hunyuan',action='store_true',help='opt in to local Hunyuan3D 2.1 shape generation')
+    r.add_argument('--hunyuan-weights',type=Path)
+    r.add_argument('--fake-visual-provider',action='store_true',help='use object_physics fake fixture provider')
     c=s.add_parser('check')
     for name in ('artifact_dir','association_run','proposal_run','rgb_source','da3_run','scene_dir','proxy_json'): c.add_argument(name,type=Path)
     a=p.parse_args()
-    result=build(a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json,a.output_dir) if a.command=='run' else check(a.artifact_dir,a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json)
+    if a.command=='run':
+        if a.visual_hunyuan and a.fake_visual_provider: p.error('choose --visual-hunyuan or --fake-visual-provider')
+        if a.hunyuan_weights and not a.visual_hunyuan: p.error('--hunyuan-weights requires --visual-hunyuan')
+        if a.visual_hunyuan and not a.hunyuan_weights: p.error('--hunyuan-weights is required with --visual-hunyuan')
+        provider_fn = None
+        if a.visual_hunyuan or a.fake_visual_provider:
+            from . import object_physics
+            provider_fn = object_physics.fake_provider if a.fake_visual_provider else object_physics.hunyuan_provider
+        result=build(a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json,a.output_dir,
+                     provider_fn=provider_fn, weights=a.hunyuan_weights)
+    else:
+        result=check(a.artifact_dir,a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json)
     print(json.dumps(result,sort_keys=True))
 
 if __name__ == '__main__': main()

@@ -63,6 +63,17 @@ class MultiviewLowpolyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'checker did not pass'):
                     lowpoly.build(*inputs[:5],inputs[5],root/'out',provider_fn=provider)
 
+    def test_checker_rejects_missing_malformed_and_unknown_status_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); inputs=self.fixture(root); out=root/'out'; out.mkdir()
+            self.assertEqual(lowpoly.check(out,*inputs[:5],inputs[5])['status'],'failed')
+            (out/'artifact.json').write_text('{')
+            self.assertEqual(lowpoly.check(out,*inputs[:5],inputs[5])['status'],'failed')
+            (out/'artifact.json').write_text(json.dumps({'status':'invented'}))
+            result=lowpoly.check(out,*inputs[:5],inputs[5])
+            self.assertEqual(result['status'],'failed')
+            self.assertFalse(result['checks']['artifact_status'])
+
     def test_provider_output_is_fitted_and_hash_bound(self):
         try:
             import trimesh

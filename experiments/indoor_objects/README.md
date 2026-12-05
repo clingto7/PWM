@@ -82,6 +82,33 @@ python3 -m experiments.indoor_objects.da3_multiview_object_proxy check \
   path/to/sparse-rgb path/to/da3-observation path/to/excluded-scene
 ```
 
+## Optional multiview low-poly visual (issue #39)
+
+`da3_multiview_lowpoly.py` adds an opt-in render-only shape candidate to the
+checked metric object proxy. By default it emits the proxy box visual when no
+provider is requested or when generation fails. Hunyuan uses the existing local
+provider and requires explicit weights; no weights are downloaded. The selected
+RGB frame is the lowest-index member of the checked association and the mask
+crop is formed automatically. Collision geometry remains the checked box.
+
+```sh
+python3 -m experiments.indoor_objects.da3_multiview_lowpoly run \
+  path/to/association path/to/framewise-proposals path/to/sparse-rgb \
+  path/to/da3-observation path/to/excluded-scene path/to/object-proxy.json \
+  path/to/lowpoly-artifact --visual-hunyuan \
+  --hunyuan-weights /existing/path/to/hunyuan21
+python3 -m experiments.indoor_objects.da3_multiview_lowpoly check \
+  path/to/lowpoly-artifact path/to/association path/to/framewise-proposals \
+  path/to/sparse-rgb path/to/da3-observation path/to/excluded-scene \
+  path/to/object-proxy.json
+```
+
+For local seam tests only, `--fake-visual-provider` uses the deterministic
+fixture provider from `object_physics.py` (requires already-installed
+`trimesh`). It cannot be combined with the Hunyuan flags. The artifact checker
+rechecks the upstream proxy and verifies selected RGB/mask/crop lineage, the
+unchanged collision box, and any fitted GLB dimensions and center.
+
 `object_physics.py` consumes a saved #32 `scene.json`, its anchor RGB image, a
 semantic action script, and optionally class-agnostic mask proposals. It does
 not read Doom/source-engine state, depth, or per-scene object labels. The

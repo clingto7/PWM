@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from experiments.acceptance import da3
 from experiments.indoor_static import da3_first_person as fp, da3_scene_builder, da3_proxy_renderer
+from experiments.indoor_static import da3_object_replay
 
 
 def scene_doc():
@@ -21,6 +22,17 @@ def scene_doc():
 def action():
     return {'move': {'right': 0, 'forward': 1}, 'jump': False,
             'dt_s': .1, 'look_delta_deg': [0, 0]}
+
+
+def make_scene_run(path, doc=None):
+    path.mkdir()
+    (path/'scene.json').write_text(json.dumps(doc or scene_doc(), sort_keys=True))
+    (path/'visual.obj').write_text('v 0 0 0\n')
+    (path/'collision.obj').write_text('v 0 0 0\n')
+    record = {'schema': 'pwm.da3-indoor-static-scene-run.v1', 'status': 'complete',
+              'outputs': {n: fp.sha(path/n) for n in ('scene.json', 'visual.obj', 'collision.obj')}}
+    (path/'run.json').write_text(json.dumps(record))
+    return record
 
 
 class DA3AcceptanceTest(unittest.TestCase):
@@ -59,6 +71,58 @@ class DA3AcceptanceTest(unittest.TestCase):
         # The evaluator's status vocabulary is explicit: absent independent
         # observations never become a pass or a fabricated landmark result.
         self.assertEqual(da3._observation('unobserved')['status'], 'unobserved')
+
+    def test_object_displacement_requires_checked_contact_and_uses_grid_schema(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_run, replay_run, proxy_run, object_run = [root/name for name in
+                ('scene', 'replay', 'proxy', 'object')]
+            record = make_scene_run(scene_run)
+            actions = root/'actions.json'
+            actions.write_text(json.dumps({'actions': [action()]}))
+            object_run.mkdir()
+            object_doc = {'scene_sha256': fp.sha(scene_run/'scene.json'),
+                          'actions_sha256': fp.sha(actions),
+                          'initial': {'object': {'position_grid_m': [0., 0., 0.]}},
+                          'steps': [{'object': {'position_grid_m': [.2, 0., 0.]},
+                                     'contacts': [{'type': 'player_object_contact'}]}]}
+            (object_run/'replay.json').write_text(json.dumps(object_doc))
+            with patch.object(da3_scene_builder, 'check', return_value=record):
+                fp.run(scene_run/'scene.json', actions, replay_run)
+                da3_proxy_renderer.run(scene_run, replay_run, proxy_run, size=(9, 7))
+                with patch.object(da3_scene_builder, 'check', return_value=record), \
+                     patch.object(da3_object_replay, 'check', return_value={'passed': True}) as checker:
+                    result = da3.evaluate(scene_run, replay_run, proxy_run,
+                                          object_replay_run=object_run)
+            checker.assert_called_once_with(object_run)
+            self.assertTrue(result['valid'], result['errors'])
+            self.assertEqual(result['observations']['object_contact_displacement']['status'], 'observed')
+            object_doc['steps'][0]['contacts'] = []
+            (object_run/'replay.json').write_text(json.dumps(object_doc))
+            with patch.object(da3_scene_builder, 'check', return_value=record), \
+                 patch.object(da3_object_replay, 'check', return_value={'passed': True}) as checker:
+                result = da3.evaluate(scene_run, replay_run, proxy_run,
+                                      object_replay_run=object_run)
+            checker.assert_called_once_with(object_run)
+            self.assertEqual(result['observations']['object_contact_displacement']['status'], 'unobserved')
+
+    def test_independently_checked_replay_from_another_scene_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_a, scene_b = root/'scene-a', root/'scene-b'
+            replay_b, proxy_b = root/'replay-b', root/'proxy-b'
+            record_a = make_scene_run(scene_a)
+            record_b = make_scene_run(scene_b, {**scene_doc(), 'floor': {
+                **scene_doc()['floor'], 'cells_xz': [[x, z] for x in range(13) for z in range(12)]}})
+            actions = root/'actions.json'; actions.write_text(json.dumps({'actions': [action()]}))
+            records = {scene_a.resolve(): record_a, scene_b.resolve(): record_b}
+            def scene_check(path): return records[Path(path).resolve()]
+            with patch.object(da3_scene_builder, 'check', side_effect=scene_check):
+                fp.run(scene_b/'scene.json', actions, replay_b)
+                da3_proxy_renderer.run(scene_b, replay_b, proxy_b, size=(9, 7))
+                result = da3.evaluate(scene_a, replay_b, proxy_b)
+            self.assertFalse(result['valid'])
+            self.assertIn('replay scene lineage differs', result['errors'][0])
 
 
 if __name__ == '__main__':

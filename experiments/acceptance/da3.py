@@ -31,6 +31,27 @@ def _observation(status, detail=None):
     return row
 
 
+def _object_contact_displacement(obj):
+    """Use the DA3 object replay's grid-space state and per-step contact events."""
+    steps = obj.get('steps') if isinstance(obj, dict) else None
+    initial = obj.get('initial') if isinstance(obj, dict) else None
+    if not isinstance(initial, dict) or not isinstance(steps, list):
+        return False
+    states = [initial.get('object', {}).get('position_grid_m')]
+    states.extend(step.get('object', {}).get('position_grid_m') if isinstance(step, dict) else None
+                  for step in steps)
+    for before, after, step in zip(states, states[1:], steps):
+        contacts = step.get('contacts', []) if isinstance(step, dict) else []
+        has_contact = any(isinstance(c, dict) and c.get('type') == 'player_object_contact'
+                          for c in contacts)
+        valid = all(isinstance(point, list) and len(point) == 3 and
+                    all(type(v) in (int, float) and math.isfinite(float(v)) for v in point)
+                    for point in (before, after))
+        if valid and has_contact and math.dist(before, after) > 1e-5:
+            return True
+    return False
+
+
 def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
              heldout_diagnostics=None):
     """Re-run the artifact checkers and summarize only directly evidenced facts."""
@@ -47,6 +68,14 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
             raise ValueError('DA3 proxy renderer checker rejected the proxy')
         scene_path, replay_path = scene_run / 'scene.json', replay_run / 'replay.json'
         scene, replay = _read(scene_path), _read(replay_path)
+        render = _read(proxy_run / 'render.json')
+        scene_digest, replay_digest = sha(scene_path), sha(replay_path)
+        if (replay.get('scene_sha256') != scene_digest or
+                Path(replay.get('scene_path', '')).resolve() != scene_path.resolve()):
+            raise ValueError('replay scene lineage differs from supplied DA3 scene')
+        if (render.get('scene_sha256') != scene_digest or
+                render.get('replay_sha256') != replay_digest):
+            raise ValueError('proxy scene/replay lineage differs from supplied DA3 inputs')
         report['checks'] = {'scene': 'passed', 'replay': 'passed', 'proxy': 'passed'}
         report['hashes'] = {'scene_sha256': sha(scene_path), 'scene_run_sha256': sha(scene_run / 'run.json'),
                             'replay_sha256': sha(replay_path), 'proxy_render_sha256': sha(proxy_run / 'render.json')}
@@ -86,17 +115,10 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
             if not objcheck.get('passed'):
                 raise ValueError('DA3 object replay checker rejected the replay')
             obj = _read(object_replay_run / 'replay.json')
-            states = [obj.get('object', {}).get('pose', {}).get('position_m')]
-            states += [s.get('object', {}).get('pose', {}).get('position_m') for s in obj.get('steps', [])]
-            contact_displacement = False
-            for index, (before, after) in enumerate(zip(states, states[1:])):
-                contacts = obj.get('steps', [])[index].get('contacts', [])
-                has_contact = any(isinstance(c, dict) and c.get('type') == 'player_object_contact'
-                                  for c in contacts)
-                if (isinstance(before, list) and len(before) == 3 and isinstance(after, list) and len(after) == 3
-                        and all(isinstance(v, (int, float)) for v in before + after)
-                        and has_contact):
-                    contact_displacement |= math.dist(before, after) > 1e-5
+            if (obj.get('scene_sha256') != scene_digest or
+                    obj.get('actions_sha256') != replay.get('actions_sha256')):
+                raise ValueError('DA3 object replay scene/actions lineage differs from supplied replay')
+            contact_displacement = _object_contact_displacement(obj)
             report['checks']['object_replay'] = 'passed'
             report['hashes']['object_replay_sha256'] = sha(object_replay_run / 'replay.json')
             report['observations']['object_contact_displacement'] = _observation(
@@ -112,9 +134,10 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
         else:
             diagnostics = _read(heldout_diagnostics)
             route = diagnostics.get('da3_route') if isinstance(diagnostics, dict) else None
-            if (diagnostics.get('schema') != 'pwm.da3-heldout-engine-diagnostics.v1' or
+            if (not isinstance(diagnostics, dict) or
+                    diagnostics.get('schema') != 'pwm.da3-heldout-engine-diagnostics.v1' or
                     diagnostics.get('independent') is not True or
-                    diagnostics.get('scene_sha256') != sha(scene_path) or
+                    diagnostics.get('scene_sha256') != scene_digest or
                     not isinstance(route, list) or not route):
                 report['observations']['heldout_route'] = _observation('unobserved', 'diagnostics do not provide the DA3 route schema')
             else:

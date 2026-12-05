@@ -1,4 +1,6 @@
 import json
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,17 +84,16 @@ class MultiviewObjectReplayTests(unittest.TestCase):
     def test_artifact_checker_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); scene_path = root / 'scene.json'; actions_path = root / 'actions.json'
-            object_run = root / 'object'; da3_run = root / 'da3'; proxy_path = root / 'proxy.json'
-            object_run.mkdir(); da3_run.mkdir()
+            da3_run = root / 'da3'; proxy_path = root / 'proxy.json'
+            da3_run.mkdir()
             actions = {'actions': [action()]}; shape = proxy()['proxy']; artifact_proxy = proxy()
             data = scene(); data['static_geometry']['voxels_xzh'].append([7, 7, 0])
             scene_path.write_text(json.dumps(data)); actions_path.write_text(json.dumps(actions))
-            (object_run / 'replay.json').write_text('{}'); (da3_run / 'run.json').write_text('{}')
+            (da3_run / 'run.json').write_text('{}')
             proxy_path.write_text(json.dumps(artifact_proxy))
             lineage = {
                 'scene_path': str(scene_path), 'scene_sha256': replay.sha(scene_path),
                 'scene_builder_run_path': str(root / 'scene-run.json'), 'scene_builder_run_sha256': 'x',
-                'object_run_path': str(object_run), 'object_replay_sha256': replay.sha(object_run / 'replay.json'),
                 'da3_run_path': str(da3_run), 'da3_run_sha256': replay.sha(da3_run / 'run.json'),
                 'proxy_path': str(proxy_path), 'proxy_sha256': replay.sha(proxy_path),
                 'actions_path': str(actions_path), 'actions_sha256': replay.sha(actions_path),
@@ -115,6 +116,16 @@ class MultiviewObjectReplayTests(unittest.TestCase):
                 (output / 'manifest.json').write_text(json.dumps({'schema': replay.SCHEMA,
                     'outputs_sha256': {'replay.json': replay.sha(replay_file)}}))
                 self.assertFalse(replay.check(output)['passed'])
+
+    def test_package_cli_run_takes_multiview_inputs_without_object_run(self):
+        import sys
+        argv = ['da3_multiview_object_replay', 'run', 'scene.json', 'actions.json',
+                'da3-run', 'proxy.json', 'output']
+        with patch.object(sys, 'argv', argv), patch.object(replay, 'run', return_value={'ok': True}) as run:
+            with contextlib.redirect_stdout(io.StringIO()):
+                replay.main()
+        run.assert_called_once_with(Path('scene.json'), Path('actions.json'), Path('da3-run'),
+                                    Path('proxy.json'), Path('output'))
 
 
 if __name__ == '__main__':

@@ -33,9 +33,9 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _inputs(scene_path, actions_path, object_run, da3_run, proxy_path):
-    scene_path, actions_path, object_run, da3_run, proxy_path = map(
-        lambda value: Path(value).resolve(), (scene_path, actions_path, object_run, da3_run, proxy_path))
+def _inputs(scene_path, actions_path, da3_run, proxy_path):
+    scene_path, actions_path, da3_run, proxy_path = map(
+        lambda value: Path(value).resolve(), (scene_path, actions_path, da3_run, proxy_path))
     scene_record = da3_scene_builder.check(scene_path.parent)
     if scene_record.get('status') != 'complete':
         raise ValueError('DA3 scene builder run did not pass its checker')
@@ -48,11 +48,6 @@ def _inputs(scene_path, actions_path, object_run, da3_run, proxy_path):
     proxy_check = da3_multiview_object_proxy.check(proxy_path, association, proposal, rgb, da3_run, scene_dir)
     if proxy_check.get('status') != 'complete' or not all(proxy_check.get('checks', {}).values()):
         raise ValueError('DA3 object proxy did not pass its checker')
-    # This repeats the strict identity checks even when the proxy checker is
-    # replaced by a test double or future implementation.
-    obj_audit = object_physics.check(object_run)
-    if not obj_audit.get('passed'):
-        raise ValueError('#36 object run did not pass its checker')
     scene = json.loads(scene_path.read_text())
     if proxy.get('schema') != da3_multiview_object_proxy.SCHEMA:
         raise ValueError('unsupported multiview DA3 object proxy schema')
@@ -73,7 +68,6 @@ def _inputs(scene_path, actions_path, object_run, da3_run, proxy_path):
     return scene, geometry, shape, proxy, {
         'scene_path': str(scene_path), 'scene_sha256': sha(scene_path),
         'scene_builder_run_path': str(scene_run_path), 'scene_builder_run_sha256': scene_run_hash,
-        'object_run_path': str(object_run), 'object_replay_sha256': sha(object_run / 'replay.json'),
         'da3_run_path': str(da3_run), 'da3_run_sha256': sha(da3_run / 'run.json'),
         'proxy_path': str(proxy_path), 'proxy_sha256': sha(proxy_path),
         'association_run_path': str(association.resolve()), 'association_sha256': inputs['association_sha256'],
@@ -266,12 +260,12 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
             'movability is used only when checked multiview proxy says movable']}
 
 
-def run(scene_path, actions_path, object_run, da3_run, proxy_path, output):
-    paths = [Path(p).resolve() for p in (scene_path, actions_path, object_run, da3_run, proxy_path, output)]
-    scene_path, actions_path, object_run, da3_run, proxy_path, output = paths
+def run(scene_path, actions_path, da3_run, proxy_path, output):
+    paths = [Path(p).resolve() for p in (scene_path, actions_path, da3_run, proxy_path, output)]
+    scene_path, actions_path, da3_run, proxy_path, output = paths
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
-    scene, geometry, shape, proxy, lineage = _inputs(scene_path, actions_path, object_run, da3_run, proxy_path)
+    scene, geometry, shape, proxy, lineage = _inputs(scene_path, actions_path, da3_run, proxy_path)
     artifact = replay(scene, shape, proxy, json.loads(actions_path.read_text()))
     artifact.update(lineage, actions_path=str(actions_path), actions_sha256=sha(actions_path))
     output.mkdir(parents=True, exist_ok=True)
@@ -297,13 +291,12 @@ def check(output):
                   'scene_hash': sha(record['scene_path']) == record['scene_sha256'],
                   'actions_hash': sha(record['actions_path']) == record['actions_sha256'],
                   'proxy_hash': sha(record['proxy_path']) == record['proxy_sha256'],
-                  'object_run_hash': sha(Path(record['object_run_path'])/'replay.json') == record['object_replay_sha256'],
                   'da3_run_hash': sha(Path(record['da3_run_path'])/'run.json') == record['da3_run_sha256']}
         try:
-            scene, _, shape, proxy, lineage = _inputs(record['scene_path'], record['actions_path'], record['object_run_path'], record['da3_run_path'], record['proxy_path'])
+            scene, _, shape, proxy, lineage = _inputs(record['scene_path'], record['actions_path'], record['da3_run_path'], record['proxy_path'])
             checks['lineage'] = all(record[k] == v for k, v in lineage.items())
             expected = replay(scene, shape, proxy, json.loads(Path(record['actions_path']).read_text()))
-            expected.update({k: record[k] for k in ('scene_path','scene_sha256','scene_builder_run_path','scene_builder_run_sha256','object_run_path','object_replay_sha256','da3_run_path','da3_run_sha256','proxy_path','proxy_sha256','actions_path','actions_sha256','association_run_path','association_sha256','proposal_run_path','proposal_manifest_sha256','rgb_source_path','rgb_manifest_sha256','scene_dir_path','scene_run_sha256')})
+            expected.update({k: record[k] for k in ('scene_path','scene_sha256','scene_builder_run_path','scene_builder_run_sha256','da3_run_path','da3_run_sha256','proxy_path','proxy_sha256','actions_path','actions_sha256','association_run_path','association_sha256','proposal_run_path','proposal_manifest_sha256','rgb_source_path','rgb_manifest_sha256','scene_dir_path','scene_run_sha256')})
             checks['deterministic_replay'] = record == expected
         except (OSError, ValueError, KeyError, TypeError, ImportError):
             checks['lineage'] = checks['deterministic_replay'] = False
@@ -316,11 +309,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     run_cmd = sub.add_parser('run')
-    for name in ('scene', 'actions', 'object_run', 'da3_run', 'proxy', 'output'):
+    for name in ('scene', 'actions', 'da3_run', 'proxy', 'output'):
         run_cmd.add_argument(name, type=Path)
     check_cmd = sub.add_parser('check'); check_cmd.add_argument('output', type=Path)
     args = parser.parse_args()
-    result = run(args.scene, args.actions, args.object_run, args.da3_run, args.proxy, args.output) if args.command == 'run' else check(args.output)
+    result = run(args.scene, args.actions, args.da3_run, args.proxy, args.output) if args.command == 'run' else check(args.output)
     print(json.dumps(result, sort_keys=True))
     if args.command == 'check' and not result['passed']:
         raise SystemExit(1)

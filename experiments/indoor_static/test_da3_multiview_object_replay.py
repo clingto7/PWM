@@ -51,6 +51,14 @@ class MultiviewObjectReplayTests(unittest.TestCase):
         self.assertFalse(replay._static_object_clear(geometry, .85, 0., .75, obj, overlay))
         self.assertNotIn((7, 7), geometry.floor)
 
+    def test_idle_object_keeps_fixed_inferred_support(self):
+        data = scene(); data['floor']['cells_xz'].remove([7, 7])
+        data['static_geometry']['voxels_xzh'].append([7, 7, 0])
+        doc = {'initial_position_grid_m': [.75, .15], 'actions': [action()]}
+        result = replay.replay(data, proxy()['proxy'], proxy(), doc)
+        self.assertEqual(result['steps'][0]['object']['position_grid_m'],
+                         result['initial']['object']['position_grid_m'])
+
     def test_supported_push_and_unsupported_destination_block(self):
         data = scene()
         data['static_geometry']['voxels_xzh'].append([7, 7, 0])

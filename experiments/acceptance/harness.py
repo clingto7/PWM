@@ -11,6 +11,7 @@ import json
 import math
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
@@ -429,7 +430,12 @@ def evaluate(config_path):
                              'manifest_sha256': e2e.get('sha256'),
                              'errors': e2e.get('errors', [])},
             'human_review': review or {'status': 'pending'},
-            'limitation': 'Doom held-out geometry scores do not establish movable-body ground truth or full room recovery; no full acceptance is claimed.'}
+            'limitation': _limitation(passed)}
+
+
+def _limitation(passed):
+    return ('Doom held-out geometry scores do not establish movable-body ground truth or full room recovery.'
+            if passed else 'Full acceptance remains incomplete until every required evidence check passes.')
 
 
 def _verified_e2e(manifest_path):
@@ -463,13 +469,17 @@ def _e2e_rgb_provenance(manifest):
             return False
         try:
             source = read_json(obs['path'])
-            if source.get('schema') != 'pwm.rgb-observation.v1' or not source.get('frames'):
+            if (sha(obs['path']) != obs['sha256'] or
+                    source.get('schema') != 'pwm.rgb-observation.v1' or not source.get('frames')):
                 return False
             for frame in source['frames']:
                 if not isinstance(frame, dict) or not isinstance(frame.get('file'), str) or not isinstance(frame.get('sha256'), str):
                     return False
-                frame_path = Path(obs['path']).parent / frame['file']
-                if not frame_path.is_file() or sha(frame_path) != frame['sha256']:
+                frame_name = Path(frame['file'])
+                if frame_name.is_absolute() or len(frame_name.parts) != 1 or frame_name.name != frame['file']:
+                    return False
+                frame_path = Path(obs['path']).parent / frame_name
+                if frame_path.is_symlink() or not frame_path.is_file() or sha(frame_path) != frame['sha256']:
                     return False
         except (OSError, ValueError, TypeError):
             return False
@@ -517,10 +527,13 @@ def _resource_evidence(manifest):
     if (not isinstance(resources, dict) or not isinstance(resources.get('snapshots'), list) or
             set(manifest.get('routes', {})) != set(INPUTS)):
         return False
-    snapshots = {row.get('id'): row for row in resources['snapshots'] if isinstance(row, dict) and row.get('id')}
+    snapshots = {row.get('id'): row for row in resources['snapshots']
+                 if isinstance(row, dict) and isinstance(row.get('id'), int) and not isinstance(row.get('id'), bool)}
     expected_directory = '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777'
-    if resources.get('assigned_directory') != expected_directory or not snapshots:
+    if (resources.get('assigned_directory') != expected_directory or not snapshots or
+            len(snapshots) != len(resources['snapshots'])):
         return False
+    used_snapshot_ids = set()
     for route_name, route in manifest.get('routes', {}).items():
         for stage in route.get('stages', []):
             if stage.get('name') not in ('pipeline', 'controller', 'object', 'edenlive'):
@@ -531,11 +544,31 @@ def _resource_evidence(manifest):
             else:
                 # Non-model CPU stages do not require per-stage GPU snapshots.
                 continue
+            if (any(not isinstance(snapshot_id, int) or isinstance(snapshot_id, bool) for snapshot_id in ids) or
+                    len(set(ids)) != 2 or used_snapshot_ids.intersection(ids)):
+                return False
+            before, after = (snapshots.get(snapshot_id) for snapshot_id in ids)
+            if not before or not after:
+                return False
+            try:
+                before_time = datetime.fromisoformat(before['timestamp_utc'].replace('Z', '+00:00'))
+                after_time = datetime.fromisoformat(after['timestamp_utc'].replace('Z', '+00:00'))
+            except (KeyError, AttributeError, ValueError):
+                return False
+            if (before_time.tzinfo is None or after_time.tzinfo is None or
+                    before_time.utcoffset().total_seconds() != 0 or after_time.utcoffset().total_seconds() != 0 or
+                    before_time >= after_time):
+                return False
+            if any(row.get('label') != label or row.get('route') != route_name or row.get('stage') != stage['name']
+                   for row, label in ((before, 'before_model_stage'), (after, 'after_model_stage'))):
+                return False
+            used_snapshot_ids.update(ids)
             for snapshot_id in ids:
                 row = snapshots.get(snapshot_id)
                 if not row or row.get('status') != 'valid' or row.get('route') != route_name:
                     return False
-                if not isinstance(row.get('gpu_count'), int) or not isinstance(row.get('gpus'), list):
+                if (not isinstance(row.get('gpu_count'), int) or row['gpu_count'] < 1 or
+                        not isinstance(row.get('gpus'), list) or len(row['gpus']) != row['gpu_count']):
                     return False
                 if not all(_finite_metric(gpu.get('memory_used_mib')) and
                            _finite_metric(gpu.get('memory_total_mib')) for gpu in row['gpus']):

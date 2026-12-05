@@ -4,6 +4,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -59,9 +60,12 @@ class PreflightTests(unittest.TestCase):
                         stage['seconds'] = 1
                         ids = []
                         for point in ('before', 'after'):
-                            sid = f'{route_name}-{stage_name}-{point}'
+                            sid = len(snapshots)
                             ids.append(sid)
-                            snapshots.append({'id': sid, 'route': route_name, 'status': 'valid',
+                            stamp = (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=sid)).isoformat()
+                            snapshots.append({'id': sid, 'label': f'{point}_model_stage',
+                                'route': route_name, 'stage': stage_name, 'timestamp_utc': stamp,
+                                'status': 'valid',
                                 'gpu_count': 1, 'gpus': [{'memory_used_mib': 12, 'memory_total_mib': 100}],
                                 'assigned_directory': '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777',
                                 'assigned_directory_bytes': 5, 'filesystem': {'free_bytes': 20},
@@ -78,6 +82,17 @@ class PreflightTests(unittest.TestCase):
                 self.assertTrue(harness._unattended_stage_contract(manifest))
             self.assertTrue(harness._resource_evidence(manifest))
             self.assertTrue(harness._stage_model_evidence(manifest))
+            self.assertIn('Doom held-out geometry', harness._limitation(True))
+            self.assertIn('incomplete', harness._limitation(False))
+            duplicate_ids = json.loads(json.dumps(manifest))
+            duplicate_ids['resource_evidence']['snapshots'][1]['id'] = 0
+            self.assertFalse(harness._resource_evidence(duplicate_ids))
+            wrong_route = json.loads(json.dumps(manifest))
+            wrong_route['resource_evidence']['snapshots'][0]['route'] = 'video'
+            self.assertFalse(harness._resource_evidence(wrong_route))
+            reused_pair = json.loads(json.dumps(manifest))
+            reused_pair['routes']['single']['stages'][1]['resource_snapshots']['after'] = 0
+            self.assertFalse(harness._resource_evidence(reused_pair))
 
     def test_full_gate_rejects_rgb_tampering_missing_stage_and_unavailable_resources(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,6 +108,19 @@ class PreflightTests(unittest.TestCase):
             manifest = {'input_hashes': hashes}
             self.assertTrue(harness._e2e_rgb_provenance(manifest))
             frame.write_bytes(b'tampered')
+            self.assertFalse(harness._e2e_rgb_provenance(manifest))
+            source = json.loads(Path(hashes['single.observation:manifest.json']['path']).read_text())
+            source['frames'][0]['file'] = '../escape.rgb'
+            manifest_path = Path(hashes['single.observation:manifest.json']['path'])
+            manifest_path.write_text(json.dumps(source))
+            hashes['single.observation:manifest.json']['sha256'] = harness.sha(manifest_path)
+            self.assertFalse(harness._e2e_rgb_provenance(manifest))
+            source['frames'][0]['file'] = 'link.rgb'
+            target = write(manifest_path.parent / 'target.rgb', {'fixture': 'tampered'})
+            source['frames'][0]['sha256'] = harness.sha(target)
+            (manifest_path.parent / 'link.rgb').symlink_to(target)
+            manifest_path.write_text(json.dumps(source))
+            hashes['single.observation:manifest.json']['sha256'] = harness.sha(manifest_path)
             self.assertFalse(harness._e2e_rgb_provenance(manifest))
             self.assertFalse(harness._resource_evidence({'resource_evidence': {'snapshots': [
                 {'id': 'x', 'route': 'single', 'status': 'unavailable'}]}}))

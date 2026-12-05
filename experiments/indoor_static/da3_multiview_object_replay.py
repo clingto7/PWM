@@ -1,7 +1,7 @@
 """Deterministic first-person replay with one checked multiview DA3 object proxy.
 
-Player collision remains the immutable DA3 observed grid. Only proxy-listed
-residual voxels are removed from the object's collision overlay.
+Player floor remains the immutable DA3 observed grid. Only proxy-listed
+residual voxels are removed from the runtime static collision overlay.
 """
 from __future__ import annotations
 
@@ -158,19 +158,23 @@ def _static_object_clear(geometry, u, foot, v, obj, overlay, inferred_support=()
 
 
 def replay(scene, object_shape, proxy_artifact, actions_doc):
-    geometry = fp.DA3GridGeometry(scene)
     actions = actions_doc.get('actions') if isinstance(actions_doc, dict) else None
     if not isinstance(actions, list) or not actions:
         raise ValueError('action script must contain a nonempty actions list')
     if object_shape.get('movable') is not True:
         raise ValueError('object proxy is immovable; refusing to override DA3 mobility decision')
-    obj = _project_object(geometry, object_shape)
     proxy = proxy_artifact.get('proxy', {})
     residual = {tuple(map(int, row)) for row in proxy.get('residual_object_voxels_xzh', [])}
     inferred = {tuple(map(int, row)) for row in proxy.get('inferred_object_support_cells_xz', [])}
-    if not residual <= geometry.obstacles:
+    original_geometry = fp.DA3GridGeometry(scene)
+    if not residual <= original_geometry.obstacles:
         raise ValueError('proxy residual voxels are not present in the immutable scene')
-    overlay = geometry.obstacles - residual
+    runtime_scene = json.loads(json.dumps(scene))
+    runtime_scene['static_geometry']['voxels_xzh'] = [
+        row for row in scene['static_geometry']['voxels_xzh'] if tuple(row) not in residual]
+    geometry = fp.DA3GridGeometry(runtime_scene)
+    overlay = geometry.obstacles
+    obj = _project_object(geometry, object_shape)
     if not _static_object_clear(geometry, *obj['position_grid_m'], obj, overlay, inferred):
         raise ValueError('initial object proxy lacks observed floor support or clear static volume')
     state = fp.initial_state(geometry, actions_doc)
@@ -254,8 +258,8 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
                         'source': 'issue36_uniform_proxy_rules'},
             'initial': initial, 'steps': steps,
             'limitations': ['upright axis-aligned box proxy only; no rotation solver',
-            'player remains limited to observed DA3 floor and static occupancy',
-            'object collision overlay removes only checked residual voxels',
+            'player remains limited to observed DA3 floor and checked runtime static occupancy',
+            'runtime collision overlay removes only checked residual object voxels',
             'inferred object-only support is limited to the proxy-listed fixed cells',
             'movability is used only when checked multiview proxy says movable']}
 

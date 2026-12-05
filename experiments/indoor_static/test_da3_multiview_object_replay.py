@@ -65,11 +65,14 @@ class MultiviewObjectReplayTests(unittest.TestCase):
         data = scene()
         data['static_geometry']['voxels_xzh'].append([7, 7, 0])
         doc = {'initial_position_grid_m': [.75, .15],
-               'actions': [action(forward=1, dt=.2)]}
+               'actions': [action(forward=1, dt=.1)]}
         result = replay.replay(data, proxy()['proxy'], proxy(), doc)
         contact_types = [c['type'] for s in result['steps'] for c in s['contacts']]
         self.assertIn('player_object_contact', contact_types)
         self.assertIn('object_push', contact_types)
+        self.assertNotIn('observed_obstacle',
+                         [c['type'] for s in result['steps'] for c in s['player']['contacts']])
+        self.assertIn([7, 7, 0], data['static_geometry']['voxels_xzh'])
         geometry = replay.fp.DA3GridGeometry(data)
         obj = result['initial']['object']
         geometry.floor.remove((7, 10))

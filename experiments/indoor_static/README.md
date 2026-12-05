@@ -143,6 +143,25 @@ This is a deterministic conservative proxy experiment. Rotation is not
 simulated, and only measured DA3 floor cells and static voxels constrain the
 object; it does not infer missing walls or certify full rigid-body dynamics.
 
+For a checked **multiview** object proxy, use the separate replay bridge:
+
+```sh
+python3 experiments/indoor_static/da3_multiview_object_replay.py run \
+  path/to/checked-multiview-scene/scene.json path/to/actions.json \
+  path/to/da3-observation path/to/checked-multiview-object-proxy.json \
+  path/to/multiview-object-replay
+python3 experiments/indoor_static/da3_multiview_object_replay.py check \
+  path/to/multiview-object-replay
+```
+
+The checker verifies the scene, DA3 observation, object proxy, input hashes,
+and deterministic replay. The proxy's checked residual object voxels are
+removed from a runtime collision copy so that the player and object use the
+same static occupancy; the source scene remains untouched. Checked inferred
+support cells apply only to the object footprint. Player movement still
+requires observed floor cells. This bridge does not accept a forced movable
+setting or a legacy single-image object run.
+
 ```sh
 python3 experiments/indoor_static/da3_proxy_renderer.py run \
   path/to/verified-da3-scene path/to/verified-da3-replay path/to/proxy

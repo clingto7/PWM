@@ -68,10 +68,14 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
         raise ValueError("output directory must be empty")
 
     prediction = load_prediction(prediction_npz)
+    if (exclude_aligned_mask is None) != (exclusion_provenance is None):
+        raise ValueError("aligned object mask and exclusion provenance must be supplied together")
     if exclude_aligned_mask is not None:
         if len(prediction.depth) != 1 or exclude_aligned_mask.shape != prediction.depth[0].shape or exclude_aligned_mask.dtype != bool:
             raise ValueError("aligned object mask must match a single DA3 processed image")
-        if not isinstance(exclusion_provenance, dict) or not exclusion_provenance.get("selected_mask_pixels_sha256"):
+        mask_hash = exclusion_provenance.get("selected_mask_pixels_sha256") if isinstance(exclusion_provenance, dict) else None
+        if (not isinstance(mask_hash, str) or len(mask_hash) != 64 or
+                any(char not in "0123456789abcdef" for char in mask_hash)):
             raise ValueError("object mask exclusion requires authenticated provenance")
     support = fit_floor_support(
         prediction.depth, prediction.intrinsics, prediction.extrinsics,
@@ -218,6 +222,7 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     }
     if exclusion_provenance is not None:
         scene["object_mask_exclusion"] = dict(exclusion_provenance)
+        scene["static_geometry"]["excluded_object_mask_sha256"] = exclusion_provenance["selected_mask_pixels_sha256"]
     (output / "scene.json").write_text(json.dumps(scene, indent=2, sort_keys=True) + "\n")
     return scene
 

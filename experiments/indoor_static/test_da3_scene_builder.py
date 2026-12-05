@@ -97,6 +97,12 @@ class DA3SceneBuilderTest(unittest.TestCase):
             self.assertGreater(baseline["static_geometry"]["observed_occupancy_voxel_count"], 0)
             self.assertEqual(scene["static_geometry"]["observed_occupancy_voxel_count"], 0)
             self.assertEqual(scene["object_mask_exclusion"], provenance)
+            self.assertEqual(scene["static_geometry"]["excluded_object_mask_sha256"],
+                             provenance["selected_mask_pixels_sha256"])
+            with self.assertRaisesRegex(ValueError, "must be supplied together"):
+                build(path, Path(temp) / "orphaned-provenance", exclusion_provenance=provenance)
+            with self.assertRaisesRegex(ValueError, "must be supplied together"):
+                build(path, Path(temp) / "orphaned-mask", exclude_aligned_mask=mask)
         finally:
             context.close()
 

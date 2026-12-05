@@ -334,7 +334,8 @@ class ObjectSession:
             # static walls remains conservative: candidate move accepted only
             # when the entire AABB stays inside the trusted polygon.
             walls=geometry.walls
-            wall_block=any(_segment_distance(nx,nz,seg[0],seg[1]) < math.hypot(obj['dimensions_m'][0],obj['dimensions_m'][2])/2 for seg in walls)
+            wall_block=any(_segment_intersects_aabb(seg[0],seg[1],
+                nx-half_x,nz-half_z,nx+half_x,nz+half_z) for seg in walls)
             if (not wall_block and all(_inside(floor,nx+sx,nz+sz) for sx in (-obj['dimensions_m'][0]/2,obj['dimensions_m'][0]/2) for sz in (-obj['dimensions_m'][2]/2,obj['dimensions_m'][2]/2))):
                 obj['pose']['position_m'][0]=round(nx,7); obj['pose']['position_m'][2]=round(nz,7)
                 bounds=box2d(obj)
@@ -384,6 +385,28 @@ def _segment_distance(x,z,a,b):
     dx,dz=b[0]-a[0],b[1]-a[1]
     t=max(0.0,min(1.0,((x-a[0])*dx+(z-a[1])*dz)/max(dx*dx+dz*dz,1e-12)))
     return math.hypot(x-a[0]-t*dx,z-a[1]-t*dz)
+
+
+def _segment_intersects_aabb(a,b,xmin,zmin,xmax,zmax,epsilon=1e-7):
+    """Whether a closed x/z segment touches an axis-aligned box.
+
+    Clip the segment parametrically against a slightly expanded box. The
+    expansion makes numerically indistinguishable edge contact conservative.
+    """
+    xmin-=epsilon; zmin-=epsilon; xmax+=epsilon; zmax+=epsilon
+    dx,dz=b[0]-a[0],b[1]-a[1]
+    t_min,t_max=0.0,1.0
+    for origin,direction,lo,hi in ((a[0],dx,xmin,xmax),(a[1],dz,zmin,zmax)):
+        if abs(direction)<1e-15:
+            if origin<lo or origin>hi:
+                return False
+            continue
+        enter,leave=(lo-origin)/direction,(hi-origin)/direction
+        if enter>leave: enter,leave=leave,enter
+        t_min=max(t_min,enter); t_max=min(t_max,leave)
+        if t_min>t_max:
+            return False
+    return True
 
 
 def derive_collision_layer(scene,obj):

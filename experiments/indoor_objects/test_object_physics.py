@@ -2,6 +2,7 @@
 import importlib.util
 import copy
 import json
+import math
 import tempfile
 import unittest
 import contextlib
@@ -127,6 +128,35 @@ class ObjectPhysics(unittest.TestCase):
         self.assertGreater(replay_runs[0][1]['player']['position_m'][1],0)
         self.assertEqual(replay_runs[1][0]['contact']['type'],'player_object_contact')
         self.assertIn('object_push',[event['type'] for event in replay_runs[1][0]['contacts']])
+
+    def test_segment_aabb_contact_handles_axes_diagonals_endpoints_and_epsilon(self):
+        box=(-1.,-1.,1.,1.)
+        cases=(
+            (((-2.,0.),(2.,0.)),True),       # horizontal crossing
+            (((0.,-2.),(0.,2.)),True),       # vertical crossing
+            (((-2.,-2.),(2.,2.)),True),      # diagonal crossing
+            (((1.,1.),(2.,2.)),True),        # endpoint/edge contact
+            (((1.00000005,0.),(2.,0.)),True),# epsilon contact
+            (((1.001,0.),(2.,0.)),False),    # clear separation
+        )
+        for (a,b),expected in cases:
+            with self.subTest(a=a,b=b):
+                self.assertEqual(op._segment_intersects_aabb(a,b,*box),expected)
+
+    def test_push_is_not_blocked_by_wall_inside_aabb_circumscribed_circle(self):
+        scene=copy.deepcopy(self.scene)
+        scene['static_collision']['wall_segments_m']=[[[.56,-.1],[.56,.1]]]
+        obj={'id':'fixture','dimensions_m':[.8,.6,1.0],
+             'pose':{'position_m':[0.,.5,0.]}}
+        action={'move':{'right':1},'look_delta_deg':[0,0],'jump':False,'dt_s':.1}
+        session=op.ObjectSession(scene,obj,{'initial_position_m':[-.581,0.,0.],
+                                             'actions':[action]})
+        frame=session.advance(action,0)
+        self.assertLess(op._segment_distance(.15,0.,[.56,-.1],[.56,.1]),
+                        math.hypot(.8,1.0)/2)
+        self.assertFalse(op._segment_intersects_aabb([.56,-.1],[.56,.1],-.25,-.5,.55,.5))
+        self.assertEqual([event['type'] for event in frame['contacts']].count('object_push'),1)
+        self.assertAlmostEqual(frame['object']['pose']['position_m'][0],.15)
 
     def test_visual_provider_failure_falls_back_and_checker_keeps_exact_inventory(self):
         obj=op.infer_object(self.scene,self.rgb_path)

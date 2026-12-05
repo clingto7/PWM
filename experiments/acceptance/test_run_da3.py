@@ -167,6 +167,98 @@ class RouteRunnerTests(unittest.TestCase):
             run_da3.run("multi", self.rgb, self.actions, self.weights, output, "cpu")
         self.assertFalse(output.exists())
 
+    def test_multi_object_route_generates_and_checks_every_stage(self):
+        output = self.root / "multi-out"
+        sam2_weights = self.root / "sam2"
+        sam2_weights.mkdir()
+        stage_calls = []
+
+        def fake_chain(rgb, actions, weights, dest, device, **kwargs):
+            for name in ("observation", "scene", "replay", "proxy"):
+                (dest / name).mkdir(parents=True)
+            (dest / "observation" / "run.json").write_text("{}")
+            (dest / "scene" / "scene.json").write_text("{}")
+            (dest / "scene" / "run.json").write_text("{}")
+            (dest / "replay" / "replay.json").write_text("{}")
+            (dest / "proxy" / "render.json").write_text("{}")
+            kwargs["scene_builder_provider"](dest / "observation", dest / "scene")
+            chain = {"status": "complete", "revision": run_da3._revision(), "inputs": {
+                "rgb_directory": str(rgb), "actions_path": str(actions),
+                "actions_sha256": run_da3.sha(actions), "weights_path": str(weights)}}
+            (dest / "chain.json").write_text(json.dumps(chain))
+            return {"status": "complete"}
+
+        def touch(path, content="{}"):
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            return path
+
+        def proposal_run(_rgb, _weights, path, _device):
+            stage_calls.append("proposals")
+            touch(path / "manifest.json")
+            return {}
+
+        def association_run(_proposals, _observation, _rgb, path):
+            stage_calls.append("association")
+            touch(path / "association.json")
+            return {"status": "associated"}
+
+        def scene_run(_observation, path, **_kwargs):
+            stage_calls.append("scene")
+            touch(path / "scene.json")
+            touch(path / "run.json")
+
+        def object_proxy_run(*args):
+            stage_calls.append("object_proxy")
+            touch(args[-1])
+
+        def replay_run(_scene, _actions, _observation, _proxy, path):
+            stage_calls.append("object_replay")
+            touch(path / "replay.json")
+            touch(path / "manifest.json")
+
+        def frames_run(_scene, _replay, path):
+            stage_calls.append("object_frames")
+            touch(path / "render.json")
+            touch(path / "manifest.json")
+
+        passed = {"passed": True}
+        proxy_passed = {"checks": {"recomputed": True}}
+        with patch.object(run_da3.da3_multiview_chain, "run", fake_chain), \
+             patch.object(run_da3.da3_multiview_chain, "check", return_value=passed), \
+             patch.object(run_da3.multiview_proposals, "run", side_effect=proposal_run), \
+             patch.object(run_da3.multiview_proposals, "check", return_value=passed), \
+             patch.object(run_da3.da3_multiview_association, "run", side_effect=association_run), \
+             patch.object(run_da3.da3_multiview_association, "check", return_value=passed), \
+             patch.object(run_da3.da3_scene_builder, "run", side_effect=scene_run), \
+             patch.object(run_da3.da3_multiview_object_proxy, "build", side_effect=object_proxy_run), \
+             patch.object(run_da3.da3_multiview_object_proxy, "check", return_value=proxy_passed), \
+             patch.object(run_da3.da3_multiview_object_replay, "run", side_effect=replay_run), \
+             patch.object(run_da3.da3_multiview_object_replay, "check", return_value=passed), \
+             patch.object(run_da3.da3_multiview_object_proxy_renderer, "run", side_effect=frames_run), \
+             patch.object(run_da3.da3_multiview_object_proxy_renderer, "check", return_value=passed), \
+             patch.object(run_da3.da3, "evaluate", return_value={"valid": True}):
+            result = run_da3.run("multi", self.rgb, self.actions, self.weights,
+                                 output, "cpu", sam2_weights=sam2_weights)
+            audit = run_da3.check(output)
+            manifest_path = output / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["stages"]["acceptance"]["inputs"]["multiview_object_replay_run"] = str(self.root / "external-replay")
+            manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+            tamper_audit = run_da3.check(output)
+
+        self.assertEqual("complete", result["status"], result.get("failure"))
+        self.assertTrue(audit["passed"], audit)
+        self.assertEqual(["proposals", "association", "scene", "object_proxy",
+                          "object_replay", "object_frames"], stage_calls)
+        self.assertEqual("object_replay", result["stages"]["acceptance"]["inputs"]["multiview_object_replay_run"])
+        self.assertEqual("object_frames", result["stages"]["acceptance"]["inputs"]["multiview_object_frames_run"])
+
+        self.assertFalse(tamper_audit["passed"])
+        self.assertTrue(any("acceptance reevaluation raised ValueError" in error
+                            for error in tamper_audit["errors"]), tamper_audit)
+
 
 if __name__ == "__main__":
     unittest.main()

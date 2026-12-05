@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from experiments.acceptance import da3
-from experiments.indoor_static import da3_single_chain, da3_multiview_chain
+from experiments.indoor_static import da3_single_chain, da3_multiview_chain, da3_scene_builder
 from experiments.first_person import video_da3_chain
 from experiments.indoor_objects import multiview_proposals, da3_multiview_association, da3_multiview_object_proxy
 from experiments.indoor_static import da3_multiview_object_replay, da3_multiview_object_proxy_renderer
@@ -118,7 +118,6 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
                     raise RuntimeError("SAM2 proposals did not produce a checked multiview object association")
                 da3_scene_builder.run(observation_dir, scene_dir, association_run=association_dir,
                     proposal_run=proposals_dir, rgb_source=rgb)
-            from experiments.indoor_static import da3_scene_builder
         tick = time.perf_counter()
         if route == "multi":
             result = ROUTES[route].run(rgb, actions, weights, chain_dir, device,
@@ -202,8 +201,8 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
                             "replay_run": replay_run.relative_to(output).as_posix(),
                             "proxy_run": proxy_run.relative_to(output).as_posix()}
         if object_replay is not None:
-            acceptance_inputs["multiview_object_replay_run"] = str(object_replay)
-            acceptance_inputs["multiview_object_frames_run"] = str(object_frames)
+            acceptance_inputs["multiview_object_replay_run"] = object_replay.resolve().relative_to(output).as_posix()
+            acceptance_inputs["multiview_object_frames_run"] = object_frames.resolve().relative_to(output).as_posix()
         tick = time.perf_counter()
         acceptance = da3.evaluate(scene_run, replay_run, proxy_run,
             multiview_object_replay_run=object_replay,
@@ -355,10 +354,19 @@ def check(output: Path) -> dict:
                         scene = _inside_output(output, inputs["scene_run"])
                         replay = _inside_output(output, inputs["replay_run"])
                         proxy = _inside_output(output, inputs["proxy_run"])
+                        object_replay_value = inputs.get("multiview_object_replay_run")
+                        object_frames_value = inputs.get("multiview_object_frames_run")
+                        if object_replay_value is not None:
+                            if object_replay_value != "object_replay" or object_frames_value != "object_frames":
+                                raise ValueError("acceptance object paths do not match generated object stages")
+                            object_replay_value = _inside_output(output, object_replay_value)
+                            object_frames_value = _inside_output(output, object_frames_value)
+                        elif object_frames_value is not None:
+                            raise ValueError("object frames path requires an object replay path")
                         recomputed = da3.evaluate(
                             scene, replay, proxy,
-                            multiview_object_replay_run=inputs.get("multiview_object_replay_run"),
-                            multiview_object_frames_run=inputs.get("multiview_object_frames_run"))
+                            multiview_object_replay_run=object_replay_value,
+                            multiview_object_frames_run=object_frames_value)
                         recorded = json.loads(acceptance_path.read_text())
                         checks["acceptance_recomputed"] = recomputed == recorded and recomputed.get("valid") is True
                     except Exception as exc:
@@ -376,9 +384,9 @@ def check(output: Path) -> dict:
                         if stage_record.get("status") != "complete" or not artifact.is_file() or sha(artifact) != stage_record.get("record_sha256"):
                             errors.append(f"{stage} stage record is absent or hash-invalid")
                     try:
-                        proposals = multiview_proposals.check(output / "object_proposals", rgb)
-                        association = da3_multiview_association.check(output / "object_association", output / "object_proposals", chain_dir / "observation", rgb)
-                        proxy = da3_multiview_object_proxy.check(output / "object_proxy.json", output / "object_association", output / "object_proposals", rgb, chain_dir / "observation", chain_dir / "scene")
+                        proposals = multiview_proposals.check(output / "object_proposals", rgb_directory)
+                        association = da3_multiview_association.check(output / "object_association", output / "object_proposals", chain_dir / "observation", rgb_directory)
+                        proxy = da3_multiview_object_proxy.check(output / "object_proxy.json", output / "object_association", output / "object_proposals", rgb_directory, chain_dir / "observation", chain_dir / "scene")
                         object_replay_check = da3_multiview_object_replay.check(output / "object_replay")
                         object_frames_check = da3_multiview_object_proxy_renderer.check(output / "object_frames")
                         checks["object_route"] = (proposals.get("passed") is True and association.get("passed") is True

@@ -181,14 +181,20 @@ rechecks the source route, hashes, and acceptance record without writing files.
 ```sh
 python3 -m experiments.acceptance.run_da3 multi \
   path/to/rgb-observation path/to/actions.json path/to/da3-weights \
-  path/to/empty-output --device cpu
+  path/to/empty-output --device cpu --sam2-weights path/to/sam2.1-hiera-large
 python3 -m experiments.acceptance.run_da3 check path/to/output
 ```
 
-Use `single` or `video` in place of `multi` for the other input contracts.
-Optional object replay/frame paths are development evidence prepared separately
-and must match the new run's exact scene. The runner does not yet generate
-objects or call V2V, so a `complete` runner manifest is a checked DA3 baseline,
-not the full #40 acceptance result.
+The multi route requires an explicit SAM2.1 Hiera Large weights directory via
+`--sam2-weights`. It generates and checks SAM2 frame proposals, DA3 multiview
+association, object-excluding scene geometry, the object proxy, object replay,
+and rendered object frames before evaluating acceptance. The runner binds the
+object replay and frame paths as relative paths inside its output directory;
+`check` rejects paths that escape that directory or differ from the generated
+stage locations. The former `--multiview-object-replay` and
+`--multiview-object-frames` options are rejected: the unattended route generates
+these artifacts itself. Use `single` or `video` in place of `multi` for the
+other input contracts. The runner does not call V2V, so its completion status
+covers the checked DA3 and multiview object stages only.
 Caller-supplied held-out diagnostics therefore remain unobserved, even if they
 claim an engine source. Doom also supplies no movable-object physics truth.

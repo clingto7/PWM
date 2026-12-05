@@ -168,6 +168,14 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
                     obj.get('actions_sha256') != replay.get('actions_sha256')):
                 raise ValueError('DA3 multiview object replay scene/actions lineage differs from supplied replay')
             contact_displacements, idle_displacements, blocked = _multiview_object_observations(obj)
+            object_steps = obj['steps']
+            object_player_contacts = sum(any(
+                isinstance(contact, dict) and contact.get('type') == 'observed_obstacle'
+                for contact in step['player']['contacts']) for step in object_steps)
+            report['observations']['static_obstruction_contact'] = _observation(
+                'observed' if object_player_contacts else 'unobserved',
+                {'contact_steps': object_player_contacts,
+                 'source': 'multiview_object_replay_runtime_collision'})
             report['checks']['multiview_object_replay'] = 'passed'
             report['hashes']['multiview_object_replay_sha256'] = sha(obj_path)
             report['hashes']['multiview_object_inputs'] = {

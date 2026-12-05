@@ -166,8 +166,10 @@ class DA3AcceptanceTest(unittest.TestCase):
                 'initial': {'object': {'position_grid_m': [0., 0., 0.]}},
                 'steps': [
                     {'action': {'move': {'right': 0, 'forward': 0}, 'jump': False},
+                     'player': {'contacts': []},
                      'object': {'position_grid_m': [0., 0., 0.]}, 'contacts': []},
                     {'action': {'move': {'right': 1, 'forward': 0}, 'jump': False},
+                     'player': {'contacts': []},
                      'object': {'position_grid_m': [.2, 0., 0.]},
                      'contacts': [{'type': 'player_object_contact'},
                                   {'type': 'static_scene_contact'}]},
@@ -195,6 +197,8 @@ class DA3AcceptanceTest(unittest.TestCase):
             self.assertEqual(result['observations']['object_contact_displacement']['detail']['horizontal_displacement_m'], [.2])
             self.assertEqual(result['observations']['object_idle_stability']['status'], 'observed')
             self.assertEqual(result['observations']['blocked_static_object_contacts']['detail']['contact_steps'], 1)
+            self.assertEqual(result['observations']['static_obstruction_contact']['detail'],
+                             {'contact_steps': 0, 'source': 'multiview_object_replay_runtime_collision'})
             self.assertEqual(result['hashes']['multiview_object_frames_inputs']['replay_sha256'], fp.sha(object_run/'replay.json'))
             self.assertEqual(result['observations']['multiview_object_frame_count']['detail']['frame_count'], 2)
 

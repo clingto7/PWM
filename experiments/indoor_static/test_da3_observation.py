@@ -10,24 +10,30 @@ import da3_observation as stage
 
 
 class Prediction:
-    def __init__(self, count, width, height, metric=True, extrinsics=None):
+    def __init__(self, count, width, height, metric=True, extrinsics=None,
+                 conf=None, processed_images=None):
         self.depth = np.ones((count, height, width), dtype=np.float32) * 2
         self.intrinsics = np.repeat(np.eye(3)[None], count, axis=0)
         self.extrinsics = np.repeat(np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)[None], count, axis=0)
         if extrinsics is not None:
             self.extrinsics = extrinsics
+        self.conf = conf
+        self.processed_images = processed_images
         self.is_metric = metric
 
 
 class FakeProvider:
-    def __init__(self, metric=True, extrinsics=None):
+    def __init__(self, metric=True, extrinsics=None, conf=None, processed_images=None):
         self.metric = metric
         self.extrinsics = extrinsics
+        self.conf = conf
+        self.processed_images = processed_images
         self.names = None
 
     def __call__(self, frames, weights, device):
         self.names = [p.name for p in frames]
-        return Prediction(len(frames), 32, 32, self.metric, self.extrinsics), .01
+        return Prediction(len(frames), 32, 32, self.metric, self.extrinsics,
+                          self.conf, self.processed_images), .01
 
 
 class Da3ObservationContractTest(unittest.TestCase):
@@ -62,6 +68,41 @@ class Da3ObservationContractTest(unittest.TestCase):
         stage.run(self.source, output, self.weights, 'cpu', provider)
         self.assertEqual(provider.names, ['0.png'])
         self.assertEqual(stage.check(output)['input']['frames'][0]['file'], '0.png')
+        arrays = stage.check(output)['outputs']['prediction.npz']['arrays']
+        self.assertEqual(arrays['conf'], {'present': False})
+        self.assertEqual(arrays['processed_images'], {'present': False})
+
+    def test_confidence_and_aligned_processed_rgb_are_preserved(self):
+        self.make_input(2)
+        conf = np.full((2, 32, 32), .75, dtype=np.float32)
+        processed = np.zeros((2, 32, 32, 3), dtype=np.uint8)
+        processed[1, :, :, 0] = 127
+        output = self.root / 'out'
+        stage.run(self.source, output, self.weights, 'cpu',
+                  FakeProvider(conf=conf, processed_images=processed))
+        with np.load(output / 'prediction.npz', allow_pickle=False) as data:
+            np.testing.assert_array_equal(data['conf'], conf)
+            np.testing.assert_array_equal(data['processed_images'], processed)
+        summaries = stage.check(output)['outputs']['prediction.npz']['arrays']
+        self.assertEqual(summaries['conf'], {
+            'present': True, 'shape': [2, 32, 32], 'dtype': 'float32', 'finite': True})
+        self.assertEqual(summaries['processed_images'], {
+            'present': True, 'shape': [2, 32, 32, 3], 'dtype': 'uint8', 'finite': True})
+
+    def test_optional_da3_arrays_enforce_shape_finiteness_and_dtype(self):
+        self.make_input(1)
+        cases = [
+            (FakeProvider(conf=np.ones((1, 31, 32), dtype=np.float32)), 'confidence shape'),
+            (FakeProvider(conf=np.full((1, 32, 32), np.nan, dtype=np.float32)), 'confidence must'),
+            (FakeProvider(conf=np.ones((1, 32, 32), dtype=np.int32)), 'confidence must'),
+            (FakeProvider(processed_images=np.ones((1, 32, 31, 3), dtype=np.uint8)), 'processed_images shape'),
+            (FakeProvider(processed_images=np.full((1, 32, 32, 3), np.inf, dtype=np.float32)), 'processed_images must'),
+            (FakeProvider(processed_images=np.ones((1, 32, 32, 3), dtype=np.int16)), 'processed_images must'),
+        ]
+        for index, (provider, error) in enumerate(cases):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(ValueError, error):
+                    stage.run(self.source, self.root / f'bad-{index}', self.weights, 'cpu', provider)
 
     def test_multiframe_uses_manifest_order(self):
         self.make_input(3)

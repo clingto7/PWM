@@ -121,7 +121,34 @@ def _validate_prediction(prediction, frame_count: int):
             raise ValueError('DA3 4x4 extrinsics must have a homogeneous rigid-transform row')
     if getattr(prediction, 'is_metric', None) is not True:
         raise ValueError('DA3 prediction is not explicitly metric; refusing to invent scale')
-    return depth.astype(np.float32), intrinsics.astype(np.float64), extrinsics.astype(np.float64)
+    optional = {}
+    conf = getattr(prediction, 'conf', None)
+    if conf is not None:
+        conf = np.asarray(conf)
+        if conf.shape != depth.shape:
+            raise ValueError(f'DA3 confidence shape must match depth [N,H,W], got {conf.shape}')
+        if not np.issubdtype(conf.dtype, np.floating) or not np.isfinite(conf).all():
+            raise ValueError('DA3 confidence must have a finite floating-point dtype')
+        optional['conf'] = conf
+    processed_images = getattr(prediction, 'processed_images', None)
+    if processed_images is not None:
+        processed_images = np.asarray(processed_images)
+        if processed_images.shape != (*depth.shape, 3):
+            raise ValueError(f'DA3 processed_images shape must be [N,H,W,3] aligned with depth, got {processed_images.shape}')
+        valid_dtype = (processed_images.dtype == np.uint8 or
+                       np.issubdtype(processed_images.dtype, np.floating))
+        if not valid_dtype or not np.isfinite(processed_images).all():
+            raise ValueError('DA3 processed_images must have finite uint8 or floating-point RGB values')
+        optional['processed_images'] = processed_images
+    return depth.astype(np.float32), intrinsics.astype(np.float64), extrinsics.astype(np.float64), optional
+
+
+def _optional_summary(value):
+    import numpy as np
+    if value is None:
+        return {'present': False}
+    return {'present': True, 'shape': list(value.shape), 'dtype': str(value.dtype),
+            'finite': bool(np.isfinite(value).all())}
 
 
 def run(input_dir: Path, output_dir: Path, weights: Path, device: str, provider=None):
@@ -143,10 +170,11 @@ def run(input_dir: Path, output_dir: Path, weights: Path, device: str, provider=
         prediction, provider_seconds = (provider or _live_provider)([p for _, p, _ in frames], weights, device)
         inference_seconds = time.perf_counter() - inference_started
         phase = 'prediction_validation'
-        depth, intrinsics, extrinsics = _validate_prediction(prediction, len(frames))
+        depth, intrinsics, extrinsics, optional = _validate_prediction(prediction, len(frames))
         import numpy as np
         npz = output_dir / 'prediction.npz'
-        np.savez_compressed(npz, depth=depth, intrinsics=intrinsics, extrinsics=extrinsics)
+        arrays = {'depth': depth, 'intrinsics': intrinsics, 'extrinsics': extrinsics, **optional}
+        np.savez_compressed(npz, **arrays)
         (output_dir / 'inputs').mkdir()
         shutil.copy2(input_dir / 'manifest.json', output_dir / 'inputs/manifest.json')
         for name, path, _ in frames:
@@ -158,7 +186,9 @@ def run(input_dir: Path, output_dir: Path, weights: Path, device: str, provider=
                    'extrinsics': {'shape': list(extrinsics.shape), 'finite': bool(np.isfinite(extrinsics).all()),
                                   'rotation_orthonormal': True, 'rotation_right_handed': True,
                                   'homogeneous_row_valid': bool(extrinsics.shape[-2:] != (4, 4) or
-                                                               np.allclose(extrinsics[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-5))}}
+                                                               np.allclose(extrinsics[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-5))},
+                   'conf': _optional_summary(optional.get('conf')),
+                   'processed_images': _optional_summary(optional.get('processed_images'))}
         status = {'schema': SCHEMA, 'status': 'complete', 'metric': True,
                   'input': {'manifest_sha256': manifest_hash,
                             'source_dir': str(input_dir.resolve()),
@@ -222,19 +252,26 @@ def check(output_dir: Path):
     if sha256(npz) != record['outputs']['prediction.npz']['sha256']:
         raise ValueError('prediction NPZ hash mismatch')
     with np.load(npz, allow_pickle=False) as data:
-        if set(data.files) != {'depth', 'intrinsics', 'extrinsics'}:
+        if not {'depth', 'intrinsics', 'extrinsics'} <= set(data.files):
             raise ValueError('unexpected prediction arrays')
         class Pred: pass
         pred = Pred()
         pred.depth, pred.intrinsics, pred.extrinsics = data['depth'], data['intrinsics'], data['extrinsics']
+        pred.conf = data['conf'] if 'conf' in data.files else None
+        pred.processed_images = data['processed_images'] if 'processed_images' in data.files else None
         pred.is_metric = record.get('metric')
-        depth, intrinsics, extrinsics = _validate_prediction(pred, len(frames))
+        depth, intrinsics, extrinsics, optional = _validate_prediction(pred, len(frames))
         expected = {'depth': {'shape': list(depth.shape), 'finite': True, 'positive': True, 'units': 'meters'},
                     'intrinsics': {'shape': list(intrinsics.shape), 'finite': True, 'nonsingular': True},
                     'extrinsics': {'shape': list(extrinsics.shape), 'finite': True,
                                    'rotation_orthonormal': True, 'rotation_right_handed': True,
                                    'homogeneous_row_valid': bool(extrinsics.shape[-2:] != (4, 4) or
-                                                                np.allclose(extrinsics[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-5))}}
+                                                                np.allclose(extrinsics[:, 3], [0, 0, 0, 1], rtol=0, atol=1e-5))},
+                    'conf': _optional_summary(optional.get('conf')),
+                    'processed_images': _optional_summary(optional.get('processed_images'))}
+        expected_names = {'depth', 'intrinsics', 'extrinsics'} | set(optional)
+        if set(data.files) != expected_names:
+            raise ValueError('unexpected prediction arrays')
         if expected != record['outputs']['prediction.npz']['arrays']:
             raise ValueError('prediction shape or validity summary mismatch')
     if not record.get('metric'):

@@ -40,3 +40,33 @@ a traversal candidate: issue #33 is not complete until an automatically
 reconstructed doorway is crossed with reproducible RGB/player/contact
 correspondence and external evidence validates that crossing. Do not add
 hand-authored doorway geometry to make the route pass.
+
+## First-person survey video (issue #35)
+
+`video.py` accepts the #31 video observation package and a separate semantic
+action JSON using the same schema as the controller above. Video `tic` and
+`time_seconds` values establish observation chronology only; the manifest's
+Doom button actions are ignored for player replay. The same semantic action
+script can therefore be used with single-image, multi-image, and video
+reconstruction inputs.
+
+```sh
+python3 experiments/first_person/video.py run \
+  path/to/observations/video path/to/actions.json path/to/video-run
+python3 experiments/first_person/video.py check path/to/video-run
+```
+
+The adapter decodes the complete RGB stream from `rgb.mkv`, checks every
+decoded frame against the packaged PPM hashes, then automatically selects at
+most 12 frames: six evenly spaced temporal anchors and each anchor's immediate
+successor. This bounds registration work while retaining nearby RGB overlap
+evidence across the survey. It passes those decoded selected frames through
+the same #32 indoor scene inference. It then uses
+the #33 controller on the resulting `scene.json` and supplied semantic action
+script. `decoded_observations/` preserves the exact reconstruction inputs so
+the external checker can rerun RGB lineage. `source.json` binds timestamps,
+source video/frame hashes, selection policy, and action-script hash;
+`manifest.json` hashes all output artifacts. `check` re-decodes the source,
+reruns #32 and #33 checks, and verifies chronology, hashes, RGB lineage, and
+deterministic semantic replay. It does not consult the sibling Doom diagnostics
+or treat source-engine actions as replay commands.

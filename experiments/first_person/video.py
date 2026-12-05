@@ -277,11 +277,11 @@ def run(observations, actions_path, output):
                     'semantic_replay': 'semantic_replay/replay.json'},
         'chronology': 'video frame chronology is source evidence only; replay actions are independent'}
     (output / 'source.json').write_text(json.dumps(artifact, sort_keys=True, indent=2) + '\n')
+    (output / 'failure.json').unlink(missing_ok=True)
     files = {str(path.relative_to(output)): sha(path) for path in sorted(output.rglob('*'))
              if path.is_file() and path != output / 'manifest.json'}
     (output / 'manifest.json').write_text(json.dumps({'schema': SCHEMA, 'outputs_sha256': files},
                                                      sort_keys=True, indent=2) + '\n')
-    (output / 'failure.json').unlink(missing_ok=True)
     return artifact
 
 

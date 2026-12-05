@@ -90,6 +90,22 @@ def fit_similarity(source_xy, target_uv):
             'rms_m': rms, 'max_m': maximum, 'source_spread_doom': spread}
 
 
+def _capture_directory_for_source_route(route):
+    mapping = {'survey': 'multi', 'object_survey': 'object_multi'}
+    if route not in mapping:
+        raise ValueError(f'unsupported sparse multiview source route: {route}')
+    return mapping[route]
+
+
+def _calibration_quality(fit, cell_size_m):
+    if not isinstance(cell_size_m, (int, float)) or not math.isfinite(cell_size_m) or cell_size_m <= 0:
+        raise ValueError('invalid scene floor cell size for calibration quality')
+    rms_limit, max_limit = 2.0 * cell_size_m, 5.0 * cell_size_m
+    return {'quality_pass': fit['rms_m'] <= rms_limit and fit['max_m'] <= max_limit,
+            'rms_limit_m': rms_limit, 'max_limit_m': max_limit,
+            'criterion': 'RMS <= 2 floor cells and max <= 5 floor cells'}
+
+
 def _grid_points(scene, centers, metric_scale):
     from da3_first_person import DA3GridGeometry
     geom = DA3GridGeometry(scene)
@@ -104,11 +120,11 @@ def _metric_point(point, fit):
 
 def _status_for_point(point, geom):
     u, v = map(float, point)
-    i, j = math.floor(u / geom.cell), math.floor(v / geom.cell)
-    # Distinguish unknown/outside support from observed collision status.
-    if (i, j) not in geom.floor:
+    # A point is only observed when the complete player capsule footprint has
+    # measured support. Unknown boundary cells must not count as blocked.
+    if not geom.supported(u, v):
         return {'status': 'unobserved', 'supported': False, 'blocked': None}
-    return {'status': 'observed', 'supported': geom.supported(u, v),
+    return {'status': 'observed', 'supported': True,
             'blocked': geom.obstacle_contact(u, 0.0, v) is not None}
 
 
@@ -126,14 +142,16 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
         if source_manifest_path.resolve() != (source_dir / 'manifest.json').resolve():
             raise ValueError('source manifest path differs from checked observation lineage')
         source_manifest = _json(source_manifest_path)
-        if source_manifest != obs_manifest or source_manifest.get('route') != 'object_survey' or source_manifest.get('mode') != 'sparse-multiview':
-            raise ValueError('source must be the checked sparse object_survey manifest')
+        source_route = source_manifest.get('route')
+        capture_dir = _capture_directory_for_source_route(source_route)
+        if source_manifest != obs_manifest or source_manifest.get('mode') != 'sparse-multiview':
+            raise ValueError('source must be a checked sparse multiview manifest')
         if source_manifest.get('scene_version') != _json(capture_root / 'diagnostics' / 'engine.json').get('scene_sha256'):
             raise ValueError('source RGB scene version differs from Doom capture')
         if sr.get('observation_manifest_sha256') != _sha(source_manifest_path):
             raise ValueError('scene run source manifest hash mismatch')
 
-        capture_manifest_path = capture_root / 'observations' / 'object_multi' / 'manifest.json'
+        capture_manifest_path = capture_root / 'observations' / capture_dir / 'manifest.json'
         held_manifest_path = capture_root / 'observations' / 'held_out' / 'manifest.json'
         engine_path, wad_path = capture_root / 'diagnostics' / 'engine.json', capture_root / 'diagnostics' / 'indoor.wad'
         engine = _json(engine_path)
@@ -141,12 +159,12 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
             raise ValueError('capture WAD hash does not match engine diagnostics')
         capture_manifest = _json(capture_manifest_path)
         held_manifest = _json(held_manifest_path)
-        if capture_manifest.get('route') != 'object_survey' or held_manifest.get('route') != 'held_out':
+        if capture_manifest.get('route') != source_route or held_manifest.get('route') != 'held_out':
             raise ValueError('capture route manifest names are invalid')
         if source_manifest.get('scene_version') != engine['scene_sha256'] or held_manifest.get('scene_version') != engine['scene_sha256']:
             raise ValueError('RGB manifest scene version mismatch')
         source_rows = _frames(source_manifest, source_manifest_path.parent, 'source')
-        capture_rows = _frames(capture_manifest, capture_manifest_path.parent, 'capture object_survey')
+        capture_rows = _frames(capture_manifest, capture_manifest_path.parent, f'capture {source_route}')
         held_rows = _frames(held_manifest, held_manifest_path.parent, 'held-out')
         for tic, row in source_rows.items():
             full = capture_rows.get(tic)
@@ -163,11 +181,11 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
                     raise ValueError(f'engine route {name} has malformed or duplicate tics')
                 result[row['tic']] = row
             return result
-        survey, held = route_map('object_survey'), route_map('held_out')
+        survey, held = route_map(source_route), route_map('held_out')
         if set(held_rows) != set(held):
             raise ValueError('held-out RGB manifest does not cover the complete engine route')
         if not set(source_rows) <= set(survey):
-            raise ValueError('source RGB tics do not align with object_survey engine route')
+            raise ValueError(f'source RGB tics do not align with {source_route} engine route')
         for tic, row in held_rows.items():
             if not isinstance(held[tic].get('depth_sha256'), str):
                 raise ValueError('held-out engine route is missing depth evidence')
@@ -189,6 +207,9 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
                        'tics': frame_tics, 'rms_m': fit['rms_m'], 'max_m': fit['max_m'],
                        'source_spread_doom': fit['source_spread_doom'],
                        'scale_m_per_doom_unit': fit['scale']}
+        calibration.update(_calibration_quality(fit, geom.cell))
+        if not calibration['quality_pass']:
+            raise ValueError('source-only calibration residual exceeds scene-cell quality limits')
         route_points = [_metric_point([held[t]['camera_x'], held[t]['camera_y']], fit) for t in sorted(held)]
         route_status = [_status_for_point(p, geom) for p in route_points]
         metrics['heldout_supported_fraction'] = sum(s['supported'] for s in route_status) / len(route_status)

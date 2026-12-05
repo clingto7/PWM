@@ -172,18 +172,23 @@ no checked transform binds #31 Doom held-out coordinates to the DA3 grid.
 
 ## Standalone DA3 Doom held-out geometry diagnostic
 
-`da3_heldout.py` evaluates a checked DA3 multiview scene against the Doom
-`object_survey` source route and the independent `held_out` route. It rechecks
+`da3_heldout.py` evaluates a checked DA3 multiview scene against either the
+Doom `survey` or `object_survey` source route and the independent `held_out`
+route. It rechecks
 the scene and observation runs, authenticates the source RGB manifest and
 frames, checks selected source tic/file/hash records against the full
-`observations/object_multi` capture manifest, and verifies the held-out RGB
+matching `observations/multi` or `observations/object_multi` capture manifest,
+and verifies the held-out RGB
 manifest against the full engine route and the capture WAD hash. Engine state
 and private doorway/column coordinates are opened only by this evaluation
 command; they are never inputs to DA3 inference or scene construction.
 
 The evaluator derives DA3 camera centers from prediction extrinsics, maps them
 through the scene floor plane and basis, then fits a proper 2D similarity from
-source `object_survey` camera XY only. The fixed transform is applied to
+selected source route camera XY only. Calibration is considered sound only
+when RMS residual is at most two DA3 floor cells and maximum residual is at
+most five floor cells; otherwise evaluation is invalid and held-out geometry
+metrics are omitted. The fixed transform is applied to
 held-out route samples and private landmarks. It reports calibration RMS,
 maximum residual, spread and scale, supported and observed route fractions,
 doorway coverage/passability, and column trusted-extent/obstacle status.

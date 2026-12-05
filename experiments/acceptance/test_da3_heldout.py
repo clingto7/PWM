@@ -5,7 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
-from da3_heldout import _frames, fit_similarity
+from da3_heldout import (_calibration_quality, _capture_directory_for_source_route,
+                        _frames, _status_for_point, fit_similarity)
 
 
 class DA3HeldoutGeometryTests(unittest.TestCase):
@@ -41,6 +42,35 @@ class DA3HeldoutGeometryTests(unittest.TestCase):
             image.write_bytes(b'P6\n1 1\n255\nxyz')
             with self.assertRaisesRegex(ValueError, 'hash mismatch'):
                 _frames({'frames': [row]}, base, 'test')
+
+    def test_source_routes_map_to_their_capture_manifests(self):
+        self.assertEqual(_capture_directory_for_source_route('survey'), 'multi')
+        self.assertEqual(_capture_directory_for_source_route('object_survey'), 'object_multi')
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            _capture_directory_for_source_route('held_out')
+
+    def test_insufficient_capsule_support_is_unobserved(self):
+        class BoundaryGeometry:
+            cell = 0.1
+
+            @staticmethod
+            def supported(u, v):
+                return False
+
+            @staticmethod
+            def obstacle_contact(*args):
+                raise AssertionError('collision must not be queried outside measured support')
+
+        result = _status_for_point([0.05, 0.05], BoundaryGeometry())
+        self.assertEqual(result, {'status': 'unobserved', 'supported': False, 'blocked': None})
+
+    def test_calibration_quality_is_bounded_by_scene_cell_size(self):
+        good = _calibration_quality({'rms_m': 0.19, 'max_m': 0.49}, 0.1)
+        poor = _calibration_quality({'rms_m': 0.21, 'max_m': 0.49}, 0.1)
+        self.assertTrue(good['quality_pass'])
+        self.assertEqual(good['rms_limit_m'], 0.2)
+        self.assertEqual(good['max_limit_m'], 0.5)
+        self.assertFalse(poor['quality_pass'])
 
 
 if __name__ == '__main__':

@@ -43,6 +43,85 @@ def read_jsonl(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def check_multiview_object_events(root, scene_path, actions_path, actions_doc, events, binding):
+    """Re-authenticate and replay the incremental multiview object feed."""
+    root, scene_path, actions_path = map(lambda value: Path(value).resolve(),
+                                         (root, scene_path, actions_path))
+    experiments = str(Path(__file__).resolve().parents[1])
+    if experiments not in sys.path:
+        sys.path.insert(0, experiments)
+    for package in ('indoor_static', 'indoor_objects'):
+        package_path = str(Path(experiments) / package)
+        if package_path not in sys.path:
+            sys.path.insert(0, package_path)
+    from indoor_static import (da3_multiview_object_replay as replay_mod,
+                               da3_multiview_object_proxy_renderer as renderer_mod)
+
+    replay_run = Path(binding.get('replay_run_path', '')).resolve()
+    verified_scene, verified_run, scene_doc, runtime_scene, replay_record = renderer_mod._verified(
+        scene_path, replay_run)
+    if verified_scene != scene_path or verified_run != replay_run:
+        raise ValueError('multiview object replay is bound to a different scene or replay run')
+    replay_path = replay_run / 'replay.json'
+    proxy_path = Path(replay_record['proxy_path']).resolve()
+    actions_hash, scene_hash = digest(actions_path), digest(scene_path)
+    expected_binding = {
+        'mode': 'da3-multiview-object-session-v1',
+        'scene_path': str(scene_path), 'scene_sha256': scene_hash,
+        'actions_path': str(actions_path), 'actions_sha256': actions_hash,
+        'replay_run_path': str(replay_run), 'replay_sha256': digest(replay_path),
+        'proxy_path': str(proxy_path), 'proxy_sha256': digest(proxy_path),
+    }
+    for field in ('scene_builder_run_path', 'scene_builder_run_sha256',
+                  'scene_dir_path', 'scene_run_sha256', 'da3_run_path', 'da3_run_sha256',
+                  'association_run_path', 'association_sha256', 'proposal_run_path',
+                  'proposal_manifest_sha256', 'rgb_source_path', 'rgb_manifest_sha256'):
+        expected_binding[field] = replay_record[field]
+    if any(binding.get(key) != value for key, value in expected_binding.items()):
+        raise ValueError('multiview object scene/proxy/action lineage differs from online ledger')
+    if replay_record.get('actions_path') != str(actions_path) or replay_record.get('actions_sha256') != actions_hash:
+        raise ValueError('multiview object replay action binding differs from checker inputs')
+
+    proxy_artifact = json.loads(proxy_path.read_text())
+    expected_steps = replay_mod.replay(scene_doc, proxy_artifact['proxy'],
+                                       proxy_artifact, actions_doc)['steps']
+    if len(expected_steps) != len(events) or len(events) != len(actions_doc['actions']):
+        raise ValueError('multiview object replay frame count differs from online events')
+    camera = scene_doc.get('camera', {})
+    renderer = renderer_mod.ObjectGridRenderer(runtime_scene,
+        (camera.get('image_width', 160), camera.get('image_height', 120)))
+    from PIL import Image
+    import numpy as np
+
+    elapsed = 0.0
+    for index, (event, action, expected) in enumerate(zip(events, actions_doc['actions'], expected_steps)):
+        if (event.get('index') != index or event.get('action') != action
+                or event.get('dt_s') != float(action['dt_s'])):
+            raise ValueError(f'multiview object action {index} is missing, reordered, or mismatched')
+        if any(event.get(key) != expected[key] for key in ('player', 'object', 'contacts')):
+            raise ValueError(f'multiview object/player/contact replay differs at step {index}')
+        elapsed += float(action['dt_s'])
+        if event.get('frame_time_s') != round(elapsed, 9):
+            raise ValueError(f'multiview object frame timing differs at step {index}')
+        if index and event.get('action_received_wall_s', -1) < events[index - 1].get('action_received_wall_s', -1):
+            raise ValueError('multiview object event timing is out of order')
+        timing_keys = ('action_received_wall_s', 'player_object_wall_s',
+                       'proxy_render_wall_s', 'proxy_save_wall_s', 'frame_wall_s')
+        if any(not nonnegative_time(event.get(key)) for key in timing_keys):
+            raise ValueError(f'multiview object step {index} is missing nonnegative timing measurements')
+        proxy_rel = Path(event.get('proxy_png', ''))
+        if proxy_rel.is_absolute() or '..' in proxy_rel.parts:
+            raise ValueError('unsafe proxy path in multiview object step ledger')
+        proxy = root / proxy_rel
+        with Image.open(proxy) as saved:
+            actual = np.asarray(saved.convert('RGB'))
+        expected_image = np.asarray(renderer.render_object(expected['player'], expected['object']).convert('RGB'))
+        if not np.array_equal(actual, expected_image):
+            raise ValueError(f'multiview object proxy pixels differ at step {index}')
+        if digest(proxy) != event.get('proxy_sha256'):
+            raise ValueError(f'proxy PNG hash differs at step {index}')
+
+
 def check(root, scene_path, actions_path):
     root = Path(root).resolve()
     scene_path, actions_path = Path(scene_path).resolve(), Path(actions_path).resolve()
@@ -102,34 +181,40 @@ def check(root, scene_path, actions_path):
     if grid_binding is not None and object_binding is not None:
         raise ValueError('online run cannot mix DA3 observed-grid and #36 object bindings')
     if grid_binding is not None:
-        experiments = str(Path(__file__).resolve().parents[1])
-        if experiments not in sys.path:
-            sys.path.insert(0, experiments)
-        from indoor_static import da3_first_person, da3_scene_builder, da3_proxy_renderer
-        scene_run = Path(grid_binding.get('scene_run_path', '')).resolve()
-        scene_run_record = da3_scene_builder.check(scene_run)
-        scene_record_path = scene_run / 'run.json'
-        scene_record = json.loads(scene_record_path.read_text())
-        observation_record_path = Path(scene_record['observation_dir']).resolve() / 'run.json'
-        scene_doc = input_scene_doc
-        if (scene_path != (scene_run / 'scene.json').resolve()
-                or grid_binding.get('scene_path') != str(scene_path)
-                or grid_binding.get('scene_sha256') != digest(scene_path)
-                or grid_binding.get('scene_run_sha256') != digest(scene_record_path)
-                or grid_binding.get('observation_run_path') != str(observation_record_path)
-                or grid_binding.get('observation_run_sha256') != scene_record.get('observation_run_sha256')
-                or grid_binding.get('observation_manifest_sha256') != scene_record.get('observation_manifest_sha256')
-                or grid_binding.get('actions_path') != str(actions_path)
-                or grid_binding.get('actions_sha256') != digest(actions_path)
-                or grid_binding.get('physics') != 'da3-observed-grid-capsule-v1'):
-            raise ValueError('DA3 observed-grid scene/observation/action lineage differs from online ledger')
-        if not scene_run_record or not observation_record_path.is_file():
-            raise ValueError('DA3 scene or observation lineage is incomplete')
-        grid_module = da3_first_person
-        grid_replay = da3_first_person.replay(scene_doc, actions_doc)
-        camera = scene_doc.get('camera', {})
-        grid_renderer = da3_proxy_renderer.GridRenderer(scene_doc,
-            (camera.get('image_width', 160), camera.get('image_height', 120)))
+        if grid_binding.get('mode') == 'da3-multiview-object-session-v1':
+            check_multiview_object_events(root, scene_path, actions_path, actions_doc,
+                                          events, grid_binding)
+        elif 'mode' in grid_binding:
+            raise ValueError('unsupported observed-grid online mode')
+        else:
+            experiments = str(Path(__file__).resolve().parents[1])
+            if experiments not in sys.path:
+                sys.path.insert(0, experiments)
+            from indoor_static import da3_first_person, da3_scene_builder, da3_proxy_renderer
+            scene_run = Path(grid_binding.get('scene_run_path', '')).resolve()
+            scene_run_record = da3_scene_builder.check(scene_run)
+            scene_record_path = scene_run / 'run.json'
+            scene_record = json.loads(scene_record_path.read_text())
+            observation_record_path = Path(scene_record['observation_dir']).resolve() / 'run.json'
+            scene_doc = input_scene_doc
+            if (scene_path != (scene_run / 'scene.json').resolve()
+                    or grid_binding.get('scene_path') != str(scene_path)
+                    or grid_binding.get('scene_sha256') != digest(scene_path)
+                    or grid_binding.get('scene_run_sha256') != digest(scene_record_path)
+                    or grid_binding.get('observation_run_path') != str(observation_record_path)
+                    or grid_binding.get('observation_run_sha256') != scene_record.get('observation_run_sha256')
+                    or grid_binding.get('observation_manifest_sha256') != scene_record.get('observation_manifest_sha256')
+                    or grid_binding.get('actions_path') != str(actions_path)
+                    or grid_binding.get('actions_sha256') != digest(actions_path)
+                    or grid_binding.get('physics') != 'da3-observed-grid-capsule-v1'):
+                raise ValueError('DA3 observed-grid scene/observation/action lineage differs from online ledger')
+            if not scene_run_record or not observation_record_path.is_file():
+                raise ValueError('DA3 scene or observation lineage is incomplete')
+            grid_module = da3_first_person
+            grid_replay = da3_first_person.replay(scene_doc, actions_doc)
+            camera = scene_doc.get('camera', {})
+            grid_renderer = da3_proxy_renderer.GridRenderer(scene_doc,
+                (camera.get('image_width', 160), camera.get('image_height', 120)))
     expected_actions = actions
     for index, (event, action) in enumerate(zip(events, expected_actions)):
         if event.get('index') != index or event.get('action') != action or event.get('dt_s') != float(action['dt_s']):
@@ -154,8 +239,12 @@ def check(root, scene_path, actions_path):
                     raise ValueError(f'object proxy pixels differ at step {index}')
         if index and event.get('action_received_wall_s', -1) < events[index - 1].get('action_received_wall_s', -1):
             raise ValueError('step event timing is out of order')
-        if any(not nonnegative_time(event.get(key))
-               for key in ('action_received_wall_s', 'physics_wall_s', 'proxy_render_wall_s', 'proxy_save_wall_s')):
+        step_timing = ('action_received_wall_s', 'proxy_render_wall_s', 'proxy_save_wall_s')
+        if grid_binding is not None and grid_binding.get('mode') == 'da3-multiview-object-session-v1':
+            step_timing += ('player_object_wall_s', 'frame_wall_s')
+        else:
+            step_timing += ('physics_wall_s',)
+        if any(not nonnegative_time(event.get(key)) for key in step_timing):
             raise ValueError(f'step {index} is missing nonnegative online timing measurements')
         if grid_replay is not None:
             expected = grid_replay['steps'][index]

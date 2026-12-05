@@ -105,6 +105,11 @@ all routes and stages to be complete, and binds the report to the manifest
 hash. It separately confirms that each route's source manifest and every RGB
 frame still match the recorded hashes. A per-route path assembled from
 independent or manually edited runs cannot satisfy this gate.
+Configured pipeline, controller, object, V2V, and action paths in the
+preflight matrix must resolve to the exact same-run stage outputs and hashed
+action inputs. The recorded `code_revision` is checked by matching every
+runner source hash against that Git revision, so later commits do not break
+valid evidence when the relevant source remains unchanged.
 
 The gate derives unattended status from the exact route stage sequence,
 successful stage checkers, and saved output hashes. It requires valid before

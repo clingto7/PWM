@@ -414,6 +414,8 @@ def evaluate(config_path):
     resources = _resource_evidence(e2e.get('manifest')) if e2e_runs else False
     checks.update({
         'verified_unattended_rgb_e2e_manifest': e2e_runs,
+        'preflight_matrix_bound_to_e2e_run': e2e_runs and _matrix_matches_e2e(
+            config.get('inputs', {}), base, e2e.get('manifest')),
         'source_rgb_provenance_all_routes': e2e_runs and _e2e_rgb_provenance(e2e.get('manifest')),
         'stage_revision_and_model_evidence': e2e_runs and _stage_model_evidence(e2e.get('manifest')),
         'resource_telemetry': resources,
@@ -459,6 +461,39 @@ def _verified_e2e(manifest_path):
         return {'valid': False, 'errors': [f'run_e2e verification failed: {type(exc).__name__}: {exc}']}
 
 
+def _matrix_matches_e2e(input_matrix, base, manifest):
+    """Bind every preflight route path to its stage and action input in E2E."""
+    if not isinstance(input_matrix, dict) or not isinstance(manifest, dict):
+        return False
+    routes = manifest.get('routes', {})
+    input_hashes = manifest.get('input_hashes', {})
+    if set(routes) != set(INPUTS):
+        return False
+    for name in INPUTS:
+        entry = input_matrix.get(name)
+        route = routes.get(name)
+        if not isinstance(entry, dict) or not isinstance(route, dict):
+            return False
+        stages = {stage.get('name'): stage for stage in route.get('stages', [])
+                  if isinstance(stage, dict)}
+        expected_paths = {'pipeline': stages.get('pipeline', {}).get('output'),
+                          'object': stages.get('object', {}).get('output'),
+                          'v2v': stages.get('edenlive', {}).get('output')}
+        if name == 'multi':
+            expected_paths['controller'] = stages.get('controller', {}).get('output')
+        for key, expected in expected_paths.items():
+            configured = resolve(base, entry.get(key))
+            if not configured or not isinstance(expected, str) or configured.resolve() != Path(expected).resolve():
+                return False
+        action_input = input_hashes.get(f'{name}.actions')
+        configured_actions = resolve(base, entry.get('actions'))
+        if (not configured_actions or not isinstance(action_input, dict) or
+                not isinstance(action_input.get('path'), str) or
+                configured_actions.resolve() != Path(action_input['path']).resolve()):
+            return False
+    return True
+
+
 def _e2e_rgb_provenance(manifest):
     if not isinstance(manifest, dict):
         return False
@@ -492,7 +527,7 @@ def _stage_model_evidence(manifest):
             any(character not in '0123456789abcdef' for character in revision.lower())):
         return False
     source_hashes = manifest.get('source_hashes')
-    if not isinstance(source_hashes, dict) or not source_hashes:
+    if not isinstance(source_hashes, dict) or not source_hashes or not _revision_source_hashes_match(revision, source_hashes):
         return False
     for route in manifest.get('routes', {}).values():
         for stage in route.get('stages', []):
@@ -520,6 +555,24 @@ def _stage_model_evidence(manifest):
                             ledger.get('model_result') and ledger.get('model_timeline') is not None):
                         return False
     return True
+
+
+def _revision_source_hashes_match(revision, source_hashes):
+    """Verify recorded source digests against the exact runner Git revision."""
+    try:
+        for relative, expected in source_hashes.items():
+            path = Path(relative)
+            if (path.is_absolute() or '..' in path.parts or not path.parts or
+                    not isinstance(expected, str)):
+                return False
+            content = subprocess.check_output(
+                ['git', '-C', str(ROOT), 'show', f'{revision}:{path.as_posix()}'],
+                stderr=subprocess.DEVNULL)
+            if hashlib.sha256(content).hexdigest() != expected:
+                return False
+        return True
+    except (OSError, subprocess.CalledProcessError):
+        return False
 
 
 def _resource_evidence(manifest):

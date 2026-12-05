@@ -4,6 +4,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+import subprocess
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,8 @@ class PreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             input_hashes = {}
+            preflight_matrix = {}
+            route_actions = {}
             for name in harness.INPUTS:
                 obs = root / name
                 frame = write(obs / 'frame.rgb', {'fixture': name})
@@ -32,11 +35,14 @@ class PreflightTests(unittest.TestCase):
                     'frames': [{'file': 'frame.rgb', 'sha256': harness.sha(frame)}]})
                 input_hashes[f'{name}.observation:manifest.json'] = {
                     'path': str(manifest), 'sha256': harness.sha(manifest)}
+                actions = write(root / f'{name}.actions.json', {'actions': []})
+                route_actions[name] = actions
+                input_hashes[f'{name}.actions'] = {'path': str(actions), 'sha256': harness.sha(actions)}
             config_path = write(root / 'run-config.json', {'schema': 'pwm.e2e-run.v1',
                 'runtime_python': 'python', 'edenlive_python': 'python',
                 'sam2_weights': str(root), 'edenlive_config': str(root / 'eden.yaml'),
                 'prompt_file': str(root / 'prompt'),
-                'routes': {name: {'observations': str(root / name), 'actions': str(root / (name + '.json'))}
+                'routes': {name: {'observations': str(root / name), 'actions': str(route_actions[name])}
                            for name in harness.INPUTS}})
             input_hashes['config'] = {'path': str(config_path)}
             snapshots = []
@@ -74,14 +80,30 @@ class PreflightTests(unittest.TestCase):
                         stage['resource_snapshots'] = {'before': ids[0], 'after': ids[1]}
                     stages.append(stage)
                 routes[route_name] = {'status': 'complete', 'stages': stages}
-            manifest = {'schema': 'pwm.e2e-run.v1', 'code_revision': 'a' * 40,
-                'input_hashes': input_hashes, 'source_hashes': {'source.py': 'hash'},
+                preflight_matrix[route_name] = {'pipeline': str(root / route_name / 'pipeline'),
+                    'object': str(root / route_name / 'object'),
+                    'v2v': str(root / route_name / 'edenlive'), 'actions': str(route_actions[route_name])}
+                if route_name == 'multi':
+                    preflight_matrix[route_name]['controller'] = str(root / route_name / 'controller')
+            revision = subprocess.check_output(['git', '-C', str(harness.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+            source_file = 'experiments/acceptance/run_e2e.py'
+            source_bytes = subprocess.check_output(['git', '-C', str(harness.ROOT), 'show', f'{revision}:{source_file}'])
+            manifest = {'schema': 'pwm.e2e-run.v1', 'code_revision': revision,
+                'input_hashes': input_hashes, 'source_hashes': {source_file: harness.hashlib.sha256(source_bytes).hexdigest()},
                 'routes': routes, 'resource_evidence': {'assigned_directory': '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777', 'snapshots': snapshots}}
             self.assertTrue(harness._e2e_rgb_provenance(manifest))
+            self.assertTrue(harness._matrix_matches_e2e(preflight_matrix, root, manifest))
+            swapped = dict(preflight_matrix)
+            swapped['single'] = dict(preflight_matrix['single'], pipeline=preflight_matrix['multi']['pipeline'])
+            self.assertFalse(harness._matrix_matches_e2e(swapped, root, manifest))
+            action_mismatch = dict(preflight_matrix)
+            action_mismatch['video'] = dict(preflight_matrix['video'], actions=str(route_actions['single']))
+            self.assertFalse(harness._matrix_matches_e2e(action_mismatch, root, manifest))
             with patch.object(harness, '_stage_argv_matches', return_value=True):
                 self.assertTrue(harness._unattended_stage_contract(manifest))
             self.assertTrue(harness._resource_evidence(manifest))
             self.assertTrue(harness._stage_model_evidence(manifest))
+            self.assertFalse(harness._revision_source_hashes_match(revision, {source_file: '0' * 64}))
             self.assertIn('Doom held-out geometry', harness._limitation(True))
             self.assertIn('incomplete', harness._limitation(False))
             duplicate_ids = json.loads(json.dumps(manifest))

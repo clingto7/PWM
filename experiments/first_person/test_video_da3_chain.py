@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -126,6 +127,16 @@ class VideoDa3ChainTest(unittest.TestCase):
         ppm.write_bytes(payload)
         self.assertFalse(adapter.check(complete)["checks"]["output_hashes"])
         self.assertFalse(adapter.check(complete)["checks"]["selected_decoded_rgb"])
+
+    def test_final_video_adapter_check_failure_cannot_be_complete(self):
+        output = self.root / "failed-adapter-check"
+        with patch.object(adapter, "check", return_value={"passed": False,
+                                                          "checks": {"source_video_package": False}}):
+            result = adapter.run(self.observations, self.actions, self.weights, output,
+                                 "cpu", observation_provider=Provider())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failure"]["stage"], "adapter_check")
+        self.assertFalse(adapter.check(output)["passed"])
 
     def test_source_video_change_invalidates_end_to_end_lineage(self):
         output = self.root / "changed-source"

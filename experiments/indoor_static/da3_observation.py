@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import shutil
 import time
@@ -203,7 +204,7 @@ def run(input_dir: Path, output_dir: Path, weights: Path, device: str, provider=
                   'parameters': {'process_res': 504, 'infer_gs': False, 'frame_order': 'manifest',
                                  'max_frames': MAX_FRAMES},
                   'runtime': {'python': __import__('platform').python_version(),
-                              'torch': __import__('torch').__version__},
+                              'torch': importlib.metadata.version('torch')},
                   'timing_s': {'inference': inference_seconds, 'provider_reported': provider_seconds,
                                'total': time.perf_counter() - started},
                   'outputs': {'prediction.npz': {'sha256': sha256(npz), 'arrays': summary}}}

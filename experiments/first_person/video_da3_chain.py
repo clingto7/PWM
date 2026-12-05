@@ -106,7 +106,7 @@ def _tree_hashes(root: Path) -> dict[str, str]:
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise ValueError(f"adapter output cannot contain symlinks: {path.relative_to(root)}")
-        if path.is_file() and path.name != "manifest.json":
+        if path.is_file() and path != root / "manifest.json":
             hashes[path.relative_to(root).as_posix()] = _sha(path)
     return hashes
 
@@ -176,6 +176,15 @@ def run(observations: Path, actions_path: Path, weights: Path, output: Path,
                 "outputs_sha256": _tree_hashes(output),
                 "output_directories": _tree_directories(output)}
     (output / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+    if result.get("status") == "complete":
+        report = check(output)
+        if not report["passed"]:
+            lineage["status"] = "failed"
+            lineage["failure"] = {"stage": "adapter_check", "checks": report["checks"]}
+            (output / "lineage.json").write_text(json.dumps(lineage, sort_keys=True, indent=2) + "\n")
+            manifest["status"] = "failed"
+            manifest["outputs_sha256"] = _tree_hashes(output)
+            (output / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
     return lineage
 
 
@@ -187,7 +196,9 @@ def check(output: Path) -> dict:
     try:
         manifest = json.loads((output / "manifest.json").read_text())
         lineage = json.loads((output / "lineage.json").read_text())
-        checks["adapter_schema"] = (manifest.get("schema") == ADAPTER_SCHEMA == lineage.get("schema"))
+        checks["adapter_schema"] = (manifest.get("schema") == ADAPTER_SCHEMA == lineage.get("schema")
+            and manifest.get("status") == lineage.get("status") == "complete"
+            and lineage.get("chain", {}).get("status") == "complete")
         checks["output_hashes"] = (manifest.get("outputs_sha256") == _tree_hashes(output)
             and manifest.get("output_directories") == _tree_directories(output))
         video = _load("pwm_video_check", VIDEO)

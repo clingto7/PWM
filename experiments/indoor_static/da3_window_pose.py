@@ -157,7 +157,9 @@ def verify_window_lineage(rgb_dir: Path, rgb_manifest: dict, indices: list[int],
     for local, source_index in enumerate(indices):
         entry = rgb_manifest['frames'][local]
         if (entry.get('source_rgb_sha256') != source_frames[source_index]['rgb_sha256']
-                or entry.get('tic') != source_frames[source_index]['tic']):
+                or entry.get('tic') != source_frames[source_index]['tic']
+                or entry.get('source_file') != source_frames[source_index]['file']
+                or entry.get('time_seconds') != source_frames[source_index]['time_seconds']):
             raise ValueError('window source frame lineage mismatch')
         ppm = Path(rgb_dir) / entry['file']
         if (sha256(ppm) != entry['sha256']
@@ -248,6 +250,14 @@ def _write_inventory(root: Path, record: dict):
     (root / 'manifest.json').write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
 
 
+def _validate_selection_record(selection: dict, selected: list[int], windows: list[list[int]]) -> None:
+    expected = {'policy': 'chronological_stride_plus_final', 'stride': STRIDE,
+                'selected_indices': selected, 'windows': windows,
+                'max_frames': WINDOW_MAX, 'overlap': WINDOW_OVERLAP}
+    if selection != expected:
+        raise ValueError('source selection/window policy mismatch')
+
+
 def check(output: Path):
     output = Path(output).resolve()
     record = json.loads((output / 'manifest.json').read_text())
@@ -263,8 +273,15 @@ def check(output: Path):
         raise ValueError('source lineage mismatch')
     selected = select_indices(len(frames))
     windows = plan_windows(selected)
-    if selected != record['selection']['selected_indices'] or windows != record['selection']['windows']:
-        raise ValueError('source selection/window lineage mismatch')
+    _validate_selection_record(record.get('selection', {}), selected, windows)
+    model = record.get('model', {})
+    weights_path = Path(model.get('weights_path', ''))
+    if (model.get('device') not in ('cpu', 'cuda') or not weights_path.is_dir()
+            or not (weights_path / 'model.safetensors').is_file()
+            or sha256(weights_path / 'model.safetensors') != model.get('weight_sha256')):
+        raise ValueError('recorded model weights or device mismatch')
+    if len(record.get('windows', [])) != len(windows):
+        raise ValueError('window record count mismatch')
     recomputed = []
     for wi, indices in enumerate(windows):
         folder = output / 'windows' / f'{wi:03d}'
@@ -274,6 +291,11 @@ def check(output: Path):
             raise ValueError(f'window {wi} RGB lineage mismatch')
         verify_window_lineage(rgb, rgb_manifest, indices, frames, images)
         result = da3_observation.check(folder / 'observation')
+        observation_model = result.get('model', {})
+        if (observation_model.get('weights_path') != str(weights_path)
+                or observation_model.get('weight_sha256') != model.get('weight_sha256')
+                or observation_model.get('device') != model.get('device')):
+            raise ValueError(f'window {wi} model metadata mismatch')
         if sha256(rgb / 'manifest.json') != record['windows'][wi]['rgb_manifest_sha256']:
             raise ValueError(f'window {wi} manifest hash mismatch')
         if (sha256(folder / 'observation/run.json') != record['windows'][wi]['observation_run_sha256']
@@ -283,6 +305,8 @@ def check(output: Path):
             support = fit_floor_support(data['depth'], data['intrinsics'], data['extrinsics'])
             coords = _floor_xy(data['extrinsics'], support)
         saved = record['windows'][wi]
+        if saved.get('index') != wi or saved.get('selected_source_indices') != indices:
+            raise ValueError(f'window {wi} record lineage mismatch')
         if saved['observation_status'] != result['status'] or not np.allclose(coords, saved['camera_centers_floor_xy_m'], atol=1e-8, rtol=0):
             raise ValueError(f'window {wi} calibration/camera centers mismatch')
         calibration = saved['calibration']
@@ -305,6 +329,8 @@ def check(output: Path):
     if len(record['alignments']) != len(alignments):
         raise ValueError('alignment count mismatch')
     for saved, fit in zip(record['alignments'], alignments):
+        if set(saved) != set(fit):
+            raise ValueError('alignment metadata keys mismatch')
         for key in fit:
             a, b = saved.get(key), fit[key]
             if isinstance(b, (float, int)):

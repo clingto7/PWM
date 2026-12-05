@@ -18,6 +18,13 @@ ROUTES = {
     "survey": [(4, 35), (0, 25), (5, 35), (0, 90), (6, 8), (4, 28), (0, 35), (5, 45)],
     "held_out": [(4, 34), (0, 24), (5, 34), (0, 85), (4, 20), (0, 25), (6, 8)],
 }
+# Development observation route: approach the independent prop, then vary
+# position and view while keeping the original held-out route untouched.
+ROUTES["object_survey"] = ROUTES["survey"][:6] + [
+    (0, 20), (1, 18), (2, 8), (3, 16), (2, 8), (4, 5), (5, 10), (4, 5),
+]
+OBJECT_SURVEY_START = 210
+OBJECT_MULTIVIEW_COUNT = 12
 # Keep neighboring views at three survey waypoints for RGB-only overlap
 # estimation, plus wider views that show the route across both rooms.
 MULTI_SURVEY_WAYPOINTS = [0, 10, 100, 125, 126, 225, 226]
@@ -155,7 +162,19 @@ def capture(root):
                     'depth_sha256': digest(state.depth_buffer.tobytes()),
                     'objects': [{'name': o.name, 'x': o.position_x, 'y': o.position_y} for o in state.objects],
                 })
-            selections = {'single': [SINGLE_SURVEY_WAYPOINT], 'multi': [*MULTI_SURVEY_WAYPOINTS, len(observations)-1], 'video': list(range(VIDEO_SURVEY_START, len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
+            if route_name == 'survey':
+                selections = {'single': [SINGLE_SURVEY_WAYPOINT],
+                              'multi': [*MULTI_SURVEY_WAYPOINTS, len(observations)-1],
+                              'video': list(range(VIDEO_SURVEY_START, len(observations)))}
+            elif route_name == 'object_survey':
+                last = len(observations) - 1
+                selections = {
+                    'object_multi': [OBJECT_SURVEY_START + round(i * (last-OBJECT_SURVEY_START) /
+                                    (OBJECT_MULTIVIEW_COUNT-1)) for i in range(OBJECT_MULTIVIEW_COUNT)],
+                    'object_video': list(range(OBJECT_SURVEY_START, len(observations))),
+                }
+            else:
+                selections = {'held_out': list(range(len(observations)))}
             for name, indices in selections.items():
                 folder = root / 'observations' / name
                 folder.mkdir(parents=True, exist_ok=True)
@@ -169,10 +188,11 @@ def capture(root):
                 write_json(folder / 'manifest.json', {
                     'schema': 'pwm.rgb-observation.v1', 'scene_version': digest(map_data),
                     'route': route_name, 'seed': SEED, 'camera': {'width': 320, 'height': 240, 'format': 'RGB24', 'fov_degrees': 90, 'pose': 'unknown'},
+                    **({'mode': 'sparse-multiview'} if name == 'object_multi' else {}),
                     'actions': action_log[:max(indices)] if indices else [], 'frames': frames,
-                    'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35} if name == 'video' else None,
+                    'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35} if name in ('video', 'object_video') else None,
                 })
-                if name == 'video':
+                if name in ('video', 'object_video'):
                     subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
                                     '-framerate', '35', '-start_number', str(indices[0]),
                                     '-i', str(folder / '%04d.ppm'),
@@ -187,7 +207,7 @@ def capture(root):
 
 def check(root):
     root = Path(root)
-    for name in ('single', 'multi', 'video', 'held_out'):
+    for name in ('single', 'multi', 'video', 'held_out', 'object_multi', 'object_video'):
         folder = root / 'observations' / name
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['schema'] == 'pwm.rgb-observation.v1'
@@ -195,7 +215,7 @@ def check(root):
         for frame in manifest['frames']:
             assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
         assert all(p.suffix in ('.ppm', '.json', '.mkv') for p in folder.iterdir())
-        if name == 'video':
+        if name in ('video', 'object_video'):
             assert (folder / manifest['video']['file']).stat().st_size > 0
     assert (root / 'diagnostics' / 'engine.json').exists()
     print('capture check OK')

@@ -54,6 +54,23 @@ scenario uses Doom geometry and props, so it does not establish independent
 movable-body physics truth. The local run validates capture and navigation;
 no A800 deployment is performed here.
 
+## Development object survey
+
+The same scene also has an `object_survey` action route for diagnosing
+multi-view object reconstruction. It follows the original survey into the
+second room, then moves and turns around the independent barrel. Its
+`observations/object_multi` package contains 12 uniformly spaced RGB frames
+from this route and declares `mode: sparse-multiview`, so the DA3 and SAM2
+stages can read it directly. `observations/object_video` contains the
+continuous matching segment and lossless FFV1 video. Camera pose, depth,
+object positions and map geometry remain only in `diagnostics/`.
+
+This is an additional **development input**, chosen to increase visible
+coverage of the prop. It does not replace the room-wide survey or held-out
+route and cannot be used to claim held-out or full-scene acceptance. The
+fixed frame selection uses route time only; it does not read engine object
+positions or segmentation labels during capture or inference.
+
 ## Doom multi RGB to DA3 scene/replay/proxy
 
 `multi_da3_chain.py` validates the original eight-frame `observations/multi`

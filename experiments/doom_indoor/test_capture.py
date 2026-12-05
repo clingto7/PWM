@@ -50,7 +50,7 @@ class CaptureContractTest(unittest.TestCase):
                                    capture_output=True, text=True)
             self.assertNotEqual(rerun.returncode, 0)
             self.assertIn("nonempty", rerun.stderr)
-            for name in ("single", "multi", "video", "held_out"):
+            for name in ("single", "multi", "video", "held_out", "object_multi", "object_video"):
                 ma = json.loads((a / "observations" / name / "manifest.json").read_text())
                 mb = json.loads((b / "observations" / name / "manifest.json").read_text())
                 self.assertEqual(ma, mb)
@@ -65,6 +65,18 @@ class CaptureContractTest(unittest.TestCase):
             self.assertEqual(single["tic"], 225)
             video_frames = json.loads((a / "observations/video/manifest.json").read_text())["frames"]
             self.assertEqual(len(video_frames), 122)
+            object_multi = json.loads((a / "observations/object_multi/manifest.json").read_text())
+            self.assertEqual(object_multi['mode'], 'sparse-multiview')
+            self.assertEqual(object_multi['route'], 'object_survey')
+            self.assertEqual(len(object_multi['frames']), 12)
+            self.assertEqual([frame['tic'] for frame in object_multi['frames']],
+                             sorted(frame['tic'] for frame in object_multi['frames']))
+            self.assertEqual(object_multi['frames'][0]['tic'], 211)
+            object_video = json.loads((a / "observations/object_video/manifest.json").read_text())
+            self.assertEqual(object_video['route'], 'object_survey')
+            self.assertEqual(object_video['video']['codec'], 'ffv1')
+            self.assertEqual(object_video['frames'][0]['tic'], 211)
+            self.assertEqual(object_video['frames'][-1]['tic'], object_multi['frames'][-1]['tic'])
             self.assertEqual([frame['file'] for frame in video_frames],
                              [f'{index:04d}.ppm' for index in range(180, 302)])
             self.assertEqual([frame['tic'] for frame in video_frames],

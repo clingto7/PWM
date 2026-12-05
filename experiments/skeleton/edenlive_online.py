@@ -214,6 +214,32 @@ def load_model(config):
 def run(scene, first_frame, output, config, controls, *, frames, prompt,
         camera_mode='fixed', camera_arc_deg=12, camera_period_s=5,
         camera_follow_time_s=.25, camera_follow_limit_m=.5):
+    if output.exists() and any(output.iterdir()):
+        raise ValueError('output directory must be empty')
+    output.mkdir(parents=True, exist_ok=True)
+    with LiveSession(scene, output/'live', renderer='gpu_raster', steps_per_control=10,
+                     camera_mode=camera_mode, camera_arc_deg=camera_arc_deg,
+                     camera_period_s=camera_period_s,
+                     camera_follow_time_s=camera_follow_time_s,
+                     camera_follow_limit_m=camera_follow_limit_m) as session:
+        return _run_with_feed(scene, first_frame, output, config,
+            OnlineProxyFeed(session, controls, frames, resize_proxy_cuda), frames=frames,
+            prompt=prompt, session=session, started=time.perf_counter())
+
+
+def run_with_feed(first_frame, output, config, feed, *, frames, prompt=''):
+    """Use EdenLive's existing model path with a caller-provided lazy RGB feed.
+
+    The feed must implement ``chunk(latent_start, latent_count)``, ``finish()``,
+    and expose ``spans``. It must return CUDA `[1,3,T,H,W]` conditions.
+    """
+    return _run_with_feed(None, first_frame, Path(output), config, feed,
+                          frames=frames, prompt=prompt, session=None,
+                          started=time.perf_counter())
+
+
+def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
+                   session, started):
     import torch
     from edenlive.core.types import ConditionBundle, ModalityPayload
     from edenlive.inference.io import _save_video_array
@@ -231,10 +257,9 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt,
     proxy_config = config['model'].get('proxy_dino', {})
     if not proxy_config.get('enabled') or proxy_config.get('video_context_time_axis') != 'latent':
         raise ValueError('online baseline requires latent-time Proxy-DINO conditioning')
-    if output.exists() and any(output.iterdir()):
+    if session is None and output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)
-    started = time.perf_counter()
     model, runtime = load_model(config)
     generator = generator_from_params(params, runtime.device)
     noise = model.prepare_generation_latents(batch_size=1, height=704, width=1280,
@@ -255,27 +280,20 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt,
     if params.get('offload_generated_chunks', runtime.cache.get('kv_cache', {}).get('offload_generated_chunks', True)):
         noise = model.offload_generation_latents(noise, runtime)
 
-    with LiveSession(scene, output/'live', renderer='gpu_raster', steps_per_control=10,
-                     camera_mode=camera_mode, camera_arc_deg=camera_arc_deg,
-                     camera_period_s=camera_period_s,
-                     camera_follow_time_s=camera_follow_time_s,
-                     camera_follow_limit_m=camera_follow_limit_m) as session:
-        feed = OnlineProxyFeed(session, controls, frames, resize_proxy_cuda)
+    def prepare_chunk(start, count):
+        proxy = feed.chunk(start, count)
+        bundle = ConditionBundle(items={'video_context': ModalityPayload(
+            'video_context', proxy, metadata={'value_range': '-1,1', 'time_axis': 'latent'})})
+        prepared = mark_local_proxy_timeline(
+            model.prepare_dit_conditions(prompt_embeds, bundle, runtime), start, count)
+        preview = output/'model'/'conditions'/f'{start:04d}.mp4'
+        _save_video_array(proxy[0], preview, fps=6)
+        feed.spans[-1]['condition_preview'] = str(preview.relative_to(output))
+        feed.spans[-1]['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
+        return prepared
 
-        def prepare_chunk(start, count):
-            proxy = feed.chunk(start, count)
-            bundle = ConditionBundle(items={'video_context': ModalityPayload(
-                'video_context', proxy, metadata={'value_range': '-1,1', 'time_axis': 'latent'})})
-            prepared = mark_local_proxy_timeline(
-                model.prepare_dit_conditions(prompt_embeds, bundle, runtime), start, count)
-            preview = output/'model'/'conditions'/f'{start:04d}.mp4'
-            _save_video_array(proxy[0], preview, fps=6)
-            feed.spans[-1]['condition_preview'] = str(preview.relative_to(output))
-            feed.spans[-1]['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
-            return prepared
-
-        with torch.no_grad():
-            result = manager.generate(latents=noise, scheduler=scheduler,
+    with torch.no_grad():
+        result = manager.generate(latents=noise, scheduler=scheduler,
                 decode_fn=lambda z: model.decode_video_latents(z, runtime),
                 frame_seq_length=recorder.frame_seq_length, chunk_size=3,
                 num_inference_steps=int(params['num_inference_steps']), device=runtime.device,
@@ -283,26 +301,32 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt,
                 runtime_context=runtime, generator=generator, offload_generated_chunks=True,
                 pack_first_frame=True, guidance=resolve_guidance(params),
                 branch_condition_fns={'cond': prepare_chunk})
-        feed.finish()
-        if len(session.timings) != frames:
-            raise RuntimeError('physics session produced the wrong number of frames')
-        if recorder.decoded_count != frames:
-            raise RuntimeError('model rollout produced the wrong number of frames')
-        final = result.frames[0]
-        _save_video_array(final, output/'model'/'final.mp4', fps=24)
-        write_json(output/'timeline.json', {'schema': 1, 'frames': frames, 'fps': 24,
-            'physics_hz': 240, 'physics_steps_per_frame': 10, 'latent_frames': latent_frames,
-            'camera_mode': camera_mode, 'camera_parameters': session.camera_parameters,
+    feed.finish()
+    if session is not None and len(session.timings) != frames:
+        raise RuntimeError('physics session produced the wrong number of frames')
+    if recorder.decoded_count != frames:
+        raise RuntimeError('model rollout produced the wrong number of frames')
+    final = result.frames[0]
+    _save_video_array(final, output/'model'/'final.mp4', fps=24)
+    write_json(output/'timeline.json', {'schema': 1, 'frames': frames, 'fps': 24,
+            'physics_hz': 240 if session is not None else None,
+            'physics_steps_per_frame': 10 if session is not None else None,
+            'latent_frames': latent_frames,
+            'camera_mode': 'first_person_script' if session is None else 'live_session',
+            'camera_parameters': {} if session is None else session.camera_parameters,
             'condition_stride_frames': 4,
-            'proxy_size_wh': [session.source.renderer.width, session.source.renderer.height],
+            'proxy_size_wh': [1280, 704] if session is None else
+                [session.source.renderer.width, session.source.renderer.height],
             'spans': feed.spans, 'prompt': prompt,
             'first_frame_sha256': hashlib.sha256(first_frame.read_bytes()).hexdigest(),
             'elapsed_s': time.perf_counter() - started})
-    encode_proxy_video(output/'live', fps=24)
+    if session is not None:
+        encode_proxy_video(output/'live', fps=24)
     config_path = Path(config['_source'])
     write_json(output/'result.json', {'schema': 1, 'model_output': 'model/final.mp4',
         'model_output_sha256': hashlib.sha256((output/'model'/'final.mp4').read_bytes()).hexdigest(),
-        'proxy_review_video': 'live/proxy.mp4', 'chunks': recorder.events,
+        'proxy_review_video': 'live/proxy.mp4' if session is not None else None,
+        'chunks': recorder.events,
         'timeline': 'timeline.json', 'scene': str(scene), 'config': str(config_path),
         'config_sha256': hashlib.sha256(config_path.read_bytes()).hexdigest(),
         'effective_num_frames': frames})

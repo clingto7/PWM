@@ -40,3 +40,27 @@ a traversal candidate: issue #33 is not complete until an automatically
 reconstructed doorway is crossed with reproducible RGB/player/contact
 correspondence and external evidence validates that crossing. Do not add
 hand-authored doorway geometry to make the route pass.
+
+## Online EdenLive V2V (issue #37)
+
+`edenlive_online.py` advances the #33 action script lazily as the existing
+EdenLive autoregressive runner requests each condition chunk. It saves RGB
+proxy PNGs as they are generated, applies the runner's CUDA resize function,
+and records frame/action/physics/proxy/model-chunk correspondence and stage
+timings in `action_timeline.json`. A run also writes the runner's per-chunk previews,
+`model/final.mp4`, and `result.json`. The model consumes CUDA tensors directly;
+the complete proxy MP4 is never an input.
+
+```sh
+PYTHONPATH="PATH_TO_EDENLIVE_SOURCE:PATH_TO_NVDIFFRAST_TARGET" \
+PWM_PHYSICS_SITE_PACKAGES=PATH_TO_EXISTING_PWM_SITE_PACKAGES \
+PATH_TO_EDENLIVE_PYTHON experiments/first_person/edenlive_online.py \
+  SAVED_SCENE/scene.json ACTIONS.json TARGET_FIRST_FRAME.png EMPTY_OUTPUT_DIR \
+  --config PINNED_5B_RESOLVED_YAML --prompt "indoor scene"
+```
+
+The action list must contain `4n+1` frames (at least 9) for EdenLive's Wan
+temporal layout. This entrypoint reuses the 1280×704, 24 FPS, chunk-causal
+EdenLive settings in `experiments/skeleton/edenlive_online.py`. It has not
+been run against model weights on a Mac; validate the real runner on A800
+after the reviewed local revision is published. No real-time claim is made.

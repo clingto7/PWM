@@ -1,0 +1,272 @@
+"""Feed first-person action-script RGB frames to EdenLive in AR chunks.
+
+This module adapts the engine-neutral #33 controller to the existing online
+EdenLive chunk interface. Physics and proxy rendering happen lazily as each
+model chunk requests conditions; no complete proxy video is an input.
+"""
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from controller import PLAYER, SceneGeometry, _render, step
+
+
+def validate_frame_count(count):
+    if count < 9 or (count - 1) % 4:
+        raise ValueError('frames must be at least 9 and have form 4n+1')
+    return (count - 1) // 4 + 1
+
+
+class ActionProxyFeed:
+    """Advance the #33 simulation only through the current model window."""
+
+    def __init__(self, scene, actions_doc, output, *, resize_rgb, tensor_ops,
+                 initial_state=None):
+        self.scene = scene
+        self.geometry = SceneGeometry.from_scene(scene)
+        self.actions = iter(actions_doc['actions'])
+        self.frame_count = len(actions_doc['actions'])
+        self.output = Path(output)
+        self.resize_rgb = resize_rgb
+        self.tensor_ops = tensor_ops
+        self.next_frame = 0
+        self.started = time.perf_counter()
+        self.events = []
+        self.spans = []
+        self.next_latent = 0
+        self.output.mkdir(parents=True, exist_ok=True)
+        (self.output / 'proxy').mkdir(exist_ok=True)
+        start = initial_state or actions_doc.get('initial_position_m')
+        if start is None:
+            start = next(([0.0, self.geometry.floor_y, z]
+                          for z in [i / 100 for i in range(35, 101, 5)]
+                          if self.geometry.can_occupy(0, z)), None)
+        if (start is None or len(start) != 3
+                or abs(float(start[1]) - self.geometry.floor_y) > 1e-6
+                or not self.geometry.can_occupy(float(start[0]), float(start[2]))):
+            raise ValueError('no supported initial player position in inferred trusted geometry')
+        self.state = {'position_m': list(map(float, start)), 'velocity_y_m_s': 0.0,
+                      'yaw_deg': float(scene['camera'].get('yaw_deg', 0)),
+                      'pitch_deg': float(scene['camera'].get('pitch_deg', 0)),
+                      'grounded': True, 'upright': True,
+                      'eye_height_m': float(scene['scale_prior']['player_eye_height_m'])}
+
+    def _advance(self):
+        index = self.next_frame
+        action_started = time.perf_counter()
+        action = next(self.actions)
+        self.state = step(self.geometry, self.state, action, float(action['dt_s']),
+                          {**PLAYER, 'radius_m': self.geometry.radius,
+                           'eye_height_m': self.state['eye_height_m']})
+        physics_elapsed = time.perf_counter() - action_started
+        render_started = time.perf_counter()
+        image = _render(self.scene, self.state,
+                        (self.scene['camera']['image_width'], self.scene['camera']['image_height']))
+        render_elapsed = time.perf_counter() - render_started
+        proxy_path = self.output / 'proxy' / f'{index:05d}.png'
+        proxy_started = time.perf_counter()
+        image.save(proxy_path)
+        review_frame = self.output / 'proxy_frames' / f'{index:04d}'
+        review_frame.mkdir(parents=True, exist_ok=True)
+        image.save(review_frame / 'proxy_rgb.png')
+        proxy_elapsed = time.perf_counter() - proxy_started
+        row = {'index': index, 'action': action, 'dt_s': float(action['dt_s']),
+               'action_received_wall_s': action_started - self.started,
+               'player': {k: v for k, v in self.state.items()},
+               'physics_wall_s': physics_elapsed, 'proxy_render_wall_s': render_elapsed,
+               'proxy_save_wall_s': proxy_elapsed,
+               'proxy_png': str(proxy_path.relative_to(self.output)),
+               'proxy_sha256': hashlib.sha256(proxy_path.read_bytes()).hexdigest()}
+        self.events.append(row)
+        with (self.output / 'steps.jsonl').open('a') as stream:
+            stream.write(json.dumps(row, sort_keys=True) + '\n')
+        self.next_frame += 1
+        return image
+
+    def chunk(self, latent_start, latent_count):
+        samples = [4 * index for index in range(latent_start, latent_start + latent_count)]
+        if (not samples or samples[-1] >= self.frame_count
+                or (self.spans and latent_start != self.spans[-1]['latent_start'] +
+                    self.spans[-1]['latent_count'])):
+            raise ValueError('online proxy chunks must arrive once, in latent order')
+        sampled = []
+        while self.next_frame <= samples[-1]:
+            sampled.append(self._advance())
+        chosen = [sampled[index - (self.next_frame - len(sampled))]
+                  for index in samples]
+        resize_started = time.perf_counter()
+        resized = [self.resize_rgb(image) for image in chosen]
+        resize_elapsed = time.perf_counter() - resize_started
+        tensors = [self.tensor_ops.to_tensor(image) for image in resized]
+        control = self.tensor_ops.stack(tensors, dim=1).unsqueeze(0)
+        span = {'latent_start': latent_start, 'latent_count': latent_count,
+                'source_frame_indices': samples, 'physics_frames_through': self.next_frame - 1,
+                'proxy_sha256': [self.events[i]['proxy_sha256'] for i in samples],
+                'resize_wall_s': resize_elapsed,
+                'model_condition_ready_wall_s': time.perf_counter() - self.started}
+        self.spans.append(span)
+        self.next_latent = latent_start + latent_count
+        return control
+
+    def finish(self):
+        while self.next_frame < self.frame_count:
+            self._advance()
+
+
+def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
+               tensor_ops, initial_state=None, feed_factory=None):
+    """Run a supplied chunk model callback and always leave a stage ledger.
+
+    ``model_runner(feed)`` must call ``feed.chunk(start, count)`` in latent
+    order and return the final video path or a model-specific result. The
+    callback is the narrow bridge to ``experiments/skeleton/edenlive_online``;
+    it keeps model imports and CUDA requirements out of the reusable adapter.
+    """
+    scene_path, actions_path, output = map(lambda p: Path(p).resolve(),
+                                          (scene_path, actions_path, output))
+    scene = json.loads(scene_path.read_text())
+    actions_doc = json.loads(actions_path.read_text())
+    if not isinstance(actions_doc.get('actions'), list) or not actions_doc['actions']:
+        raise ValueError('action script must contain a nonempty actions list')
+    if output.exists() and any(output.iterdir()):
+        raise ValueError('output directory must be empty')
+    output.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    ledger = {'schema': 'pwm.first-person-edenlive-online.v1',
+              'scene_sha256': hashlib.sha256(scene_path.read_bytes()).hexdigest(),
+              'actions_sha256': hashlib.sha256(actions_path.read_bytes()).hexdigest(),
+              'frame_count': len(actions_doc['actions']), 'fps': 24,
+              'model': 'EdenLive online chunk runner', 'status': 'running'}
+    (output / 'action_timeline.json').write_text(json.dumps(ledger, indent=2, sort_keys=True) + '\n')
+    stage = 'physics_proxy'
+    feed = None
+    try:
+        feed = (feed_factory(scene, actions_doc, output) if feed_factory else
+                ActionProxyFeed(scene, actions_doc, output, resize_rgb=resize_rgb,
+                                tensor_ops=tensor_ops, initial_state=initial_state))
+        stage = 'model_chunks'
+        model_started = time.perf_counter()
+        result = model_runner(feed)
+        ledger['model_wall_s'] = time.perf_counter() - model_started
+        if not (output / 'model' / 'final.mp4').is_file():
+            raise RuntimeError('model runner returned without writing model/final.mp4')
+        ledger['model_output'] = 'model/final.mp4'
+        ledger['model_output_sha256'] = hashlib.sha256(
+            (output / 'model' / 'final.mp4').read_bytes()).hexdigest()
+        stage = 'proxy_completion'
+        feed.finish()
+        review_started = time.perf_counter()
+        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+                        '-framerate', '24', '-i', str(output / 'proxy_frames' / '%04d/proxy_rgb.png'),
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                        str(output / 'proxy_review.mp4')], check=True)
+        ledger['proxy_video_wall_s'] = time.perf_counter() - review_started
+        ledger['proxy_review_video'] = 'proxy_review.mp4'
+        ledger['proxy_review_video_sha256'] = hashlib.sha256(
+            (output / 'proxy_review.mp4').read_bytes()).hexdigest()
+        result_path = output / 'result.json'
+        if result_path.is_file():
+            result = json.loads(result_path.read_text())
+            result.update({'action_timeline': 'action_timeline.json',
+                           'proxy_review_video': 'proxy_review.mp4',
+                           'proxy_review_video_sha256': ledger['proxy_review_video_sha256']})
+            result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
+            ledger['model_chunks'] = result.get('chunks', [])
+            ledger['model_timeline'] = result.get('timeline')
+        ledger.update({'status': 'complete', 'failure_stage': None,
+                       'action_physics_proxy': feed.events, 'spans': feed.spans,
+                       'total_wall_s': time.perf_counter() - started,
+                       'model_result': str(result) if result is not None else None})
+    except Exception as exc:
+        ledger.update({'status': 'failed', 'failure_stage': stage,
+                       'error_type': type(exc).__name__, 'error': str(exc),
+                       'total_wall_s': time.perf_counter() - started,
+                       'action_physics_proxy': feed.events if feed else [],
+                       'spans': feed.spans if feed else []})
+        raise
+    finally:
+        (output / 'action_timeline.json').write_text(
+            json.dumps(ledger, indent=2, sort_keys=True) + '\n')
+    return ledger
+
+
+def load_runner(path=None):
+    """Load the checked-in skeleton runner by path, without CUDA imports yet."""
+    runner_path = Path(path) if path else Path(__file__).parents[1] / 'skeleton' / 'edenlive_online.py'
+    spec = importlib.util.spec_from_file_location('pwm_edenlive_online_runner', runner_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'cannot load EdenLive runner at {runner_path}')
+    runner = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = runner
+    if str(runner_path.parent) not in sys.path:
+        sys.path.insert(0, str(runner_path.parent))
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
+                 prompt='', initial_state=None, runner=None, tensor_ops=None):
+    """Concrete entrypoint using the existing skeleton EdenLive model code."""
+    import yaml
+    import torch
+
+    scene_path, actions_path, first_frame, output, config_path = map(
+        lambda value: Path(value).resolve(),
+        (scene_path, actions_path, first_frame, output, config_path))
+    scene = json.loads(scene_path.read_text())
+    actions_doc = json.loads(actions_path.read_text())
+    validate_frame_count(len(actions_doc.get('actions', [])))
+    config = yaml.safe_load(config_path.read_text())
+    config['_source'] = str(config_path)
+    model_runner = runner or load_runner()
+    resize = model_runner.resize_proxy_cuda
+
+    if tensor_ops is None:
+        class TorchOps:
+            @staticmethod
+            def to_tensor(frame):
+                return frame
+
+            stack = staticmethod(torch.stack)
+        tensor_ops = TorchOps
+
+        def resize_frame(image):
+            import numpy as np
+            cuda_rgb = torch.from_numpy(np.asarray(image).copy()).to('cuda')
+            return resize(cuda_rgb)
+    else:
+        resize_frame = resize
+
+    return run_online(scene_path, actions_path, output,
+                      lambda feed: model_runner.run_with_feed(
+                          first_frame, output, config, feed,
+                          frames=len(actions_doc['actions']), prompt=prompt),
+                      resize_rgb=resize_frame, tensor_ops=tensor_ops,
+                      initial_state=initial_state,
+                      feed_factory=lambda scene_doc, actions_doc, root: ActionProxyFeed(
+                          scene_doc, actions_doc, root, resize_rgb=resize_frame,
+                          tensor_ops=tensor_ops, initial_state=initial_state))
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('scene', type=Path)
+    parser.add_argument('actions', type=Path)
+    parser.add_argument('first_frame', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--config', required=True, type=Path)
+    parser.add_argument('--prompt', default='')
+    parser.add_argument('--runner', type=Path, help='existing skeleton edenlive_online.py')
+    args = parser.parse_args()
+    run_edenlive(args.scene, args.actions, args.first_frame, args.output, args.config,
+                 prompt=args.prompt, runner=load_runner(args.runner) if args.runner else None)
+
+
+if __name__ == '__main__':
+    main()

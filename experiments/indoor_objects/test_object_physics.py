@@ -3,6 +3,7 @@ import importlib.util
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,66 @@ class ObjectPhysics(unittest.TestCase):
         self.assertTrue(op.check(out)['passed'])
         self.assertTrue((out/'scene/object.obj').is_file())
         self.assertEqual(len(list((out/'proxy').glob('*.png'))),3)
+        self.assertEqual(json.loads((out/'visual_candidate.json').read_text())['status'],'fallback')
+
+    def test_visual_provider_failure_falls_back_and_checker_keeps_exact_inventory(self):
+        obj=op.infer_object(self.scene,self.rgb_path)
+        out=self.root/'fallback'; out.mkdir(); (out/'scene').mkdir()
+        op.write_obj(out/'scene/object.obj',obj)
+        record=op.build_visual_candidate(self.rgb_path,None,obj,out,scene=self.scene,
+                                         provider_fn=lambda *_: (_ for _ in ()).throw(RuntimeError('fixture failure')))
+        self.assertEqual(record['status'],'fallback')
+        self.assertIn('selected mask',record['failure'])
+        self.assertTrue((out/'scene/object.obj').is_file())
+
+    def test_fake_provider_candidate_when_trimesh_exists(self):
+        try:
+            import trimesh  # noqa: F401
+        except ImportError:
+            self.skipTest('trimesh is not installed; no dependency installation requested')
+        mask=np.zeros((120,160),dtype=np.uint8); mask[84:104,70:90]=255
+        mask_path=self.root/'selected.png'; Image.fromarray(mask).save(mask_path)
+        # Build through the existing proposal mechanism, whose chosen mask is
+        # identical to this crop fixture.
+        proposals=self.root/'fixture_visual_masks.npz'
+        np.savez_compressed(proposals,masks=mask[None].astype(bool),scores=np.array([.93]),points_xy=np.array([[80.,94.]]))
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals)
+        out=self.root/'fake-visual'; out.mkdir(); (out/'scene').mkdir(); op.write_obj(out/'scene/object.obj',obj)
+        rec=op.build_visual_candidate(self.rgb_path,proposals,obj,out,scene=self.scene,
+                                      provider='fake',provider_fn=op.fake_provider)
+        self.assertEqual(rec['status'],'candidate')
+        self.assertEqual(rec['model_revision'],'fake-provider-fixture-v1')
+        self.assertEqual(rec['collision_source'],'#36 axis aligned box proxy')
+        self.assertTrue((out/'visual_comparison.png').is_file())
+        self.assertEqual(rec['decimation']['faces_after'],op.validate_visual_glb(out/'visual_candidate.glb')['triangles'])
+
+    def test_checker_accepts_legacy_v1_run_without_visual_record(self):
+        obj=op.infer_object(self.scene,self.rgb_path); x,_,z=obj['pose']['position_m']
+        actions=self.root/'legacy-actions.json'; actions.write_text(json.dumps({'initial_position_m':[x,0,z-1], 'actions':[{'move':{},'dt_s':.1}]}))
+        out=self.root/'legacy'; op.run(self.scene_path,self.rgb_path,actions,out)
+        replay=json.loads((out/'replay.json').read_text()); replay.pop('visual_candidate'); op.save(out/'replay.json',replay)
+        for name in ('visual_candidate.json','visual_input.png'):
+            (out/name).unlink(missing_ok=True)
+        manifest=json.loads((out/'manifest.json').read_text()); manifest['outputs_sha256'].pop('visual_candidate.json',None); manifest['outputs_sha256'].pop('visual_input.png',None); op.save(out/'manifest.json',manifest)
+        manifest=json.loads((out/'manifest.json').read_text()); manifest['outputs_sha256']['replay.json']=op.sha(out/'replay.json'); op.save(out/'manifest.json',manifest)
+        before={str(p.relative_to(out)) for p in out.rglob('*')}
+        with mock.patch.object(op.tempfile,'TemporaryDirectory',side_effect=AssertionError('checker attempted a temporary write')):
+            checked=op.check(out)
+        self.assertTrue(checked['passed'],checked)
+        self.assertEqual(before,{str(p.relative_to(out)) for p in out.rglob('*')})
+
+    def test_candidate_checker_recomputes_selected_mask_crop(self):
+        try: import trimesh  # noqa: F401
+        except ImportError: self.skipTest('trimesh not installed')
+        mask=np.zeros((1,120,160),dtype=bool); mask[0,84:104,70:90]=True
+        proposal=self.root/'crop-mask.npz'; np.savez_compressed(proposal,masks=mask,scores=np.array([.93]),points_xy=np.array([[80.,94.]]))
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposal); x,_,z=obj['pose']['position_m']
+        actions=self.root/'crop-actions.json'; actions.write_text(json.dumps({'initial_position_m':[x,0,z-1], 'actions':[{'move':{},'dt_s':.1}]}))
+        out=self.root/'candidate-check'; result=op.run(self.scene_path,self.rgb_path,actions,out,proposal,op.fake_provider)
+        checked=op.check(out); self.assertTrue(checked['passed'],checked)
+        crop=Image.open(out/'visual_input.png').convert('RGBA'); crop.putpixel((0,0),(1,2,3,4)); crop.save(out/'visual_input.png')
+        manifest=json.loads((out/'manifest.json').read_text()); manifest['outputs_sha256']['visual_input.png']=op.sha(out/'visual_input.png'); op.save(out/'manifest.json',manifest)
+        self.assertFalse(op.check(out)['passed'])
 
     def test_fixture_mask_backend_and_derived_collision_layer(self):
         mask=np.zeros((1,120,160),dtype=bool); mask[0,84:104,70:90]=True

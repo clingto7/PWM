@@ -69,3 +69,34 @@ player start, and its static collision geometry blocks the centerline near the
 visible barrel. The SAM2 proposal path and derived collision layer have only
 fixture coverage so far. Real object inference and pushing remain unvalidated;
 a fixture pass is not completion evidence.
+
+## Optional Hunyuan3D visual candidate (issue #39)
+
+The baseline replay remains the #36 RGB-derived box: its pose, collision proxy,
+and proxy frames are unchanged. The optional shape candidate is render-only.
+It requires the selected mask proposal file, automatically crops RGB plus mask
+using `skeleton/subject_mesh.py` cleanup rules, and records the crop, RGB/mask
+hashes, model revision, checkpoint hash, parameters, latency, failures, and a
+same-camera comparison image. A failed or invalid candidate is removed and
+recorded as `fallback`; the #36 box artifacts continue to be emitted.
+Generated meshes are reduced with the existing PyMeshLab quadric edge
+collapse filter to at most 5,000 faces; the visual record stores the face count
+before and after reduction, and the checker validates the final count. Meshes
+already below the target are retained and explicitly marked as such.
+
+On the A800, use existing local Hunyuan 2.1 files without downloading:
+
+```sh
+python3 experiments/indoor_objects/object_physics.py run \
+  path/to/scene.json path/to/anchor.png path/to/actions.json path/to/run \
+  --mask-proposals path/to/proposals.npz --visual-hunyuan \
+  --hunyuan-weights /existing/path/to/hunyuan21
+python3 experiments/indoor_objects/object_physics.py check path/to/run
+```
+
+`--fake-visual-provider` uses a deterministic fixture provider for local seam
+testing and requires an already installed `trimesh`; it never installs a
+dependency. Without `trimesh`, the optional attempt fails cleanly and the
+baseline remains available. The checker allows only the declared visual files
+in addition to the exact core output inventory. No A800 result is claimed by
+local fixture testing.

@@ -95,8 +95,9 @@ def _overlap(px, pz, radius, obj):
     return math.hypot(dx, dz) <= radius + EPS
 
 
-def _swept_overlap(x0, z0, x1, z1, radius, obj):
-    """Closest point on player segment against the proxy's expanded AABB."""
+def _swept_overlap(x0, z0, x1, z1, radius, obj, player_foot0,
+                   player_foot1, object_foot0, object_foot1, player_height):
+    """Swept horizontal overlap clipped to times with vertical overlap."""
     u, _, v = obj['position_grid_m']; sx, _, sz = obj['dimensions_m']
     lo_x, hi_x = u - sx/2 - radius, u + sx/2 + radius
     lo_z, hi_z = v - sz/2 - radius, v + sz/2 + radius
@@ -113,7 +114,31 @@ def _swept_overlap(x0, z0, x1, z1, radius, obj):
         enter, leave = max(enter, a), min(leave, b)
         if enter > leave:
             return False
-    return True
+    # Intersect the horizontal contact-time interval with both linear vertical
+    # overlap constraints: player bottom <= object top and object bottom <=
+    # player top. This avoids treating a whole jump arc as simultaneous.
+    interval = [enter, leave]
+    def constrain(value0, value1):
+        slope = value1 - value0
+        if abs(slope) <= EPS:
+            return value0 <= EPS
+        crossing = -value0 / slope
+        if slope > 0:
+            interval[1] = min(interval[1], crossing)
+        else:
+            interval[0] = max(interval[0], crossing)
+        return interval[0] <= interval[1] + EPS
+    player_minus_object_top0 = player_foot0 - (object_foot0 + obj['dimensions_m'][1])
+    player_minus_object_top1 = player_foot1 - (object_foot1 + obj['dimensions_m'][1])
+    object_minus_player_top0 = object_foot0 - (player_foot0 + player_height)
+    object_minus_player_top1 = object_foot1 - (player_foot1 + player_height)
+    return (constrain(player_minus_object_top0, player_minus_object_top1) and
+            constrain(object_minus_player_top0, object_minus_player_top1))
+
+
+def _vertical_overlap(player_foot, player_height, object_foot, object_height):
+    return (player_foot < object_foot + object_height - EPS and
+            player_foot + player_height > object_foot + EPS)
 
 
 def _static_object_clear(geometry, u, foot, v, obj):
@@ -163,7 +188,9 @@ def replay(scene, object_shape, actions_doc):
         pu, pf, pv = next_player['grid_position_m']
         prior_u, prior_v = state['grid_position_m'][0], state['grid_position_m'][2]
         du, dv = pu-prior_u, pv-prior_v
-        if _swept_overlap(prior_u, prior_v, pu, pv, geometry.radius, obj):
+        prior_foot = state['grid_position_m'][1]
+        if _swept_overlap(prior_u, prior_v, pu, pv, geometry.radius, obj,
+                          prior_foot, pf, old_foot, next_foot, geometry.height):
             # Use the first-contact tangent only; a step ending past the proxy
             # cannot create an impulse in the far-side direction.
             speed = math.hypot(du, dv) / dt
@@ -179,7 +206,8 @@ def replay(scene, object_shape, actions_doc):
                                  'impulse_kg_m_s': round(impulse, 7)})
             # Prevent interpenetration; retain the pre-step location if the
             # candidate object position cannot resolve the capsule overlap.
-            if _overlap(pu, pv, geometry.radius, {**obj, 'position_grid_m': [nx, old_foot, nz]}):
+            if (_overlap(pu, pv, geometry.radius, {**obj, 'position_grid_m': [nx, next_foot, nz]}) and
+                    _vertical_overlap(pf, geometry.height, next_foot, obj['dimensions_m'][1])):
                 nx, nz = old_u, old_v
                 contacts.append({'type': 'object_player_blocked'})
             else:
@@ -194,7 +222,9 @@ def replay(scene, object_shape, actions_doc):
         obj['position_grid_m'] = [round(nx, 7), round(next_foot, 7), round(nz, 7)]
         obj['velocity_grid_m_s'] = [round(vx, 7), round(0.0 if next_foot == 0 else vy, 7), round(vz, 7)]
         obj['velocity_y_m_s'] = round(0.0 if next_foot == 0 else vy, 7)
-        if _overlap(pu, pv, geometry.radius, obj):
+        if (_overlap(pu, pv, geometry.radius, obj) and
+                _vertical_overlap(pf, geometry.height, obj['position_grid_m'][1],
+                                  obj['dimensions_m'][1])):
             pu, pv = prior_u, prior_v
             next_player['grid_position_m'][0] = round(pu, 7)
             next_player['grid_position_m'][2] = round(pv, 7)
@@ -227,6 +257,9 @@ def run(scene_path, actions_path, object_run, da3_run, proxy_path, output):
     (output/'replay.json').write_text(json.dumps(artifact, sort_keys=True, indent=2)+'\n')
     (output/'manifest.json').write_text(json.dumps({'schema': SCHEMA,
         'outputs_sha256': {'replay.json': sha(output/'replay.json')}}, sort_keys=True, indent=2)+'\n')
+    audit = check(output)
+    if not audit.get('passed'):
+        raise ValueError(f'generated DA3 object replay failed self-check: {audit.get("checks")}')
     return artifact
 
 

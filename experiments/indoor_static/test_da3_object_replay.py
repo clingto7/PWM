@@ -46,6 +46,21 @@ class DA3ObjectReplayTests(unittest.TestCase):
             'actions': [action(forward=1, dt=.25)]})
         self.assertTrue(any(c['type'] == 'static_scene_contact' for c in result['steps'][0]['contacts']))
 
+    def test_player_jumps_over_low_proxy_without_contact_or_push(self):
+        low = shape()
+        low['dimensions_m'] = [.4, .15, .4]
+        low['center_world_m'] = [.75, .075, .75]
+        result = obj.replay(fixture_scene(), low, {
+            'initial_position_grid_m': [.75, .15],
+            'actions': [action(forward=1, jump=True, dt=.25)]})
+        frame = result['steps'][0]
+        self.assertGreater(frame['player']['grid_position_m'][1], low['dimensions_m'][1])
+        self.assertFalse(any(c['type'] in ('player_object_contact', 'object_push',
+                                           'object_player_blocked', 'movable_object')
+                             for c in frame['contacts'] + frame['player'].get('contacts', [])))
+        self.assertEqual(frame['object']['position_grid_m'][0], result['initial']['object']['position_grid_m'][0])
+        self.assertEqual(frame['object']['position_grid_m'][2], result['initial']['object']['position_grid_m'][2])
+
     def test_immovable_proxy_is_not_forced(self):
         with self.assertRaisesRegex(ValueError, 'immovable'):
             obj.replay(fixture_scene(), shape(False), {'actions': [action()]})
@@ -84,6 +99,10 @@ class DA3ObjectReplayTests(unittest.TestCase):
                          patch.object(obj.object_physics, 'check', return_value={'passed': True}), \
                          patch.object(obj.da3_mask_proxy, 'check', return_value={'status':'complete','checks':{'recomputed':True}}):
                         self.assertTrue(obj.check(output)['passed'])
+                        generated = obj.run(scene_path, actions_path, object_run, da3_run,
+                                            proxy_path, root/'self-checked-run')
+                        self.assertEqual(generated['schema'], obj.SCHEMA)
+                        self.assertTrue(obj.check(root/'self-checked-run')['passed'])
                         tampered = json.loads((output/'replay.json').read_text())
                         tampered['steps'][0]['player']['yaw_deg'] = 1
                         (output/'replay.json').write_text(json.dumps(tampered))

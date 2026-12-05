@@ -157,37 +157,56 @@ def _static_object_clear(geometry, u, foot, v, obj, overlay, inferred_support=()
     return not any((i, j, h) in overlay for i in xs for j in zs for h in hs)
 
 
-def replay(scene, object_shape, proxy_artifact, actions_doc):
-    actions = actions_doc.get('actions') if isinstance(actions_doc, dict) else None
-    if not isinstance(actions, list) or not actions:
-        raise ValueError('action script must contain a nonempty actions list')
-    if object_shape.get('movable') is not True:
-        raise ValueError('object proxy is immovable; refusing to override DA3 mobility decision')
-    proxy = proxy_artifact.get('proxy', {})
-    residual = {tuple(map(int, row)) for row in proxy.get('residual_object_voxels_xzh', [])}
-    inferred = {tuple(map(int, row)) for row in proxy.get('inferred_object_support_cells_xz', [])}
-    original_geometry = fp.DA3GridGeometry(scene)
-    if not residual <= original_geometry.obstacles:
-        raise ValueError('proxy residual voxels are not present in the immutable scene')
-    runtime_scene = json.loads(json.dumps(scene))
-    runtime_scene['static_geometry']['voxels_xzh'] = [
-        row for row in scene['static_geometry']['voxels_xzh'] if tuple(row) not in residual]
-    geometry = fp.DA3GridGeometry(runtime_scene)
-    overlay = geometry.obstacles
-    obj = _project_object(geometry, object_shape)
-    if not _static_object_clear(geometry, *obj['position_grid_m'], obj, overlay, inferred):
-        raise ValueError('initial object proxy lacks observed floor support or clear static volume')
-    state = fp.initial_state(geometry, actions_doc)
-    initial = {'player': state, 'object': json.loads(json.dumps(obj))}
-    steps = []
-    for index, action in enumerate(actions):
-        player_step = fp.advance(geometry, state, action, index)
+class ObjectPlayerSession:
+    """Incremental deterministic replay; each advance consumes one action."""
+
+    def __init__(self, scene, object_shape, proxy_artifact, actions_doc):
+        actions = actions_doc.get('actions') if isinstance(actions_doc, dict) else None
+        if not isinstance(actions, list) or not actions:
+            raise ValueError('action script must contain a nonempty actions list')
+        if object_shape.get('movable') is not True:
+            raise ValueError('object proxy is immovable; refusing to override DA3 mobility decision')
+        proxy = proxy_artifact.get('proxy', {})
+        residual = {tuple(map(int, row)) for row in proxy.get('residual_object_voxels_xzh', [])}
+        inferred = {tuple(map(int, row)) for row in proxy.get('inferred_object_support_cells_xz', [])}
+        original_geometry = fp.DA3GridGeometry(scene)
+        if not residual <= original_geometry.obstacles:
+            raise ValueError('proxy residual voxels are not present in the immutable scene')
+        runtime_scene = json.loads(json.dumps(scene))
+        runtime_scene['static_geometry']['voxels_xzh'] = [
+            row for row in scene['static_geometry']['voxels_xzh'] if tuple(row) not in residual]
+        self.geometry = fp.DA3GridGeometry(runtime_scene)
+        self.overlay = self.geometry.obstacles
+        self.inferred = inferred
+        self.object = _project_object(self.geometry, object_shape)
+        if not _static_object_clear(self.geometry, *self.object['position_grid_m'], self.object,
+                                    self.overlay, inferred):
+            raise ValueError('initial object proxy lacks observed floor support or clear static volume')
+        self.actions = actions
+        self.state = fp.initial_state(self.geometry, actions_doc)
+        self.initial = {'player': self.state, 'object': json.loads(json.dumps(self.object))}
+        self.index = 0
+
+    @property
+    def done(self):
+        return self.index >= len(self.actions)
+
+    def advance(self, action=None):
+        """Consume exactly the next semantic action, optionally checking its value."""
+        if self.done:
+            raise StopIteration('all semantic actions have been consumed')
+        index = self.index
+        expected = self.actions[index]
+        if action is not None and action != expected:
+            raise ValueError('action does not match the next semantic action')
+        action = expected
+        player_step = fp.advance(self.geometry, self.state, action, index)
         next_player = player_step['player']
         dt = float(action['dt_s'])
-        old_u, old_foot, old_v = obj['position_grid_m']
-        old_vel = obj['velocity_grid_m_s']
+        old_u, old_foot, old_v = self.object['position_grid_m']
+        old_vel = self.object['velocity_grid_m_s']
         # Integrate gravity and horizontal friction deterministically.
-        vy = obj['velocity_y_m_s'] - fp.GRAVITY_M_S2 * dt
+        vy = self.object['velocity_y_m_s'] - fp.GRAVITY_M_S2 * dt
         next_foot = old_foot + vy * dt
         if next_foot <= 0:
             next_foot, vy = 0.0, 0.0
@@ -200,12 +219,12 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
         # Player blocks against static first. Resolve object contact from actual
         # displacement, then apply an inelastic push impulse along motion.
         pu, pf, pv = next_player['grid_position_m']
-        prior_u, prior_v = state['grid_position_m'][0], state['grid_position_m'][2]
+        prior_u, prior_v = self.state['grid_position_m'][0], self.state['grid_position_m'][2]
         du, dv = pu-prior_u, pv-prior_v
-        prior_foot = state['grid_position_m'][1]
+        prior_foot = self.state['grid_position_m'][1]
         had_player_contact = False
-        if _swept_overlap(prior_u, prior_v, pu, pv, geometry.radius, obj,
-                          prior_foot, pf, old_foot, next_foot, geometry.height):
+        if _swept_overlap(prior_u, prior_v, pu, pv, self.geometry.radius, self.object,
+                          prior_foot, pf, old_foot, next_foot, self.geometry.height):
             had_player_contact = True
             # Use the first-contact tangent only; a step ending past the proxy
             # cannot create an impulse in the far-side direction.
@@ -214,23 +233,23 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
                 norm = math.hypot(du, dv)
                 nx += du/norm * min(speed * dt * .65, .25)
                 nz += dv/norm * min(speed * dt * .65, .25)
-                impulse = obj['mass_kg'] * speed
-                vx += du/norm * impulse / obj['mass_kg']
-                vz += dv/norm * impulse / obj['mass_kg']
+                impulse = self.object['mass_kg'] * speed
+                vx += du/norm * impulse / self.object['mass_kg']
+                vz += dv/norm * impulse / self.object['mass_kg']
                 contacts.append({'type': 'player_object_contact', 'normal_grid': [du/norm, dv/norm],
                                  'relative_speed_m_s': round(speed, 7),
                                  'impulse_kg_m_s': round(impulse, 7)})
             # Prevent interpenetration; retain the pre-step location if the
             # candidate object position cannot resolve the capsule overlap.
-            if (_overlap(pu, pv, geometry.radius, {**obj, 'position_grid_m': [nx, next_foot, nz]}) and
-                    _vertical_overlap(pf, geometry.height, next_foot, obj['dimensions_m'][1])):
+            if (_overlap(pu, pv, self.geometry.radius, {**self.object, 'position_grid_m': [nx, next_foot, nz]}) and
+                    _vertical_overlap(pf, self.geometry.height, next_foot, self.object['dimensions_m'][1])):
                 nx, nz, vx, vz = old_u, old_v, 0.0, 0.0
                 contacts.append({'type': 'object_player_blocked'})
         # Reject static-geometry penetration; the immovable environment wins.
         # The checked inferred cells form a fixed object-only support region.
         # This lets the proxy settle and move slightly over its occluded
         # starting footprint without expanding support into unknown floor.
-        if not _static_object_clear(geometry, nx, next_foot, nz, obj, overlay, inferred):
+        if not _static_object_clear(self.geometry, nx, next_foot, nz, self.object, self.overlay, self.inferred):
             nx, nz, next_foot, vx, vz, vy = old_u, old_v, old_foot, 0.0, 0.0, 0.0
             contacts.append({'type': 'static_scene_contact', 'response': 'blocked_inelastic'})
         if had_player_contact and math.hypot(nx-old_u, nz-old_v) > EPS:
@@ -238,27 +257,35 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
                              'to_grid_m': [nx, nz]})
         if next_foot == 0:
             contacts.append({'type': 'floor_contact', 'response': 'settled'})
-        obj['position_grid_m'] = [round(nx, 7), round(next_foot, 7), round(nz, 7)]
-        obj['velocity_grid_m_s'] = [round(vx, 7), round(0.0 if next_foot == 0 else vy, 7), round(vz, 7)]
-        obj['velocity_y_m_s'] = round(0.0 if next_foot == 0 else vy, 7)
-        if (_overlap(pu, pv, geometry.radius, obj) and
-                _vertical_overlap(pf, geometry.height, obj['position_grid_m'][1],
-                                  obj['dimensions_m'][1])):
+        self.object['position_grid_m'] = [round(nx, 7), round(next_foot, 7), round(nz, 7)]
+        self.object['velocity_grid_m_s'] = [round(vx, 7), round(0.0 if next_foot == 0 else vy, 7), round(vz, 7)]
+        self.object['velocity_y_m_s'] = round(0.0 if next_foot == 0 else vy, 7)
+        if (_overlap(pu, pv, self.geometry.radius, self.object) and
+                _vertical_overlap(pf, self.geometry.height, self.object['position_grid_m'][1],
+                                  self.object['dimensions_m'][1])):
             pu, pv = prior_u, prior_v
             next_player['grid_position_m'][0] = round(pu, 7)
             next_player['grid_position_m'][2] = round(pv, 7)
-            next_player['position_m'] = geometry.world_position(pu, next_player['grid_position_m'][1], pv)
-            next_player['contacts'].append({'type': 'movable_object', 'object_id': obj['id'], 'response': 'blocked'})
+            next_player['position_m'] = self.geometry.world_position(pu, next_player['grid_position_m'][1], pv)
+            next_player['contacts'].append({'type': 'movable_object', 'object_id': self.object['id'], 'response': 'blocked'})
         else:
-            contacts.append({'type': 'player_clear', 'object_id': obj['id']})
-        state = next_player
-        steps.append({'index': index, 'action': action, 'player': next_player,
-                      'object': json.loads(json.dumps(obj)), 'contacts': contacts})
+            contacts.append({'type': 'player_clear', 'object_id': self.object['id']})
+        self.state = next_player
+        self.index += 1
+        return {'index': index, 'action': action, 'player': next_player,
+                'object': json.loads(json.dumps(self.object)), 'contacts': contacts}
+
+
+def replay(scene, object_shape, proxy_artifact, actions_doc):
+    session = ObjectPlayerSession(scene, object_shape, proxy_artifact, actions_doc)
+    steps = []
+    while not session.done:
+        steps.append(session.advance())
     return {'schema': SCHEMA, 'implementation': 'da3-observed-grid-object-aabb-v1',
             'physics': {'density_kg_m3': DENSITY, 'friction': FRICTION,
                         'restitution': RESTITUTION, 'gravity_m_s2': fp.GRAVITY_M_S2,
                         'source': 'issue36_uniform_proxy_rules'},
-            'initial': initial, 'steps': steps,
+            'initial': session.initial, 'steps': steps,
             'limitations': ['upright axis-aligned box proxy only; no rotation solver',
             'player remains limited to observed DA3 floor and checked runtime static occupancy',
             'runtime collision overlay removes only checked residual object voxels',

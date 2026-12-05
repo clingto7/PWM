@@ -53,6 +53,38 @@ class MultiviewObjectReplayTests(unittest.TestCase):
         self.assertFalse(replay._static_object_clear(geometry, .85, 0., .75, obj, overlay))
         self.assertNotIn((7, 7), geometry.floor)
 
+    def test_incremental_session_matches_batch_and_advances_one_action(self):
+        data = scene()
+        data['static_geometry']['voxels_xzh'].append([7, 7, 0])
+        actions = {'initial_position_grid_m': [.75, .15],
+                   'actions': [action(forward=1), action(), action(forward=-1)]}
+        shape = proxy()['proxy']
+        artifact_proxy = proxy()
+        expected = replay.replay(data, shape, artifact_proxy, actions)
+        session = replay.ObjectPlayerSession(data, shape, artifact_proxy, actions)
+        self.assertEqual(session.index, 0)
+        self.assertEqual(session.initial, expected['initial'])
+        self.assertEqual(session.advance(), expected['steps'][0])
+        self.assertEqual(session.index, 1)
+        self.assertFalse(session.done)
+        self.assertEqual(session.advance(actions['actions'][1]), expected['steps'][1])
+        self.assertEqual(session.index, 2)
+        self.assertEqual(session.advance(), expected['steps'][2])
+        self.assertTrue(session.done)
+        with self.assertRaises(StopIteration):
+            session.advance()
+
+    def test_incremental_session_rejects_non_next_action_without_advancing(self):
+        data = scene()
+        data['static_geometry']['voxels_xzh'].append([7, 7, 0])
+        actions = {'actions': [action(), action(forward=1)]}
+        session = replay.ObjectPlayerSession(data, proxy()['proxy'], proxy(), actions)
+        with self.assertRaisesRegex(ValueError, 'next semantic action'):
+            session.advance(action(forward=-1))
+        self.assertEqual(session.index, 0)
+        self.assertEqual(session.advance(), replay.replay(
+            data, proxy()['proxy'], proxy(), actions)['steps'][0])
+
     def test_idle_object_keeps_fixed_inferred_support(self):
         data = scene(); data['floor']['cells_xz'].remove([7, 7])
         data['static_geometry']['voxels_xzh'].append([7, 7, 0])

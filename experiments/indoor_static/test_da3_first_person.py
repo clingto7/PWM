@@ -1,0 +1,82 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from experiments.indoor_static import da3_first_person as fp
+
+
+def scene(width=12, depth=12, obstacles=()):
+    return {'schema': 'pwm.da3-indoor-static-scene.v1',
+            'coordinate_convention': {'x': 'right', 'y': 'up', 'z': 'forward', 'units': 'meters'},
+            'floor': {'plane': [0, 1, 0, 0], 'cell_size_m': .1,
+                      'cells_xz': [[x, z] for x in range(width) for z in range(depth)]},
+            'static_geometry': {'voxels_xzh': [list(cell) for cell in obstacles]}}
+
+
+def action(right=0, forward=0, jump=False, dt=.1, look=(0, 0)):
+    return {'move': {'right': right, 'forward': forward}, 'jump': jump,
+            'dt_s': dt, 'look_delta_deg': list(look)}
+
+
+class DA3FirstPersonTest(unittest.TestCase):
+    def test_walk_is_supported_and_camera_stays_upright(self):
+        result = fp.replay(scene(), {'actions': [action(forward=1)]})
+        player = result['steps'][0]['player']
+        self.assertTrue(player['grounded'])
+        self.assertTrue(player['upright'])
+        self.assertEqual(player['camera_up'], [0, 1, 0])
+        self.assertAlmostEqual(player['grid_position_m'][2], .55)
+
+    def test_jump_lifts_player_then_lands_on_observed_floor(self):
+        result = fp.replay(scene(), {'actions': [action(jump=True)] + [action()] * 11})
+        heights = [step['player']['grid_position_m'][1] for step in result['steps']]
+        self.assertGreater(max(heights), .2)
+        self.assertEqual(heights[-1], 0)
+        self.assertTrue(result['steps'][-1]['player']['grounded'])
+        self.assertTrue(all(step['player']['upright'] for step in result['steps']))
+
+    def test_capsule_cannot_walk_through_observed_voxel_wall(self):
+        wall = [(5, z, 0) for z in range(12)]
+        doc = {'initial_position_grid_m': [.25, .55],
+               'actions': [action(right=1, dt=.25)]}
+        result = fp.replay(scene(obstacles=wall), doc)
+        player = result['steps'][0]['player']
+        self.assertLess(player['grid_position_m'][0], .5)
+        self.assertTrue(any(c['type'] == 'observed_obstacle' for c in player['contacts']))
+
+    def test_unknown_floor_gap_blocks_footprint_even_during_jump(self):
+        cells = [[x, z] for x in range(-5, 8) for z in range(-5, 8) if not (4 <= x <= 5)]
+        sample = scene()
+        sample['floor']['cells_xz'] = cells
+        doc = {'initial_position_grid_m': [.15, .35],
+               'actions': [action(right=1, jump=True, dt=.25)]}
+        result = fp.replay(sample, doc)
+        player = result['steps'][0]['player']
+        self.assertLess(player['grid_position_m'][0], .22)
+        self.assertTrue(any(c['type'] == 'unknown_or_unsupported_floor' for c in player['contacts']))
+
+    def test_replay_package_checker_recomputes_and_detects_tampering(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_path, actions_path = root / 'scene.json', root / 'actions.json'
+            output = root / 'replay'
+            scene_path.write_text(json.dumps(scene()))
+            actions_path.write_text(json.dumps({'actions': [action(forward=.2)]}))
+            fp.run(scene_path, actions_path, output)
+            self.assertTrue(fp.check(output)['passed'])
+            record_path = output / 'replay.json'
+            record = json.loads(record_path.read_text())
+            record['steps'][0]['player']['upright'] = False
+            record_path.write_text(json.dumps(record))
+            self.assertFalse(fp.check(output)['passed'])
+            for child in output.iterdir():
+                child.unlink()
+            output.rmdir()
+            fp.run(scene_path, actions_path, output)
+            (output / 'unexpected.txt').write_text('extra')
+            self.assertFalse(fp.check(output)['passed'])
+
+
+if __name__ == '__main__':
+    unittest.main()

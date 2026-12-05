@@ -30,6 +30,36 @@ directory while verifying that linkage, array integrity, hashes, and exact
 output inventory. This stage establishes no claim
 that any proposal is a movable object.
 
+## DA3 cross-view candidate association
+
+`da3_multiview_association.py` combines a checked framewise proposal run with
+the matching DA3 observation and sparse RGB package. It first rejects masks
+that are too small, touch the image edge, cover too much of the frame, or do
+not extend into the lower part of a first-person image. These generic
+compactness and grounding criteria follow the existing single-image object
+candidate rule. It then checks exact DA3 RGB preprocessing, backprojects
+eligible masks into shared frame-zero coordinates, and seeks consistent
+geometry in at least three views. The artifact records each candidate's
+eligibility measurements and reasons for abstention.
+
+```sh
+python3 -m experiments.indoor_objects.da3_multiview_association run \
+  --proposals path/to/framewise-proposals \
+  --da3 path/to/da3-observation \
+  --rgb path/to/sparse-rgb \
+  --output path/to/association
+python3 -m experiments.indoor_objects.da3_multiview_association check \
+  --artifact path/to/association \
+  --proposals path/to/framewise-proposals \
+  --da3 path/to/da3-observation \
+  --rgb path/to/sparse-rgb
+```
+
+The checker recomputes the association from authenticated inputs. An
+`associated` result is a consistent visual hypothesis, not proof that the
+object can move; movement still requires a supported collision proxy and
+contact replay. An `abstained` result is retained as a pipeline failure.
+
 `object_physics.py` consumes a saved #32 `scene.json`, its anchor RGB image, a
 semantic action script, and optionally class-agnostic mask proposals. It does
 not read Doom/source-engine state, depth, or per-scene object labels. The

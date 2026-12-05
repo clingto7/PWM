@@ -2,7 +2,10 @@ import unittest
 
 import numpy as np
 
-from experiments.indoor_objects.da3_multiview_association import robust_geometry
+from experiments.indoor_objects.da3_multiview_association import (
+    associate_candidates,
+    robust_geometry,
+)
 
 
 class RobustGeometryTests(unittest.TestCase):
@@ -34,6 +37,24 @@ class RobustGeometryTests(unittest.TestCase):
         depth[1, :3] = 1.0
         with self.assertRaisesRegex(ValueError, 'discontinuous'):
             robust_geometry(mask, depth, intrinsics, extrinsics)
+
+    def test_association_requires_three_independent_consistent_views(self):
+        frames = []
+        for index in range(4):
+            frames.append({'candidates': [{'status': 'candidate', 'proposal_index': index,
+                                           'mask_sha256': str(index), 'sam2_iou_score': 0.95,
+                                           'centroid_world': [1.0 + index * 0.01, 0.5, 2.0],
+                                           'bounds_world': [[0.8, 0.3, 1.8], [1.2, 0.7, 2.2]],
+                                           'world_points_sample': [[1.0, 0.5, 2.0]]}]})
+
+        result = associate_candidates(frames)
+
+        self.assertIsNotNone(result['selected'])
+        self.assertEqual(result['selected']['independent_view_support'], 4)
+        self.assertGreaterEqual(result['selected']['confidence'], 0.78)
+
+        result = associate_candidates(frames[:2])
+        self.assertIsNone(result['selected'])
 
 
 if __name__ == '__main__':

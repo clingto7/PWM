@@ -48,19 +48,31 @@ def fit_floor_support(
     if grid_size <= 0 or not np.isfinite(grid_size):
         raise ValueError("grid_size must be finite and positive")
 
-    all_points, candidate_points, candidate_pixels, counts = [], [], [], []
+    camera_points_by_frame, masks, counts = [], [], []
     height, width = depth.shape[1:]
-    for frame, (image, k) in enumerate(zip(depth, intrinsics)):
+    for image, k in zip(depth, intrinsics):
         camera_points, valid = backproject_depth(image, k)
-        shared = camera_to_shared_world(camera_points[None, ...], extrinsics[frame])[0]
+        camera_points_by_frame.append(camera_points)
+        masks.append(valid)
+        counts.append(len(camera_points))
+
+    # Pad the variable valid-pixel counts so the shared transform always uses
+    # frame 0 as its common anchor, just like camera_centers_shared_world.
+    max_count = max(counts, default=0)
+    padded = np.zeros((len(counts), max_count, 3), dtype=np.float64)
+    for frame, camera_points in enumerate(camera_points_by_frame):
+        padded[frame, :len(camera_points)] = camera_points
+    transformed = camera_to_shared_world(padded, extrinsics)
+
+    candidate_points, candidate_pixels = [], []
+    for frame, (image, valid, count) in enumerate(zip(depth, masks, counts)):
+        shared = transformed[frame, :count]
         rows, cols = np.nonzero(valid)
-        all_points.append(shared)
         lower = rows >= int(height * 0.55)
         near = image[rows, cols] <= 12.0
         keep = lower & near & np.isfinite(shared).all(axis=1)
         candidate_points.append(shared[keep])
         candidate_pixels.append(np.stack((cols[keep], rows[keep]), axis=1))
-        counts.append(len(shared))
     camera_centers = camera_centers_shared_world(extrinsics)
     points = np.concatenate(candidate_points, axis=0)
     if len(points) < 30:
@@ -105,7 +117,6 @@ def fit_floor_support(
     residual = np.abs(inlier_points @ normal + offset)
 
     frames = []
-    cursor = 0
     for index, (candidate, pixels) in enumerate(zip(candidate_points, candidate_pixels)):
         count = len(candidate)
         local_residual = np.abs(candidate @ normal + offset)
@@ -124,7 +135,6 @@ def fit_floor_support(
             "candidate_count": count,
             "inlier_count": int(observed.sum()),
         })
-        cursor += count
     return FloorSupport(
         plane=np.array([*normal, offset * scale]),
         valid_point_count=int(sum(counts)),

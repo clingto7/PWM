@@ -9,6 +9,7 @@ approximate. No game-engine state or per-scene object annotations are read.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import tempfile
@@ -35,6 +36,15 @@ PLAYER_RADIUS = 0.18
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def prepare_visual_rgba(image, mask):
+    """Load the sibling crop helper independently of the caller's sys.path."""
+    source = Path(__file__).with_name('skeleton_mesh_bridge.py')
+    spec = importlib.util.spec_from_file_location('pwm_skeleton_mesh_bridge', source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.prepare_rgba(image, mask)
 
 
 def save(path, value):
@@ -484,9 +494,8 @@ def build_visual_candidate(rgb_path, mask_path, baseline_obj, output, scene=None
         if selected_pixels_hash!=baseline_obj['inference'].get('selected_mask_pixels_sha256'):
             raise ValueError('selected proposal pixels differ from #36 inference mask')
         record['selected_mask_pixels_sha256']=selected_pixels_hash
-        from skeleton_mesh_bridge import prepare_rgba
         rgba_path=output/'visual_input.png'
-        rgba,crop=prepare_rgba(rgb_path,proposals[proposal_index])
+        rgba,crop=prepare_visual_rgba(rgb_path,proposals[proposal_index])
         rgba.save(rgba_path)
         record['visual_input_sha256']=sha(rgba_path)
         candidate=output/'visual_candidate.glb'
@@ -693,8 +702,7 @@ def check(out):
         except Exception:
             checks['visual_provenance']=False
         try:
-            from skeleton_mesh_bridge import prepare_rgba
-            expected_crop,crop=prepare_rgba(paths[1],proposals[index])
+            expected_crop,crop=prepare_visual_rgba(paths[1],proposals[index])
             with Image.open(out/'visual_input.png') as actual_crop:
                 checks['visual_provenance'] &= (crop==visual.get('crop')
                     and np.array_equal(np.asarray(actual_crop.convert('RGBA')),np.asarray(expected_crop.convert('RGBA')))

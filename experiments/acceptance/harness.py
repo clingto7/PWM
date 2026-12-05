@@ -77,6 +77,59 @@ def _source_manifest(name, pipeline):
         return None
 
 
+def _source_anchor(name, pipeline, scene):
+    """Resolve the scene's anchor image from the route's verified source manifest."""
+    manifest_path = _source_manifest(name, pipeline)
+    if not manifest_path:
+        return None
+    try:
+        manifest = read_json(manifest_path)
+        anchor = scene.get('evidence', {}).get('anchor_view')
+        frames = manifest.get('frames')
+        if not isinstance(anchor, str) or not isinstance(frames, list):
+            return None
+        matches = [frame for frame in frames
+                   if isinstance(frame, dict) and frame.get('file') == anchor]
+        if len(matches) != 1:
+            return None
+        relative = Path(anchor)
+        expected_hash = matches[0].get('sha256')
+        if relative.is_absolute() or '..' in relative.parts or not isinstance(expected_hash, str):
+            return None
+        source = (manifest_path.parent / anchor).resolve()
+        if not source.is_file() or sha(source) != expected_hash:
+            return None
+        return source
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _object_run_binding_matches(object_path, binding):
+    if not object_path or not isinstance(binding, dict):
+        return False
+    replay_file, manifest_file = object_path / 'replay.json', object_path / 'manifest.json'
+    try:
+        return (isinstance(binding.get('path'), str) and
+                Path(binding['path']).resolve() == object_path.resolve() and
+                replay_file.is_file() and manifest_file.is_file() and
+                binding.get('replay_sha256') == sha(replay_file) and
+                binding.get('manifest_sha256') == sha(manifest_file))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _first_frame_matches(v2v, ledger, source_anchor):
+    if not isinstance(ledger, dict) or not source_anchor:
+        return False
+    first_frame = resolve(v2v, ledger.get('first_frame_path'))
+    try:
+        return bool(first_frame and first_frame.is_file() and
+                    first_frame.resolve() == source_anchor.resolve() and
+                    ledger.get('first_frame_sha256') == sha(source_anchor))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def run_heldout(scene_path, source_manifest, capture_root):
     command = [sys.executable, str(Path(__file__).with_name('heldout.py')),
                str(scene_path), str(source_manifest), str(capture_root)]
@@ -204,6 +257,10 @@ def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thr
                  and replay.get('scene_sha256') == scene_hash
                  and obj.get('scene_sha256') == scene_hash
                  and ledger.get('scene_sha256') == scene_hash)
+    object_binding = ledger.get('object_run') if isinstance(ledger, dict) else None
+    object_binding_ok = _object_run_binding_matches(object_path, object_binding)
+    source_anchor = _source_anchor(name, pipeline, scene) if pipeline else None
+    first_frame_ok = _first_frame_matches(v2v, ledger, source_anchor)
     extent = scene.get('trusted_extent', {})
     trusted = bool(extent.get('source') and extent.get('area_m2', 0) > 0 and
                    extent.get('polygon_xz_m'))
@@ -221,7 +278,8 @@ def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thr
               'controller': results.get('controller', {'passed': True})['passed'],
               'object': results['object']['passed'], 'v2v': results['v2v']['passed'],
               'semantic_action_class': _action_class(actions) is not None,
-              'scene_action_links': links, 'bounded_trusted_extent': trusted,
+              'scene_action_links': links, 'object_run_binding': object_binding_ok,
+              'first_frame_source_binding': first_frame_ok, 'bounded_trusted_extent': trusted,
               **behavior, 'generated_video_verified': model_video is not None,
               'elapsed_threshold': bool(elapsed_ok),
               'held_out_doorway_and_column': doorway_column,

@@ -102,6 +102,45 @@ class PreflightTests(unittest.TestCase):
             broken = root / 'missing'
             self.assertIsNone(harness._source_manifest('single', broken))
 
+    def test_object_run_binding_requires_exact_directory_and_artifact_digests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            object_run = root / 'object-run'
+            replay = write(object_run / 'replay.json', {'steps': []})
+            manifest = write(object_run / 'manifest.json', {'outputs_sha256': {}})
+            binding = {'path': str(object_run.resolve()),
+                       'replay_sha256': harness.sha(replay),
+                       'manifest_sha256': harness.sha(manifest)}
+            self.assertTrue(harness._object_run_binding_matches(object_run, binding))
+            changed_path = dict(binding, path=str((root / 'other-object-run').resolve()))
+            self.assertFalse(harness._object_run_binding_matches(object_run, changed_path))
+            changed_replay_hash = dict(binding, replay_sha256='0' * 64)
+            self.assertFalse(harness._object_run_binding_matches(object_run, changed_replay_hash))
+            replay.write_text('{"steps":[1]}')
+            self.assertFalse(harness._object_run_binding_matches(object_run, binding))
+
+    def test_first_frame_must_be_the_source_manifest_anchor_and_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipeline = root / 'single'
+            source = root / 'observations'
+            frame = write(source / 'anchor.ppm', {'fixture': 'source-frame'})
+            write(source / 'manifest.json', {'frames': [{'file': 'anchor.ppm',
+                'sha256': harness.sha(frame)}]})
+            write(pipeline / 'scene-chain' / 'chain.json',
+                  {'inputs': {'observation_directory': str(source)}})
+            scene = {'evidence': {'anchor_view': 'anchor.ppm'}}
+            anchor = harness._source_anchor('single', pipeline, scene)
+            self.assertEqual(anchor, frame.resolve())
+            ledger = {'first_frame_path': str(frame.resolve()),
+                      'first_frame_sha256': harness.sha(frame)}
+            self.assertTrue(harness._first_frame_matches(root / 'v2v', ledger, anchor))
+            duplicate = write(root / 'copy.ppm', {'fixture': 'source-frame'})
+            ledger['first_frame_path'] = str(duplicate.resolve())
+            self.assertFalse(harness._first_frame_matches(root / 'v2v', ledger, anchor))
+            ledger.update(first_frame_path=str(frame.resolve()), first_frame_sha256='0' * 64)
+            self.assertFalse(harness._first_frame_matches(root / 'v2v', ledger, anchor))
+
     def test_missing_truth_and_invalid_or_below_threshold_metrics_fail_closed(self):
         missing = {'valid': False, 'metrics': {}}
         self.assertEqual(harness._heldout_checks(missing, {

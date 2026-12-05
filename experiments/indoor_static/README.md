@@ -82,8 +82,8 @@ the later player-controller, object and V2V tickets extend the same direction.
 A package with one RGB frame enters the same scene, action-replay, and RGB-proxy
 stages. Its floor/wall seam is a single-view hypothesis: the camera pose is set
 to level and the 1.6 m eye-height prior sets metric scale. The trusted polygon
-is shrunk by two player radii and is explicitly limited to the visible floor
-fan. Every scene records its inference mode, pose/scale source, boundary rays,
+is shrunk by two player radii and capped at two prior eye heights (3.2 m),
+within the visible floor fan. Every scene records its inference mode, pose/scale source, boundary rays,
 and limitations. Source WADs, diagnostics, engine pose, and depth stay outside
 the inference input. Single-view proxy wall appearance is not collision truth;
 the finite action check verifies that the scripted move completes on the

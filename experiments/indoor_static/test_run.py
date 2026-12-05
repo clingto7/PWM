@@ -1,6 +1,7 @@
 """External behavior of the multiview indoor static-scene tracer bullet."""
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,8 @@ class IndoorStaticChainTest(unittest.TestCase):
             self.assertEqual(len(scene['evidence']['contributing_views']), 1)
             self.assertIn('single-view walls are not collision-certified', scene['evidence']['limitations'])
             self.assertEqual(scene['static_collision']['wall_segments_m'], [])
+            self.assertLessEqual(max(math.hypot(ray['x_m'], ray['z_m'])
+                                     for ray in scene['evidence']['boundary_rays']), 3.20001)
             replay = json.loads((output / 'replay.json').read_text())
             self.assertEqual(replay['outcome'], 'finite_success')
             report = subprocess.run([sys.executable, SCRIPT, 'check', output],

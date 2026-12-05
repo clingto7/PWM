@@ -34,6 +34,7 @@ MOVE_DT_S = 0.1
 PARAMETERS = {
     'eye_height_m': EYE_HEIGHT_M, 'player_radius_m': PLAYER_RADIUS_M,
     'max_range_m': MAX_RANGE_M, 'wall_height_m': WALL_HEIGHT_M,
+    'single_view_max_range_m': 2 * EYE_HEIGHT_M,
     'min_floor_fraction': MIN_FLOOR_FRACTION, 'min_registered_views': MIN_REGISTERED_VIEWS,
     'min_seam_contrast': MIN_SEAM_CONTRAST,
     'min_texture_correlation': MIN_TEXTURE_CORRELATION,
@@ -399,10 +400,18 @@ def infer_scene(manifest, images, hashes):
     # seam/range estimates. The resulting footprint is a conservative proxy.
     if len(images) == 1:
         shrink = PLAYER_RADIUS_M * 2
-        rays = [{'column': ray['column'], 'edge_row': ray['edge_row'],
-                 'x_m': round(ray['x_m'] * max(0.0, 1 - shrink / max(abs(ray['x_m']), ray['z_m'])), 5),
-                 'z_m': round(max(0.0, ray['z_m'] - shrink), 5),
-                 'range_clipped': ray['range_clipped']} for ray in rays]
+        bounded = []
+        for ray in rays:
+            radial = math.hypot(ray['x_m'], ray['z_m'])
+            # One view cannot triangulate depth. Keep only a near-camera fan
+            # within two eye heights, even when the seam implies a distant wall.
+            reach = min(max(0.0, radial - shrink), PARAMETERS['single_view_max_range_m'])
+            scale = reach / radial if radial else 0.0
+            bounded.append({**ray, 'x_m': round(ray['x_m'] * scale, 5),
+                            'z_m': round(ray['z_m'] * scale, 5),
+                            'range_clipped': ray['range_clipped'] or
+                            radial - shrink > PARAMETERS['single_view_max_range_m']})
+        rays = bounded
     polygon = [[0.0, 0.0]] + [[ray['x_m'], ray['z_m']] for ray in rays]
     area = abs(sum(polygon[i][0] * polygon[(i + 1) % len(polygon)][1] -
                    polygon[(i + 1) % len(polygon)][0] * polygon[i][1]
@@ -451,6 +460,7 @@ def infer_scene(manifest, images, hashes):
                                          'registered overlap supports only an anchor-local floor patch',
                                          'clipped rays are interaction boundaries, not measured walls',
                                          'single RGB scale and pose use fixed priors; extent is shrunk by two player radii',
+                                         'single RGB interaction rays are capped at two prior eye heights',
                                          'single-view walls are not collision-certified']}}
 
 

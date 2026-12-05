@@ -127,3 +127,23 @@ unattended manifest and hash-bound human review are valid. Missing real model ru
 held-out evidence, or review remain fail-closed as `status: incomplete`.
 The development sample must be a JSON object with a `frames` array of unique
 `sha256` entries; opaque sample files cannot establish held-out independence.
+
+## DA3 artifact observations
+
+`da3.py` provides a read-only check for the separate metric-depth DA3 route.
+It rechecks the scene, first-person replay, and neutral RGB proxy, then records
+supported scripted positions, observed static contacts, and jump/landing
+transitions. A checked DA3 object replay can be supplied for contact-linked
+object displacement. The evaluator binds all supplied stages to the same
+scene and action script; changed intermediates fail their deterministic checks.
+
+```sh
+python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
+  [--object-replay-run OBJECT_REPLAY_RUN]
+```
+
+This command reports observations and abstentions. It is not the #40 gate.
+DA3 scenes currently lack independently labeled doorway/column landmarks, and
+no checked transform binds #31 Doom held-out coordinates to the DA3 grid.
+Caller-supplied held-out diagnostics therefore remain unobserved, even if they
+claim an engine source. Doom also supplies no movable-object physics truth.

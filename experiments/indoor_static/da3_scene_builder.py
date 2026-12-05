@@ -66,10 +66,11 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
 
     prediction = load_prediction(prediction_npz)
     support = fit_floor_support(prediction.depth, prediction.intrinsics, prediction.extrinsics)
-    # fit_floor_support exposes its eye-height normalization; undo it because
-    # this builder's input has already passed DA3's explicit metric check.
+    # DA3 declares metric depth, but its estimated eye-to-floor distance can
+    # differ from the scene-independent 1.6 m player prior. Apply the recorded
+    # calibration to geometry and collision so the proxy camera agrees with
+    # the input viewpoint. Keep both raw and calibrated scales in provenance.
     plane = support.plane.copy()
-    plane[3] /= support.scale
     normal = plane[:3] / np.linalg.norm(plane[:3])
     plane[3] /= np.linalg.norm(support.plane[:3])
     origin = -plane[3] * normal
@@ -102,7 +103,7 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     points = np.concatenate([
         transformed[index, :count]
         for index, count in enumerate(counts_by_frame)
-    ], axis=0)
+    ], axis=0) * support.scale
     floor_evidence = np.concatenate(floor_flags, axis=0)
     signed_height = _dot_points(points, normal) + plane[3]
     floor = floor_evidence & (np.abs(signed_height) <= FLOOR_TOLERANCE_M)
@@ -175,7 +176,10 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     scene = {
         "schema": SCHEMA,
         "coordinate_convention": {"x": "right", "y": "up", "z": "forward", "units": "meters"},
-        "source": {"kind": "verified_metric_da3_depth", "prediction_file": Path(prediction_npz).name},
+        "source": {"kind": "verified_metric_da3_depth", "prediction_file": Path(prediction_npz).name,
+                   "eye_height_calibration": {"target_eye_height_m": 1.6,
+                                              "raw_model_eye_height_m": support.model_camera_height,
+                                              "depth_to_scene_scale": support.scale}},
         "floor": {"plane": [*normal.tolist(), float(plane[3])],
                   "observed_cell_count": len(floor_cells), "cell_size_m": cell_m,
                   "cells_xz": [list(cell) for cell in floor_cells]},

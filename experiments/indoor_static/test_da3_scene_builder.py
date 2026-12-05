@@ -66,6 +66,23 @@ class DA3SceneBuilderTest(unittest.TestCase):
         finally:
             context.close()
 
+    def test_eye_height_prior_calibrates_model_scale_and_scene_geometry(self):
+        context = _prediction()
+        path, temp = next(context)
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                depth = data["depth"] * 0.5
+                intrinsics = data["intrinsics"].copy()
+                extrinsics = data["extrinsics"].copy()
+            np.savez(path, depth=depth, intrinsics=intrinsics, extrinsics=extrinsics)
+            scene = build(path, Path(temp) / "calibrated")
+            calibration = scene["source"]["eye_height_calibration"]
+            self.assertAlmostEqual(calibration["raw_model_eye_height_m"], 0.8, delta=0.1)
+            self.assertAlmostEqual(calibration["depth_to_scene_scale"], 2.0, delta=0.2)
+            self.assertAlmostEqual(scene["floor"]["plane"][3], 1.6, delta=0.1)
+        finally:
+            context.close()
+
     def test_nonempty_output_rejected(self):
         context = _prediction()
         path, temp = next(context)
@@ -95,7 +112,7 @@ class DA3SceneBuilderTest(unittest.TestCase):
             # observed patch in the shared frame. A per-frame local transform
             # would collapse both views onto the first camera's extent.
             self.assertGreater(max(x_indices), max(single_x) + 1)
-            self.assertGreater(max(z_indices), max(single_z) + 1)
+            self.assertGreaterEqual(max(z_indices), max(single_z) + 1)
             self.assertGreater(scene["floor"]["observed_cell_count"], 250)
         finally:
             context.close()

@@ -2,6 +2,8 @@
   "schema": "pwm.acceptance-thresholds.v1",
   "frozen_from_sha256": null,
   "values": {
-    "maximum_elapsed_time_s": null
+    "maximum_elapsed_time_s": null,
+    "minimum_supported_route_fraction": null,
+    "minimum_doorway_sample_passability_fraction": null
   }
 }

@@ -1,8 +1,8 @@
 """Read-only preflight for the three first-person input routes in issue #40.
 
-This tool deliberately leaves held-out geometry truth unverified. It cannot
-certify the full spec until an independent evaluation contract and real model
-outputs exist.
+It scores held-out Doom geometry independently when private diagnostics are
+configured. Full acceptance still requires measured thresholds, real model
+outputs, and human video review.
 """
 
 import argparse
@@ -56,6 +56,39 @@ def run_checker(script, arguments, *, report_has_passed=True):
         return {'passed': False, 'error': f'{type(exc).__name__}: {exc}'}
 
 
+def _source_manifest(name, pipeline):
+    """Resolve source RGB evidence from the verified route's own stage chain."""
+    chain_rel = {'single': 'scene-chain/chain.json', 'multi': 'chain.json',
+                 'video': 'reconstruction/chain.json'}[name]
+    chain_path = pipeline / chain_rel
+    try:
+        chain = read_json(chain_path)
+        observation = chain.get('inputs', {}).get('observation_directory')
+        if not isinstance(observation, str) or not observation:
+            return None
+        directory = Path(observation)
+        if not directory.is_absolute():
+            directory = chain_path.parent / directory
+        manifest = directory / 'manifest.json'
+        return manifest if manifest.is_file() else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def run_heldout(scene_path, source_manifest, capture_root):
+    command = [sys.executable, str(Path(__file__).with_name('heldout.py')),
+               str(scene_path), str(source_manifest), str(capture_root)]
+    try:
+        process = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        report = json.loads(process.stdout)
+        valid = process.returncode == 0 and report.get('valid') is True
+        return {'valid': bool(valid), 'metrics': report.get('metrics', {}),
+                'hashes': report.get('hashes', {}), 'errors': report.get('errors', [])}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {'valid': False, 'metrics': {}, 'hashes': {},
+                'errors': [f'{type(exc).__name__}: {exc}']}
+
+
 def _action_class(path):
     if path is None or not path.is_file():
         return None
@@ -107,7 +140,7 @@ def _replay_behavior(replay, object_replay, floor_y):
             'object_contact_displacement': bool(pushed)}
 
 
-def _check_input(name, entry, base, max_elapsed):
+def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thresholds=None):
     paths = {key: resolve(base, entry.get(key)) for key in ('pipeline', 'controller', 'object', 'v2v', 'actions')}
     script, scene_rel, replay_rel = PIPELINES[name]
     pipeline = paths['pipeline']
@@ -118,6 +151,14 @@ def _check_input(name, entry, base, max_elapsed):
     results['pipeline'] = (run_checker(script, ('check', pipeline))
                            if pipeline and pipeline.is_dir() else
                            {'passed': False, 'error': 'pipeline output directory missing'})
+    heldout = {'valid': False, 'metrics': {}, 'hashes': {},
+               'errors': ['held-out capture not configured']}
+    if results['pipeline']['passed'] and capture_root and scene_path and scene_path.is_file():
+        manifest = _source_manifest(name, pipeline)
+        if manifest:
+            heldout = run_heldout(scene_path, manifest, capture_root)
+        else:
+            heldout['errors'] = ['source manifest missing from pipeline stage chain']
     if name == 'multi':
         controller = paths['controller']
         results['controller'] = (run_checker('experiments/first_person/controller.py', ('check', controller))
@@ -166,6 +207,7 @@ def _check_input(name, entry, base, max_elapsed):
     elapsed = ledger.get('total_wall_s')
     elapsed_ok = (isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and
                   isinstance(max_elapsed, (int, float)) and elapsed <= max_elapsed)
+    doorway_column, geometry_ok = _heldout_checks(heldout, geometry_thresholds)
     checks = {'pipeline': results['pipeline']['passed'],
               'controller': results.get('controller', {'passed': True})['passed'],
               'object': results['object']['passed'], 'v2v': results['v2v']['passed'],
@@ -173,16 +215,40 @@ def _check_input(name, entry, base, max_elapsed):
               'scene_action_links': links, 'bounded_trusted_extent': trusted,
               **behavior, 'generated_video_verified': model_video is not None,
               'elapsed_threshold': bool(elapsed_ok),
-              # These require independent, held-out geometry evidence that the
-              # current Doom capture contract does not provide.
-              'held_out_doorway_and_column': False,
-              'held_out_geometry_thresholds': False}
+              'held_out_doorway_and_column': doorway_column,
+              'held_out_geometry_thresholds': geometry_ok}
     missing = [key for key, passed in checks.items() if not passed]
     return {'paths': {key: str(value) if value else None for key, value in paths.items()},
             'checks': checks, 'stage_results': results, 'missing_evidence': missing,
             'semantic_action_class': _action_class(actions),
             'generated_video': {'path': model_video[0], 'sha256': model_video[1]} if model_video else None,
-            'trusted_extent': extent if trusted else None}
+            'trusted_extent': extent if trusted else None,
+            'held_out_evaluation': heldout}
+
+
+def _finite_metric(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _finite_threshold(value):
+    return _finite_metric(value) and 0 <= value <= 1
+
+
+def _heldout_checks(heldout, thresholds):
+    metrics = heldout.get('metrics', {})
+    doorway_column = bool(heldout.get('valid') and
+        _finite_metric(metrics.get('doorway_sample_passability_fraction')) and
+        metrics.get('doorway_sample_passability_fraction') == 1 and
+        metrics.get('fixed_column_in_trusted_extent') is True and
+        metrics.get('fixed_column_blocked_by_wall') is True)
+    geometry = bool(heldout.get('valid') and isinstance(thresholds, dict) and
+        _finite_threshold(thresholds.get('minimum_supported_route_fraction')) and
+        _finite_threshold(thresholds.get('minimum_doorway_sample_passability_fraction')) and
+        _finite_metric(metrics.get('supported_route_fraction')) and
+        _finite_metric(metrics.get('doorway_sample_passability_fraction')) and
+        metrics['supported_route_fraction'] >= thresholds['minimum_supported_route_fraction'] and
+        metrics['doorway_sample_passability_fraction'] >= thresholds['minimum_doorway_sample_passability_fraction'])
+    return doorway_column, geometry
 
 
 def evaluate(config_path):
@@ -196,7 +262,10 @@ def evaluate(config_path):
                   thresholds.get('schema') == 'pwm.acceptance-thresholds.v1' and
                   thresholds.get('frozen_from_sha256') == sha(development))
     maximum_elapsed = thresholds.get('values', {}).get('maximum_elapsed_time_s')
-    matrix = {name: _check_input(name, config.get('inputs', {}).get(name, {}), base, maximum_elapsed)
+    geometry_thresholds = thresholds.get('values', {})
+    capture_root = resolve(base, config.get('held_out_capture'))
+    matrix = {name: _check_input(name, config.get('inputs', {}).get(name, {}), base, maximum_elapsed,
+                                 capture_root, geometry_thresholds if frozen else None)
               for name in INPUTS}
     classes = [row['semantic_action_class'] for row in matrix.values()]
     same_class = bool(classes and all(value == classes[0] and value is not None for value in classes))
@@ -215,7 +284,7 @@ def evaluate(config_path):
             'checks': checks, 'input_matrix': matrix,
             'missing_evidence': [key for key, value in checks.items() if not value],
             'human_review': review or {'status': 'pending'},
-            'limitation': 'Held-out doorway/column and geometry metrics lack an independent verified contract; no full acceptance is claimed.'}
+            'limitation': 'Doom held-out geometry scores do not establish movable-body ground truth or full room recovery; no full acceptance is claimed.'}
 
 
 def review_queue(config_path):

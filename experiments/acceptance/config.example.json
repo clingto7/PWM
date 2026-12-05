@@ -2,6 +2,7 @@
   "schema": "pwm.acceptance-config.v1",
   "development_sample": null,
   "thresholds": "thresholds.example.json",
+  "held_out_capture": null,
   "inputs": {
     "single": {"pipeline": null, "object": null, "v2v": null, "actions": null},
     "multi": {"pipeline": null, "controller": null, "object": null, "v2v": null, "actions": null},

@@ -81,10 +81,17 @@ class CaptureContractTest(unittest.TestCase):
                 self.assertLess(mean_change, 35)  # substantial RGB overlap remains
             self.assertTrue((a / "diagnostics" / "engine.json").exists())
             engine = json.loads((a / "diagnostics" / "engine.json").read_text())
+            self.assertEqual(engine['evaluation_geometry']['doorway'],
+                             {'x': 384, 'y_min': 128, 'y_max': 256})
+            self.assertEqual(engine['evaluation_geometry']['fixed_column'],
+                             {'x': 210, 'y': 180})
             survey = engine['routes']['survey']
             self.assertGreater(max(p['x'] for p in survey), 768)  # doorway and bend traversed
             self.assertGreater(max(p['y'] for p in survey), 300)  # reaches second room
             self.assertGreater(max(p['z'] for p in survey), 20)  # jump visibly changes height
+            self.assertTrue(all(p['view_height'] > 0 for p in survey))
+            self.assertTrue(all('camera_x' in p and 'camera_y' in p and 'camera_z' in p
+                                for p in engine['routes']['held_out']))
             self.assertTrue(any(o['name'] == 'ExplosiveBarrel' for o in survey[-1]['objects']))
             # The first camera should see a room through the internal sector
             # seams. An opaque midtexture there leaves the center of the image

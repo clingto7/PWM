@@ -71,15 +71,15 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     if (exclude_aligned_mask is None) != (exclusion_provenance is None):
         raise ValueError("aligned object mask and exclusion provenance must be supplied together")
     if exclude_aligned_mask is not None:
-        if len(prediction.depth) != 1 or exclude_aligned_mask.shape != prediction.depth[0].shape or exclude_aligned_mask.dtype != bool:
-            raise ValueError("aligned object mask must match a single DA3 processed image")
+        if (exclude_aligned_mask.dtype != bool or exclude_aligned_mask.shape != prediction.depth.shape):
+            raise ValueError("aligned exclusion mask stack must match all DA3 processed images")
         mask_hash = exclusion_provenance.get("selected_mask_pixels_sha256") if isinstance(exclusion_provenance, dict) else None
         if (not isinstance(mask_hash, str) or len(mask_hash) != 64 or
                 any(char not in "0123456789abcdef" for char in mask_hash)):
             raise ValueError("object mask exclusion requires authenticated provenance")
     support = fit_floor_support(
         prediction.depth, prediction.intrinsics, prediction.extrinsics,
-        exclude_masks=(exclude_aligned_mask[None, ...] if exclude_aligned_mask is not None else None))
+        exclude_masks=exclude_aligned_mask)
     # DA3 declares metric depth, but its estimated eye-to-floor distance can
     # differ from the scene-independent 1.6 m player prior. Apply the recorded
     # calibration to geometry and collision so the proxy camera agrees with
@@ -97,9 +97,7 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
         camera, valid = backproject_depth(depth, intrinsics)
         camera_clouds.append(camera)
         if exclude_aligned_mask is not None:
-            if frame_index != 0:
-                raise ValueError("object-mask exclusion requires single-frame DA3 prediction")
-            exclusion_flags.append(exclude_aligned_mask.ravel()[valid.ravel()])
+            exclusion_flags.append(exclude_aligned_mask[frame_index].ravel()[valid.ravel()])
         else:
             exclusion_flags.append(np.zeros(len(camera), dtype=bool))
         supported = np.zeros(len(camera), dtype=bool)
@@ -294,8 +292,103 @@ def _object_mask_binding(object_run: Path, source: Path, observation: dict) -> t
     return aligned, provenance
 
 
+def _association_mask_binding(association_run: Path, proposal_run: Path,
+                              rgb_source: Path, source: Path,
+                              observation: dict) -> tuple[np.ndarray, dict]:
+    """Authenticate selected multiview SAM2 masks and align to DA3 grids."""
+    try:
+        from ..indoor_objects import da3_multiview_association, multiview_proposals, da3_mask_proxy
+        from . import da3_observation
+    except ImportError:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from experiments.indoor_objects import da3_multiview_association, multiview_proposals, da3_mask_proxy
+        from experiments.indoor_static import da3_observation
+    assoc_dir, proposals_dir, rgb_dir = map(lambda p: Path(p).resolve(),
+                                             (association_run, proposal_run, rgb_source))
+    audit = da3_multiview_association.check(assoc_dir, proposals_dir, source, rgb_dir)
+    if not audit.get("passed"):
+        raise ValueError("DA3 multiview association did not pass its checker")
+    artifact = json.loads((assoc_dir / "association.json").read_text())
+    selected = artifact.get("selected")
+    if artifact.get("schema") != da3_multiview_association.SCHEMA or artifact.get("status") != "associated" or not isinstance(selected, dict):
+        raise ValueError("a checked selected DA3 multiview association is required")
+    members = selected.get("members")
+    frames = observation.get("input", {}).get("frames", [])
+    if not isinstance(members, list) or len(frames) != len(artifact.get("frames", [])) or len(frames) < 2:
+        raise ValueError("association and DA3 observation frame counts differ")
+    pdoc = json.loads((proposals_dir / "manifest.json").read_text())
+    rgb_doc = json.loads((rgb_dir / "manifest.json").read_text())
+    rgb_frames = rgb_doc.get("frames")
+    if (len(pdoc.get("frames", [])) != len(frames) or not isinstance(rgb_frames, list) or
+            len(rgb_frames) != len(frames) or
+            pdoc.get("source_frame_order") != [{"file": f.get("file"), "sha256": f.get("sha256")} for f in frames]):
+        raise ValueError("proposal, RGB, and DA3 ordered frame manifests differ")
+    if [{"file": f.get("file"), "sha256": f.get("sha256")} for f in rgb_frames] != [
+            {"file": f.get("file"), "sha256": f.get("sha256")} for f in frames]:
+        raise ValueError("RGB and DA3 ordered frame hashes differ")
+    indices = [m.get("frame_index") for m in members if isinstance(m, dict)]
+    if len(indices) != len(members) or sorted(indices) != list(range(len(frames))):
+        raise ValueError("selected association must contain exactly one member for every DA3 frame")
+    process_res = da3_observation.check(source)["parameters"]["process_res"]
+    with np.load(source / "prediction.npz", allow_pickle=False) as archive:
+        depth, processed = archive["depth"], archive["processed_images"]
+    combined = np.zeros(depth.shape, dtype=bool)
+    selected_records = []
+    for member in members:
+        index, proposal_index = member.get("frame_index"), member.get("proposal_index")
+        if type(index) is not int or type(proposal_index) is not int or not (0 <= index < len(frames)):
+            raise ValueError("selected association frame or proposal index is invalid")
+        row = pdoc["frames"][index]
+        frame = frames[index]
+        if (row.get("source_file") != frame.get("file") or row.get("source_sha256") != frame.get("sha256") or
+                rgb_frames[index].get("file") != frame.get("file") or
+                rgb_frames[index].get("sha256") != frame.get("sha256")):
+            raise ValueError("selected proposal source differs from authenticated DA3 frame order")
+        with np.load(proposals_dir / row["file"], allow_pickle=False) as proposals:
+            masks = proposals["masks"]
+        if not 0 <= proposal_index < len(masks):
+            raise ValueError("selected proposal index is out of range")
+        raw_mask = masks[proposal_index]
+        raw_hash = da3_multiview_association.mask_sha(raw_mask)
+        if raw_hash != member.get("mask_sha256"):
+            raise ValueError("selected proposal mask hash differs from association member")
+        stored_rgb = rgb_dir / frame["file"]
+        with Image.open(stored_rgb) as image:
+            source_pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        expected, first, final = da3_mask_proxy.preprocess_rgb(source_pixels, process_res)
+        if (processed.dtype != np.uint8 or processed.shape[0] != len(frames) or
+                not np.array_equal(processed[index], expected) or depth[index].shape != expected.shape[:2]):
+            raise ValueError(f"DA3 processed RGB/grid mismatch for selected frame {index}")
+        aligned = da3_mask_proxy.align_mask(raw_mask, first, final)
+        if aligned.shape != depth[index].shape:
+            raise ValueError("aligned proposal mask does not exactly match DA3 processed grid")
+        combined[index] |= aligned
+        selected_records.append({"frame_index": index, "proposal_index": proposal_index,
+                                 "source_file": frame["file"], "source_rgb_sha256": frame["sha256"],
+                                 "proposal_archive_sha256": row["sha256"],
+                                 "proposal_mask_sha256": raw_hash,
+                                 "aligned_mask_pixels_sha256": da3_multiview_association.mask_sha(aligned),
+                                 "aligned_mask_pixels": int(aligned.sum()),
+                                 "alignment": {"method": "exact_da3_preprocess_rgb_then_nearest_mask",
+                                               "process_res": process_res,
+                                               "source_size_wh": [source_pixels.shape[1], source_pixels.shape[0]],
+                                               "first_resize_wh": list(first), "depth_size_wh": list(final)}})
+    selected_records.sort(key=lambda member: (member["frame_index"], member["proposal_index"]))
+    combined_hash = hashlib.sha256(np.packbits(combined.reshape(-1), bitorder="little").tobytes()).hexdigest()
+    provenance = {"selected_mask_pixels_sha256": combined_hash,
+        "association_schema": artifact["schema"],
+        "association_artifact_sha256": _sha256(assoc_dir / "association.json"),
+        "proposal_manifest_sha256": _sha256(proposals_dir / "manifest.json"),
+        "rgb_manifest_sha256": _sha256(rgb_dir / "manifest.json"),
+        "selected_members": selected_records,
+        "combined_aligned_mask_sha256": combined_hash}
+    return combined, provenance
+
+
 def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = CELL_M,
-        object_run: str | Path | None = None) -> dict:
+        object_run: str | Path | None = None, association_run: str | Path | None = None,
+        proposal_run: str | Path | None = None, rgb_source: str | Path | None = None) -> dict:
     """Authenticate a DA3 observation, build a scene, and record its lineage."""
     try:
         from . import da3_observation
@@ -309,7 +402,13 @@ def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = 
     try:
         observation = da3_observation.check(source)
         prediction = source / "prediction.npz"
-        binding = _object_mask_binding(Path(object_run).resolve(), source, observation) if object_run else None
+        if object_run and association_run:
+            raise ValueError("--object-run and --association-run are mutually exclusive")
+        if association_run and (not proposal_run or not rgb_source):
+            raise ValueError("--association-run requires --proposal-run and --rgb-source")
+        binding = (_object_mask_binding(Path(object_run).resolve(), source, observation) if object_run else
+                   _association_mask_binding(Path(association_run).resolve(), Path(proposal_run), Path(rgb_source),
+                                             source, observation) if association_run else None)
         scene = build(prediction, output, cell_m=cell_m,
                       exclude_aligned_mask=binding[0] if binding else None,
                       exclusion_provenance=binding[1] if binding else None)
@@ -323,6 +422,10 @@ def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = 
             "prediction_sha256": _sha256(prediction),
             "object_run": str(Path(object_run).resolve()) if object_run else None,
             "object_replay_sha256": _sha256(Path(object_run).resolve() / "replay.json") if object_run else None,
+            "association_run": str(Path(association_run).resolve()) if association_run else None,
+            "proposal_run": str(Path(proposal_run).resolve()) if proposal_run else None,
+            "rgb_source": str(Path(rgb_source).resolve()) if rgb_source else None,
+            "association_artifact_sha256": _sha256(Path(association_run).resolve() / "association.json") if association_run else None,
             "scene_schema": scene["schema"], "cell_size_m": cell_m,
             "outputs": artifacts,
         }
@@ -355,11 +458,22 @@ def check(output_dir: str | Path) -> dict:
             _sha256(source / "prediction.npz") != record.get("prediction_sha256")):
         raise ValueError("DA3 observation lineage hash mismatch")
     object_run = record.get("object_run")
+    association_run = record.get("association_run")
+    if object_run and association_run:
+        raise ValueError("object and association runs cannot both be bound")
     if object_run:
         object_path = Path(object_run)
         if _sha256(object_path / "replay.json") != record.get("object_replay_sha256"):
             raise ValueError("#36 object replay lineage hash mismatch")
         binding = _object_mask_binding(object_path, source, observation)
+    elif association_run:
+        assoc_path = Path(association_run)
+        if _sha256(assoc_path / "association.json") != record.get("association_artifact_sha256"):
+            raise ValueError("DA3 multiview association lineage hash mismatch")
+        if not record.get("proposal_run") or not record.get("rgb_source"):
+            raise ValueError("association scene run is missing its proposal or RGB source")
+        binding = _association_mask_binding(assoc_path, Path(record["proposal_run"]),
+                                            Path(record["rgb_source"]), source, observation)
     else:
         binding = None
     expected_names = {"run.json", "scene.json", "visual.obj", "collision.obj"}
@@ -397,12 +511,16 @@ def main() -> None:
     run_parser.add_argument("output_dir", type=Path)
     run_parser.add_argument("--cell-m", type=float, default=CELL_M)
     run_parser.add_argument("--object-run", type=Path, help="checked #36 SAM2 object run to exclude")
+    run_parser.add_argument("--association-run", type=Path, help="checked DA3 multiview association run to exclude")
+    run_parser.add_argument("--proposal-run", type=Path, help="framewise SAM2 proposal input for --association-run")
+    run_parser.add_argument("--rgb-source", type=Path, help="sparse RGB source for --association-run")
     check_parser = sub.add_parser("check")
     check_parser.add_argument("output_dir", type=Path)
     args = parser.parse_args()
     try:
         result = run(args.da3_observation_dir, args.output_dir, cell_m=args.cell_m,
-                     object_run=args.object_run) if args.command == "run" else check(args.output_dir)
+                     object_run=args.object_run, association_run=args.association_run,
+                     proposal_run=args.proposal_run, rgb_source=args.rgb_source) if args.command == "run" else check(args.output_dir)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, KeyError, json.JSONDecodeError, ImportError) as exc:
         parser.exit(2, f"{exc}\n")

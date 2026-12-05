@@ -5,13 +5,16 @@ from pathlib import Path
 from unittest.mock import patch
 import json
 import shutil
+from PIL import Image
 
 import numpy as np
 
 try:
-    from .da3_scene_builder import SCHEMA, build, check as check_scene, run as run_scene
+    from .da3_scene_builder import (SCHEMA, build, check as check_scene, run as run_scene,
+                                    _association_mask_binding)
 except ImportError:
-    from da3_scene_builder import SCHEMA, build, check as check_scene, run as run_scene
+    from da3_scene_builder import (SCHEMA, build, check as check_scene, run as run_scene,
+                                   _association_mask_binding)
 
 
 def _prediction(camera_centers=((0.0, 0.0, 0.0),)):
@@ -87,8 +90,8 @@ class DA3SceneBuilderTest(unittest.TestCase):
         context = _prediction()
         path, temp = next(context)
         try:
-            mask = np.zeros((64, 80), dtype=bool)
-            mask[17:31, 32:47] = True  # observed synthetic vertical panel
+            mask = np.zeros((1, 64, 80), dtype=bool)
+            mask[0, 17:31, 32:47] = True  # observed synthetic vertical panel
             provenance = {"selected_mask_pixels_sha256": "a" * 64,
                           "source_run_hashes": {"object_replay_sha256": "b" * 64}}
             scene = build(path, Path(temp) / "excluded", exclude_aligned_mask=mask,
@@ -110,8 +113,8 @@ class DA3SceneBuilderTest(unittest.TestCase):
         context = _prediction()
         path, temp = next(context)
         try:
-            mask = np.zeros((64, 80), dtype=bool)
-            mask[35:, :] = True
+            mask = np.zeros((1, 64, 80), dtype=bool)
+            mask[0, 35:, :] = True
             provenance = {"selected_mask_pixels_sha256": "a" * 64}
             with self.assertRaisesRegex(ValueError, "trustworthy floor"):
                 build(path, Path(temp) / "insufficient", exclude_aligned_mask=mask,
@@ -172,6 +175,91 @@ class DA3SceneBuilderTest(unittest.TestCase):
                 (observation / "prediction.npz").write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "lineage hash mismatch"):
                     check_scene(output)
+        finally:
+            context.close()
+
+    def test_association_binding_aligns_selected_per_frame_masks_and_rejects_tamper(self):
+        context = _prediction(((0.0, 0.0, 0.0), (0.3, 0.0, 0.2)))
+        prediction, temp = next(context)
+        try:
+            from experiments.indoor_objects import da3_multiview_association as association
+            root = Path(temp)
+            da3_dir, proposals_dir, rgb_dir, assoc_dir = [root / name for name in
+                ("da3", "proposals", "rgb", "association")]
+            for path in (da3_dir, proposals_dir, rgb_dir, assoc_dir):
+                path.mkdir()
+            with np.load(prediction, allow_pickle=False) as arrays:
+                depth, intrinsics, extrinsics = arrays["depth"], arrays["intrinsics"], arrays["extrinsics"]
+            processed_images = np.zeros((2, 64, 80, 3), dtype=np.uint8)
+            np.savez(da3_dir / "prediction.npz", depth=depth, intrinsics=intrinsics,
+                     extrinsics=extrinsics, processed_images=processed_images)
+            (da3_dir / "run.json").write_text('{"synthetic":true}\n')
+            proposal_masks = []
+            for i in range(2):
+                mask = np.zeros((64, 80), dtype=bool)
+                shift = round(70 * (0.3 if i else 0.0) / (3.0 - (0.2 if i else 0.0)))
+                mask[17:31, 32 - shift:47 - shift] = True
+                proposal_masks.append(mask)
+                np.savez(proposals_dir / f"frame-{i:02d}.npz", masks=mask[None],
+                         scores=np.array([0.95]), points_xy=np.array([[39., 24.]]))
+            manifest = {"source_frame_order": [{"file": f"rgb-{i}.png", "sha256": "b" * 64}
+                                      for i in range(2)],
+                        "frames": [{"source_file": f"rgb-{i}.png",
+                                     "source_sha256": "b" * 64, "file": f"frame-{i:02d}.npz",
+                                     "sha256": "a" * 64} for i in range(2)]}
+            (proposals_dir / "manifest.json").write_text(json.dumps(manifest))
+            for i in range(2):
+                Image.fromarray(processed_images[i]).save(rgb_dir / f"rgb-{i}.png")
+            (rgb_dir / "manifest.json").write_text(json.dumps({"frames": [
+                {"file": f"rgb-{i}.png", "sha256": "b" * 64} for i in range(2)]}))
+            members = [{"frame_index": i, "proposal_index": 0,
+                        "mask_sha256": association.mask_sha(proposal_masks[i])} for i in range(2)]
+            selected = {"members": members, "independent_view_support": 2}
+            artifact = {"schema": association.SCHEMA, "status": "associated", "selected": selected,
+                        "frames": [{}, {}]}
+            (assoc_dir / "association.json").write_text(json.dumps(artifact))
+            fake_obs = {"input": {"frames": [{"file": f"rgb-{i}.png", "sha256": "b" * 64}
+                                               for i in range(2)]}}
+            with patch.object(association, "check", return_value={"passed": True}), \
+                 patch("experiments.indoor_static.da3_observation.check",
+                       return_value={"parameters": {"process_res": 504}}), \
+                 patch("experiments.indoor_objects.multiview_proposals", create=True):
+                # The actual data binding only needs deterministic preprocessing,
+                # proposal arrays, and the authenticated selected membership.
+                from experiments.indoor_objects import da3_mask_proxy
+                with patch.object(da3_mask_proxy, "preprocess_rgb",
+                                  side_effect=lambda rgb, _: (rgb, (80, 64), (80, 64))), \
+                     patch.object(da3_mask_proxy, "align_mask", side_effect=lambda mask, *_: mask.copy()):
+                    aligned, provenance = _association_mask_binding(
+                        assoc_dir, proposals_dir, rgb_dir, da3_dir, fake_obs)
+                    self.assertEqual(aligned.shape, (2, 64, 80))
+                    self.assertEqual(int(aligned.sum()), 2 * 14 * 15)
+                    self.assertEqual(len(provenance["selected_members"]), 2)
+                    scene = build(da3_dir / "prediction.npz", root / "scene",
+                                  exclude_aligned_mask=aligned, exclusion_provenance=provenance)
+                    self.assertEqual(scene["static_geometry"]["observed_occupancy_voxel_count"], 0)
+                    self.assertEqual(len(scene["object_mask_exclusion"]["selected_members"]), 2)
+                    members[0]["mask_sha256"] = "0" * 64
+                    artifact["selected"] = selected
+                    (assoc_dir / "association.json").write_text(json.dumps(artifact))
+                    with self.assertRaisesRegex(ValueError, "mask hash differs"):
+                        _association_mask_binding(assoc_dir, proposals_dir, rgb_dir, da3_dir, fake_obs)
+        finally:
+            context.close()
+
+    def test_single_and_multiview_exclusion_modes_are_mutually_exclusive(self):
+        context = _prediction()
+        path, temp = next(context)
+        try:
+            observation = Path(temp) / "observation"
+            observation.mkdir()
+            shutil.copyfile(path, observation / "prediction.npz")
+            (observation / "run.json").write_text('{"status":"complete"}\n')
+            with patch("da3_observation.check", create=True):
+                with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                    run_scene(observation, Path(temp) / "both", object_run=Path("object"),
+                              association_run=Path("association"), proposal_run=Path("proposals"),
+                              rgb_source=Path("rgb"))
         finally:
             context.close()
 

@@ -64,6 +64,39 @@ class IndoorStaticChainTest(unittest.TestCase):
             self.assertTrue(replay['floor_supported'])
             self.assertNotEqual(replay['initial']['position_m'], replay['after']['position_m'])
             self.assertEqual(json.loads((output / 'chain.json').read_text())['status'], 'complete')
+            chain_path = output / 'chain.json'
+            original_chain = chain_path.read_text()
+            for broken_inputs in ([], {'files_sha256': []}):
+                malformed_chain = json.loads(original_chain)
+                malformed_chain['inputs'] = broken_inputs
+                chain_path.write_text(json.dumps(malformed_chain))
+                malformed_check = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                                 capture_output=True, text=True)
+                self.assertEqual(malformed_check.returncode, 1, malformed_check.stderr)
+                self.assertFalse(json.loads(malformed_check.stdout)['checks']['input_hashes'])
+            chain_path.write_text(original_chain)
+
+            incomplete_chain = json.loads(original_chain)
+            del incomplete_chain['inputs']['files_sha256']['b.ppm']
+            chain_path.write_text(json.dumps(incomplete_chain))
+            incomplete_check = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                              capture_output=True, text=True)
+            self.assertEqual(incomplete_check.returncode, 1, incomplete_check.stderr)
+            self.assertFalse(json.loads(incomplete_check.stdout)['checks']['input_hashes'])
+            chain_path.write_text(original_chain)
+
+            unexpected = output / 'unexpected.txt'
+            unexpected.write_text('extra')
+            extra_chain = json.loads(original_chain)
+            extra_chain['outputs']['unexpected.txt'] = hashlib.sha256(unexpected.read_bytes()).hexdigest()
+            chain_path.write_text(json.dumps(extra_chain))
+            extra_check = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                         capture_output=True, text=True)
+            self.assertEqual(extra_check.returncode, 1, extra_check.stderr)
+            self.assertFalse(json.loads(extra_check.stdout)['checks']['output_hashes'])
+            unexpected.unlink()
+            chain_path.write_text(original_chain)
+
             original = (observations / 'a.ppm').read_bytes()
             (observations / 'a.ppm').write_bytes(original + b'altered')
             changed_input = subprocess.run([sys.executable, SCRIPT, 'check', output],

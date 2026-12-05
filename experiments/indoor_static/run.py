@@ -70,6 +70,11 @@ STAGE_VERSIONS = {
     'proxy': {'implementation': 'rgb-mesh-projection', 'version': '1'},
 }
 
+EXPECTED_OUTPUT_FILES = {
+    'scene/scene.json', 'scene/visual.obj', 'replay.json',
+    'proxy/initial.png', 'proxy/after.png',
+}
+
 
 def sha256(path):
     result = hashlib.sha256()
@@ -643,21 +648,29 @@ def check(output):
     checks = {}
     reasons = {}
     checks['complete'] = chain.get('schema') == 'pwm.indoor-static-chain.v1' and chain.get('status') == 'complete'
-    inputs = chain.get('inputs', {})
-    input_root = Path(inputs.get('observation_directory', '/missing')).resolve()
-    input_hashes = inputs.get('files_sha256', {})
+    inputs = chain.get('inputs')
+    inputs = inputs if isinstance(inputs, dict) else {}
+    input_directory = inputs.get('observation_directory')
+    input_root = Path(input_directory if isinstance(input_directory, str) else '/missing').resolve()
+    input_hashes = inputs.get('files_sha256')
+    input_hashes = input_hashes if isinstance(input_hashes, dict) else {}
     checks['input_hashes'] = bool(input_hashes) and all(
         Path(name).name == name and (input_root / name).is_file()
         and sha256(input_root / name) == digest for name, digest in input_hashes.items())
-    expected = chain.get('outputs', {})
+    expected = chain.get('outputs')
+    expected = expected if isinstance(expected, dict) else {}
     actual_files = {str(path.relative_to(output)) for path in output.rglob('*')
                     if path.is_file() and path != output / 'chain.json'}
-    checks['output_hashes'] = (bool(expected) and actual_files == set(expected)
+    checks['output_hashes'] = (set(expected) == EXPECTED_OUTPUT_FILES
+                                and actual_files == EXPECTED_OUTPUT_FILES
                                 and all((output / name).is_file()
                                         and (output / name).resolve().is_relative_to(output)
                                         and sha256(output / name) == digest for name, digest in expected.items()))
     stages = chain.get('stages', {})
-    timings = chain.get('timings_s', {})
+    timings = chain.get('timings_s')
+    timings = timings if isinstance(timings, dict) else {}
+    scale_prior = chain.get('scale_prior')
+    scale_prior = scale_prior if isinstance(scale_prior, dict) else {}
     checks['lineage'] = (stages == STAGE_VERSIONS
                          and all(name in timings and isinstance(timings[name], (int, float))
                                  and math.isfinite(timings[name]) and timings[name] >= 0
@@ -667,7 +680,7 @@ def check(output):
                          and chain.get('parameters') == PARAMETERS
                          and inputs.get('scene_version') is not None
                          and isinstance(inputs.get('camera'), dict)
-                         and chain.get('scale_prior', {}).get('source') == 'scene_independent_prior')
+                         and scale_prior.get('source') == 'scene_independent_prior')
     for name in ('scene_contract', 'rgb_scene_lineage', 'visual_mesh_lineage',
                  'replay_consistency', 'player_move', 'wall_and_floor',
                  'proxy_rgb', 'proxy_lineage'):
@@ -683,9 +696,13 @@ def check(output):
         if checks['input_hashes']:
             try:
                 original_manifest, original_images, original_hashes = image_inputs(input_root)
-                reconstructed = infer_scene(original_manifest, original_images, original_hashes)
-                checks['rgb_scene_lineage'] = reconstructed == scene
-                if not checks['rgb_scene_lineage']:
+                checks['input_hashes'] = original_hashes == input_hashes
+                if checks['input_hashes']:
+                    reconstructed = infer_scene(original_manifest, original_images, original_hashes)
+                    checks['rgb_scene_lineage'] = reconstructed == scene
+                else:
+                    reasons['input_hashes'] = 'recorded input hash set differs from RGB observation package'
+                if checks['input_hashes'] and not checks['rgb_scene_lineage']:
                     reasons['rgb_scene_lineage'] = 'saved scene differs from deterministic RGB inference'
             except Exception as exc:
                 reasons['rgb_scene_lineage'] = f'RGB inference cannot be reproduced: {type(exc).__name__}: {exc}'

@@ -95,6 +95,36 @@ class IndoorStaticChainTest(unittest.TestCase):
             self.assertFalse(json.loads(changed_prior.stdout)['checks']['lineage'])
             chain['parameters']['eye_height_m'] = 1.6
             (output / 'chain.json').write_text(json.dumps(chain))
+            scene_path = output / 'scene' / 'scene.json'
+            original_scene = scene_path.read_text()
+            altered_scene = json.loads(original_scene)
+            altered_scene['evidence']['limitations'].append('forged lineage')
+            scene_path.write_text(json.dumps(altered_scene))
+            chain['outputs']['scene/scene.json'] = hashlib.sha256(scene_path.read_bytes()).hexdigest()
+            (output / 'chain.json').write_text(json.dumps(chain))
+            changed_scene = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                           capture_output=True, text=True)
+            self.assertNotEqual(changed_scene.returncode, 0)
+            self.assertFalse(json.loads(changed_scene.stdout)['checks']['rgb_scene_lineage'])
+            scene_path.write_text(original_scene)
+            chain['outputs']['scene/scene.json'] = hashlib.sha256(scene_path.read_bytes()).hexdigest()
+            (output / 'chain.json').write_text(json.dumps(chain))
+
+            proxy_path = output / 'proxy' / 'after.png'
+            original_proxy = proxy_path.read_bytes()
+            with Image.open(proxy_path) as image:
+                altered_proxy = np.asarray(image).copy()
+            altered_proxy[0, 0] = (255, 0, 0)
+            Image.fromarray(altered_proxy).save(proxy_path)
+            chain['outputs']['proxy/after.png'] = hashlib.sha256(proxy_path.read_bytes()).hexdigest()
+            (output / 'chain.json').write_text(json.dumps(chain))
+            changed_proxy = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                           capture_output=True, text=True)
+            self.assertNotEqual(changed_proxy.returncode, 0)
+            self.assertFalse(json.loads(changed_proxy.stdout)['checks']['proxy_lineage'])
+            proxy_path.write_bytes(original_proxy)
+            chain['outputs']['proxy/after.png'] = hashlib.sha256(proxy_path.read_bytes()).hexdigest()
+            (output / 'chain.json').write_text(json.dumps(chain))
             (output / 'unexpected.txt').write_text('extra')
             extra = subprocess.run([sys.executable, SCRIPT, 'check', output],
                                    capture_output=True, text=True)
@@ -171,6 +201,20 @@ class IndoorStaticChainTest(unittest.TestCase):
             malformed_chain = json.loads((malformed_output / 'chain.json').read_text())
             self.assertEqual(malformed_chain['failure']['stage'], 'input')
             self.assertIn('FOV', malformed_chain['failure']['reason'])
+
+            for name, value in (('list_manifest', []),
+                                ('list_camera', {**manifest, 'camera': []}),
+                                ('null_camera', {**manifest, 'camera': None})):
+                with self.subTest(name=name):
+                    (observations / 'manifest.json').write_text(json.dumps(value))
+                    destination = root / name
+                    rejected = subprocess.run([sys.executable, SCRIPT, 'run', observations, destination],
+                                              capture_output=True, text=True)
+                    self.assertEqual(rejected.returncode, 2)
+                    self.assertNotIn('Traceback', rejected.stderr)
+                    failed = json.loads((destination / 'chain.json').read_text())
+                    self.assertEqual(failed['failure']['stage'], 'input')
+                    self.assertIn('must be an object', failed['failure']['reason'])
 
 
 if __name__ == '__main__':

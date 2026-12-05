@@ -57,6 +57,10 @@ PARAMETERS = {
     'min_boundary_ray_count': 5,
     'initial_position_z_search_m': [0.35, 1.0, 0.05],
     'script_forward_step_m': 0.1, 'wall_probe_max_steps': 400,
+    'floor_y_m': 0.0, 'camera_yaw_pitch_deg': [0.0, 0.0],
+    'min_seam_denominator_px': 1.0, 'range_clip_epsilon_m': 1e-5,
+    'floor_contact_epsilon_m': 1e-6, 'proxy_near_clip_m': 0.04,
+    'proxy_sky_rgb': [38, 42, 48], 'proxy_wall_shade_range': [0.78, 1.0],
 }
 
 STAGE_VERSIONS = {
@@ -86,16 +90,22 @@ def image_inputs(folder):
     if not manifest_path.is_file():
         raise ValueError('missing RGB observation manifest')
     manifest = json.loads(manifest_path.read_text())
+    if not isinstance(manifest, dict):
+        raise ValueError('RGB observation manifest must be an object')
     if manifest.get('schema') != 'pwm.rgb-observation.v1':
         raise ValueError('unsupported RGB observation schema')
-    camera = manifest.get('camera', {})
+    camera = manifest.get('camera')
+    if not isinstance(camera, dict):
+        raise ValueError('RGB observation camera must be an object')
     if camera.get('format') != 'RGB24' or camera.get('pose') != 'unknown':
         raise ValueError('expected RGB24 input with unknown pose')
     width, height = camera.get('width'), camera.get('height')
     fov = camera.get('fov_degrees')
-    if not isinstance(width, int) or not isinstance(height, int) or width < 32 or height < 32:
+    min_dimension = PARAMETERS['input_min_dimension_px']
+    if not isinstance(width, int) or not isinstance(height, int) or width < min_dimension or height < min_dimension:
         raise ValueError('invalid camera dimensions')
-    if not isinstance(fov, (int, float)) or not 20 <= fov <= 140:
+    min_fov, max_fov = PARAMETERS['input_fov_deg_range']
+    if not isinstance(fov, (int, float)) or not min_fov <= fov <= max_fov:
         raise ValueError('invalid horizontal camera FOV')
     frames = manifest.get('frames')
     if not isinstance(frames, list) or len(frames) < MIN_REGISTERED_VIEWS:
@@ -129,20 +139,29 @@ def floor_edge(rgb):
     height, width, _ = rgb.shape
     color = rgb.astype(np.float32)
     # Average horizontally so brick texture does not dominate each column.
-    padded = np.pad(color, ((0, 0), (5, 5), (0, 0)), mode='edge')
-    smoothed = np.stack([padded[:, offset:offset + width] for offset in range(11)]).mean(axis=0)
-    low, high = int(height * 0.53), int(height * 0.84)
+    horizontal_window = PARAMETERS['seam_horizontal_window_px']
+    horizontal_radius = horizontal_window // 2
+    padded = np.pad(color, ((0, 0), (horizontal_radius, horizontal_radius), (0, 0)), mode='edge')
+    smoothed = np.stack([padded[:, offset:offset + width]
+                         for offset in range(horizontal_window)]).mean(axis=0)
+    low = int(height * PARAMETERS['seam_search_top_fraction'])
+    high = int(height * PARAMETERS['seam_search_bottom_fraction'])
+    above_start, above_end = PARAMETERS['seam_above_offsets_px']
+    below_start, below_end = PARAMETERS['seam_below_offsets_px']
     score = np.zeros((high - low, width), dtype=np.float32)
     for index, row in enumerate(range(low, high)):
-        above = smoothed[row - 5:row - 1].mean(axis=0)
-        below = smoothed[row + 2:row + 6].mean(axis=0)
+        above = smoothed[row + above_start:row + above_end].mean(axis=0)
+        below = smoothed[row + below_start:row + below_end].mean(axis=0)
         score[index] = np.linalg.norm(above - below, axis=1)
     choices = score.argmax(axis=0)
     edge = choices + low
     strength = score[choices, np.arange(width)]
     # Median across neighboring rays suppresses props and isolated texture.
-    padded_edge = np.pad(edge, (6, 6), mode='edge')
-    edge = np.median(np.stack([padded_edge[i:i + width] for i in range(13)]), axis=0).astype(int)
+    median_window = PARAMETERS['seam_median_window_px']
+    median_radius = median_window // 2
+    padded_edge = np.pad(edge, (median_radius, median_radius), mode='edge')
+    edge = np.median(np.stack([padded_edge[i:i + width]
+                               for i in range(median_window)]), axis=0).astype(int)
     floor_fraction = float(np.mean((height - edge) / height))
     contrast = float(np.median(strength))
     valid_columns = (strength >= MIN_SEAM_CONTRAST) & ((height - edge) / height >= MIN_FLOOR_FRACTION)
@@ -190,17 +209,17 @@ def translation_register(anchor, other):
             continue
         target, source = pair
         area = float((target[0].stop - target[0].start) * (target[1].stop - target[1].start) / (height * width))
-        if area < 0.60:
+        if area < PARAMETERS['translation_min_overlap_fraction']:
             continue
         delta = np.abs(anchor[target].astype(np.float32) - other[source].astype(np.float32))
         error = float(np.mean(delta))
-        novel = float(np.mean(np.mean(delta, axis=2) > 12.0))
+        novel = float(np.mean(np.mean(delta, axis=2) > PARAMETERS['novel_pixel_delta']))
         correlation = texture_correlation(anchor[target], other[source])
         if best is None or error < best['rgb_mae']:
             best = {'method': 'phase_translation', 'dx_px': x_shift, 'dy_px': y_shift,
                     'overlap_fraction': area, 'rgb_mae': error, 'novel_fraction': novel,
                     'texture_correlation': correlation}
-    if (best is None or best['rgb_mae'] > 24.0
+    if (best is None or best['rgb_mae'] > PARAMETERS['translation_max_rgb_mae']
             or best['rgb_mae'] < MIN_VIEW_NOVEL_MAE
             or best['novel_fraction'] < MIN_VIEW_NOVEL_FRACTION
             or best['texture_correlation'] < MIN_TEXTURE_CORRELATION):
@@ -219,36 +238,42 @@ def feature_register(anchor, other):
         return None
     gray_a = cv2.cvtColor(anchor, cv2.COLOR_RGB2GRAY)
     gray_b = cv2.cvtColor(other, cv2.COLOR_RGB2GRAY)
-    detector = cv2.ORB_create(nfeatures=1200)
+    detector = cv2.ORB_create(nfeatures=PARAMETERS['feature_orb_features'])
     points_a, desc_a = detector.detectAndCompute(gray_a, None)
     points_b, desc_b = detector.detectAndCompute(gray_b, None)
-    if desc_a is None or desc_b is None or len(desc_a) < 20 or len(desc_b) < 20:
+    if (desc_a is None or desc_b is None
+            or len(desc_a) < PARAMETERS['feature_min_descriptor_count']
+            or len(desc_b) < PARAMETERS['feature_min_descriptor_count']):
         return None
     pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(desc_b, desc_a, k=2)
     good = [pair[0] for pair in pairs if len(pair) == 2
-            and pair[0].distance < 0.68 * pair[1].distance]
-    if len(good) < 20:
+            and pair[0].distance < PARAMETERS['feature_ratio'] * pair[1].distance]
+    if len(good) < PARAMETERS['feature_min_matches']:
         return None
     src = np.float32([points_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
     dst = np.float32([points_a[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-    matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 3.0)
-    if matrix is None or inliers is None or int(inliers.sum()) < 16:
+    cv2.setRNGSeed(0)
+    matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, PARAMETERS['feature_ransac_px'])
+    if matrix is None or inliers is None or int(inliers.sum()) < PARAMETERS['feature_min_inliers']:
         return None
     matched = dst[inliers.ravel() > 0].reshape(-1, 2)
-    if np.ptp(matched[:, 0]) < anchor.shape[1] * .18 or np.ptp(matched[:, 1]) < anchor.shape[0] * .18:
+    if (np.ptp(matched[:, 0]) < anchor.shape[1] * PARAMETERS['feature_min_spread_fraction']
+            or np.ptp(matched[:, 1]) < anchor.shape[0] * PARAMETERS['feature_min_spread_fraction']):
         return None
     height, width = gray_a.shape
     warped = cv2.warpPerspective(other, matrix, (width, height))
     support = cv2.warpPerspective(np.ones((height, width), dtype=np.uint8), matrix,
                                   (width, height)) > 0
     overlap = float(np.mean(support))
-    if overlap < 0.35:
+    if overlap < PARAMETERS['feature_min_overlap_fraction']:
         return None
     delta = np.abs(anchor[support].astype(float) - warped[support].astype(float))
     error = float(np.mean(delta))
-    novel = float(np.mean(np.mean(delta, axis=1) > 12.0))
+    novel = float(np.mean(np.mean(delta, axis=1) > PARAMETERS['novel_pixel_delta']))
     texture = texture_correlation(anchor[support].reshape(1, -1, 3), warped[support].reshape(1, -1, 3))
-    if error > 35.0 or error < MIN_VIEW_NOVEL_MAE or novel < MIN_VIEW_NOVEL_FRACTION or texture < .25:
+    if (error > PARAMETERS['feature_max_rgb_mae'] or error < MIN_VIEW_NOVEL_MAE
+            or novel < MIN_VIEW_NOVEL_FRACTION
+            or texture < PARAMETERS['feature_min_texture_correlation']):
         return None
     return {'method': 'orb_homography', 'matrix': matrix.tolist(),
             'inliers': int(inliers.sum()), 'matches': len(good),
@@ -334,7 +359,7 @@ def infer_scene(manifest, images, hashes):
     fy = fx
     cx, cy = width / 2, height / 2
     rays = []
-    step = max(1, width // 32)
+    step = max(1, width // PARAMETERS['max_boundary_rays'])
     columns = list(range(left, right + 1, step))
     if columns[-1] != right:
         columns.append(right)
@@ -343,22 +368,25 @@ def infer_scene(manifest, images, hashes):
         if len(accepted) == 0:
             continue
         edge = max(int(anchor_edge[column]), int(accepted[0]))
-        denominator = max(1.0, edge - cy)
+        denominator = max(PARAMETERS['min_seam_denominator_px'], edge - cy)
         range_m = min(MAX_RANGE_M, EYE_HEIGHT_M * fy / denominator)
         x = (column - cx) * range_m / fx
         rays.append({'column': column, 'edge_row': edge, 'x_m': round(x, 5),
-                     'z_m': round(range_m, 5), 'range_clipped': range_m >= MAX_RANGE_M - 1e-5})
-    if len(rays) < 5:
+                     'z_m': round(range_m, 5),
+                     'range_clipped': range_m >= MAX_RANGE_M - PARAMETERS['range_clip_epsilon_m']})
+    if len(rays) < PARAMETERS['min_boundary_ray_count']:
         raise ValueError('insufficient supported floor rays')
     polygon = [[0.0, 0.0]] + [[ray['x_m'], ray['z_m']] for ray in rays]
     area = abs(sum(polygon[i][0] * polygon[(i + 1) % len(polygon)][1] -
                    polygon[(i + 1) % len(polygon)][0] * polygon[i][1]
                    for i in range(len(polygon))) / 2)
-    if area < 0.1:
+    if area < PARAMETERS['min_trusted_area_m2']:
         raise ValueError('trusted RGB floor patch is too small')
     name = manifest['frames'][anchor_index]['file']
-    wall = np.median(anchor[:max(1, int(height * .5)), left:right + 1], axis=(0, 1)).astype(int).tolist()
-    floor = np.median(anchor[int(height * .85):, left:right + 1], axis=(0, 1)).astype(int).tolist()
+    wall = np.median(anchor[:max(1, int(height * PARAMETERS['wall_color_top_fraction'])),
+                            left:right + 1], axis=(0, 1)).astype(int).tolist()
+    floor = np.median(anchor[int(height * PARAMETERS['floor_color_bottom_fraction']):,
+                             left:right + 1], axis=(0, 1)).astype(int).tolist()
     measured_walls = [[[rays[i]['x_m'], rays[i]['z_m']],
                        [rays[i + 1]['x_m'], rays[i + 1]['z_m']]]
                       for i in range(len(rays) - 1)
@@ -368,7 +396,9 @@ def infer_scene(manifest, images, hashes):
     return {'schema': SCHEMA, 'implementation': VERSION,
             'coordinate_frame': 'anchor_camera_ground_m; +z forward, +x right, +y up',
             'camera': {'pose_source': 'eye_height_prior_and_rgb', 'position_m': [0, EYE_HEIGHT_M, 0],
-                       'yaw_deg': 0, 'pitch_deg': 0, 'fov_degrees': manifest['camera']['fov_degrees'],
+                       'yaw_deg': PARAMETERS['camera_yaw_pitch_deg'][0],
+                       'pitch_deg': PARAMETERS['camera_yaw_pitch_deg'][1],
+                       'fov_degrees': manifest['camera']['fov_degrees'],
                        'image_width': width, 'image_height': height},
             'scale_prior': {'player_eye_height_m': EYE_HEIGHT_M, 'source': 'scene_independent_prior',
                             'metric_depth_available': False},
@@ -376,7 +406,8 @@ def infer_scene(manifest, images, hashes):
                              'move_dt_s': MOVE_DT_S, 'shape': 'upright_capsule_proxy'},
             'visual_geometry': {'type': 'floor_fan_and_wall_strip', 'mesh': 'visual.obj',
                                 'floor_rgb': floor, 'wall_rgb': wall, 'wall_height_m': WALL_HEIGHT_M},
-            'static_collision': {'type': 'floor_plane_and_radial_wall_segments', 'floor_y_m': 0,
+            'static_collision': {'type': 'floor_plane_and_radial_wall_segments',
+                                 'floor_y_m': PARAMETERS['floor_y_m'],
                                  'floor_polygon_xz_m': polygon,
                                  'wall_segments_m': measured_walls,
                                  'dynamic_mass': None},
@@ -390,27 +421,32 @@ def infer_scene(manifest, images, hashes):
                                          'clipped rays are interaction boundaries, not measured walls']}}
 
 
-def write_obj(scene, path):
+def write_obj(scene, path=None):
     rays = scene['evidence']['boundary_rays']
     floor = [value / 255 for value in scene['visual_geometry']['floor_rgb']]
     wall = [value / 255 for value in scene['visual_geometry']['wall_rgb']]
+    floor_y = scene['static_collision']['floor_y_m']
+    wall_top = floor_y + scene['visual_geometry']['wall_height_m']
     lines = ['# RGB-derived local floor and wall; colors are vertex RGB']
-    lines.append(f'v 0 0 0 {floor[0]:.5f} {floor[1]:.5f} {floor[2]:.5f}')
+    lines.append(f'v 0 {floor_y} 0 {floor[0]:.5f} {floor[1]:.5f} {floor[2]:.5f}')
     for ray in rays:
-        lines.append(f'v {ray["x_m"]} 0 {ray["z_m"]} {floor[0]:.5f} {floor[1]:.5f} {floor[2]:.5f}')
+        lines.append(f'v {ray["x_m"]} {floor_y} {ray["z_m"]} {floor[0]:.5f} {floor[1]:.5f} {floor[2]:.5f}')
     for index in range(len(rays) - 1):
         lines.append(f'f 1 {index + 2} {index + 3}')
     first_wall = len(rays) + 2
     for ray in rays:
-        lines.append(f'v {ray["x_m"]} 0 {ray["z_m"]} {wall[0]:.5f} {wall[1]:.5f} {wall[2]:.5f}')
-        lines.append(f'v {ray["x_m"]} {WALL_HEIGHT_M} {ray["z_m"]} {wall[0]:.5f} {wall[1]:.5f} {wall[2]:.5f}')
+        lines.append(f'v {ray["x_m"]} {floor_y} {ray["z_m"]} {wall[0]:.5f} {wall[1]:.5f} {wall[2]:.5f}')
+        lines.append(f'v {ray["x_m"]} {wall_top} {ray["z_m"]} {wall[0]:.5f} {wall[1]:.5f} {wall[2]:.5f}')
     for index in range(len(rays) - 1):
         if rays[index]['range_clipped'] or rays[index + 1]['range_clipped']:
             continue
         a = first_wall + 2 * index
         lines.append(f'f {a} {a + 2} {a + 3}')
         lines.append(f'f {a} {a + 3} {a + 1}')
-    path.write_text('\n'.join(lines) + '\n')
+    content = '\n'.join(lines) + '\n'
+    if path is not None:
+        path.write_text(content)
+    return content
 
 
 def point_inside(polygon, x, z):
@@ -449,7 +485,7 @@ def wall_contact(scene, x, z):
 def floor_contact(scene, x, foot_y, z):
     collision = scene['static_collision']
     return (point_inside(collision['floor_polygon_xz_m'], x, z)
-            and foot_y <= collision['floor_y_m'] + 1e-6)
+            and foot_y <= collision['floor_y_m'] + PARAMETERS['floor_contact_epsilon_m'])
 
 
 def move(scene, state, distance_m):
@@ -476,24 +512,29 @@ def move(scene, state, distance_m):
 def replay(scene):
     # Reloaded scene is the sole source of geometry here. Static environment
     # has no mass; the upright player is a kinematic vertical capsule proxy.
-    initial_z = next((round(z / 100, 2) for z in range(35, 101, 5)
-                      if allowed(scene, 0.0, z / 100)), None)
+    search_start, search_end, search_step = PARAMETERS['initial_position_z_search_m']
+    count = int(round((search_end - search_start) / search_step)) + 1
+    initial_z = next((round(search_start + index * search_step, 5)
+                      for index in range(count)
+                      if allowed(scene, 0.0, search_start + index * search_step)), None)
     if initial_z is None:
         raise ValueError('no supported initial player footprint')
     foot_y = scene['static_collision']['floor_y_m']
-    initial = {'position_m': [0.0, foot_y, initial_z], 'yaw_deg': 0,
+    initial = {'position_m': [0.0, foot_y, initial_z],
+               'yaw_deg': PARAMETERS['camera_yaw_pitch_deg'][0],
                'eye_height_m': scene['scale_prior']['player_eye_height_m'],
                'velocity_y_m_s': 0.0,
                'grounded': floor_contact(scene, 0.0, foot_y, initial_z), 'upright': True}
     if not initial['grounded']:
         raise ValueError('initial player has no collision floor support')
-    after, contact = move(scene, initial, 0.10)
+    forward_step = PARAMETERS['script_forward_step_m']
+    after, contact = move(scene, initial, forward_step)
     if contact is not None:
         raise ValueError('trusted scene cannot support one forward movement step')
     probe = after
     block_reason = None
-    for _ in range(400):
-        next_probe, block_reason = move(scene, probe, 0.10)
+    for _ in range(PARAMETERS['wall_probe_max_steps']):
+        next_probe, block_reason = move(scene, probe, forward_step)
         if block_reason is not None:
             break
         probe = next_probe
@@ -501,7 +542,7 @@ def replay(scene):
         raise ValueError(f'no measured wall blocked the forward probe ({block_reason})')
     return {'schema': 'pwm.indoor-static-replay.v1', 'player_shape': 'upright_capsule_proxy',
             'player_radius_m': scene['player_prior']['radius_m'],
-            'actions': [{'move_local_m': [0, 0.10], 'dt_s': scene['player_prior']['move_dt_s']}],
+            'actions': [{'move_local_m': [0, forward_step], 'dt_s': scene['player_prior']['move_dt_s']}],
             'initial': initial, 'after': after, 'wall_probe_final_z_m': probe['position_m'][2],
             'wall_blocked': block_reason == 'measured_wall', 'block_reason': block_reason,
             'floor_supported': initial['grounded'] and after['grounded'],
@@ -514,14 +555,15 @@ def project(scene, x, y, z, camera_z):
     width, height = camera['image_width'], camera['image_height']
     focal = width / (2 * math.tan(math.radians(camera['fov_degrees']) / 2))
     depth = z - camera_z
-    if depth <= 0.04:
+    if depth <= PARAMETERS['proxy_near_clip_m']:
         return None
-    return (width / 2 + focal * x / depth, height / 2 - focal * (y - EYE_HEIGHT_M) / depth)
+    return (width / 2 + focal * x / depth,
+            height / 2 - focal * (y - camera['position_m'][1]) / depth)
 
 
-def render(scene, player, path):
+def render(scene, player):
     width, height = scene['camera']['image_width'], scene['camera']['image_height']
-    picture = Image.new('RGB', (width, height), (38, 42, 48))
+    picture = Image.new('RGB', (width, height), tuple(PARAMETERS['proxy_sky_rgb']))
     draw = ImageDraw.Draw(picture)
     floor_color = tuple(scene['visual_geometry']['floor_rgb'])
     wall_color = tuple(scene['visual_geometry']['wall_rgb'])
@@ -529,15 +571,18 @@ def render(scene, player, path):
     segments = scene['static_collision']['wall_segments_m']
     camera_z = player['position_m'][2]
     for index, (first, second) in enumerate(reversed(segments)):
-        corners = [project(scene, first[0], 0, first[1], camera_z),
-                   project(scene, second[0], 0, second[1], camera_z),
-                   project(scene, second[0], WALL_HEIGHT_M, second[1], camera_z),
-                   project(scene, first[0], WALL_HEIGHT_M, first[1], camera_z)]
+        floor_y = scene['static_collision']['floor_y_m']
+        wall_top = floor_y + scene['visual_geometry']['wall_height_m']
+        corners = [project(scene, first[0], floor_y, first[1], camera_z),
+                   project(scene, second[0], floor_y, second[1], camera_z),
+                   project(scene, second[0], wall_top, second[1], camera_z),
+                   project(scene, first[0], wall_top, first[1], camera_z)]
         if all(corner is not None for corner in corners):
-            shade = 0.78 + 0.22 * ((index % 4) / 3)
+            shade_min, shade_max = PARAMETERS['proxy_wall_shade_range']
+            shade = shade_min + (shade_max - shade_min) * ((index % 4) / 3)
             color = tuple(int(value * shade) for value in wall_color)
             draw.polygon(corners, fill=color)
-    picture.save(path)
+    return picture
 
 
 def run(observations, output):
@@ -573,8 +618,8 @@ def run(observations, output):
         chain['stage'] = 'proxy'
         tick = time.perf_counter()
         (output / 'proxy').mkdir()
-        render(reloaded, result['initial'], output / 'proxy' / 'initial.png')
-        render(reloaded, result['after'], output / 'proxy' / 'after.png')
+        render(reloaded, result['initial']).save(output / 'proxy' / 'initial.png')
+        render(reloaded, result['after']).save(output / 'proxy' / 'after.png')
         chain['timings_s']['proxy'] = time.perf_counter() - tick
         chain['outputs'] = {str(path.relative_to(output)): sha256(path)
                             for path in output.rglob('*') if path.is_file() and path != output / 'chain.json'}
@@ -593,7 +638,10 @@ def run(observations, output):
 def check(output):
     output = output.resolve()
     chain = json.loads((output / 'chain.json').read_text())
+    if not isinstance(chain, dict):
+        raise ValueError('indoor chain manifest must be an object')
     checks = {}
+    reasons = {}
     checks['complete'] = chain.get('schema') == 'pwm.indoor-static-chain.v1' and chain.get('status') == 'complete'
     inputs = chain.get('inputs', {})
     input_root = Path(inputs.get('observation_directory', '/missing')).resolve()
@@ -620,6 +668,10 @@ def check(output):
                          and inputs.get('scene_version') is not None
                          and isinstance(inputs.get('camera'), dict)
                          and chain.get('scale_prior', {}).get('source') == 'scene_independent_prior')
+    for name in ('scene_contract', 'rgb_scene_lineage', 'visual_mesh_lineage',
+                 'replay_consistency', 'player_move', 'wall_and_floor',
+                 'proxy_rgb', 'proxy_lineage'):
+        checks[name] = False
     if checks['complete'] and checks['output_hashes']:
         scene = json.loads((output / 'scene' / 'scene.json').read_text())
         replay_data = json.loads((output / 'replay.json').read_text())
@@ -628,19 +680,42 @@ def check(output):
                                     scene['trusted_extent']['area_m2'] > 0 and
                                     bool(scene['static_collision']['wall_segments_m']) and
                                     scene['scale_prior'] == chain.get('scale_prior'))
-        expected_replay = replay(scene)
-        checks['replay_consistency'] = replay_data == expected_replay
-        checks['player_move'] = (replay_data['after']['position_m'] != replay_data['initial']['position_m']
-                                 and allowed(scene, *replay_data['after']['position_m'][::2]))
-        checks['wall_and_floor'] = (replay_data['wall_blocked'] and replay_data['floor_supported']
-                                    and replay_data['block_reason'] == 'measured_wall'
-                                    and floor_contact(scene, *replay_data['after']['position_m'])
-                                    and wall_contact(scene, 0, replay_data['wall_probe_final_z_m'] + .10))
-        with Image.open(output / 'proxy' / 'after.png') as image:
-            checks['proxy_rgb'] = image.mode == 'RGB' and image.size == (
-                scene['camera']['image_width'], scene['camera']['image_height'])
+        if checks['input_hashes']:
+            try:
+                original_manifest, original_images, original_hashes = image_inputs(input_root)
+                reconstructed = infer_scene(original_manifest, original_images, original_hashes)
+                checks['rgb_scene_lineage'] = reconstructed == scene
+                if not checks['rgb_scene_lineage']:
+                    reasons['rgb_scene_lineage'] = 'saved scene differs from deterministic RGB inference'
+            except Exception as exc:
+                reasons['rgb_scene_lineage'] = f'RGB inference cannot be reproduced: {type(exc).__name__}: {exc}'
+        else:
+            reasons['rgb_scene_lineage'] = 'RGB inputs missing or hashes changed'
+        checks['visual_mesh_lineage'] = ((output / 'scene' / 'visual.obj').read_text() == write_obj(scene))
+        try:
+            expected_replay = replay(scene)
+            checks['replay_consistency'] = replay_data == expected_replay
+            checks['player_move'] = (replay_data['after']['position_m'] != replay_data['initial']['position_m']
+                                     and allowed(scene, *replay_data['after']['position_m'][::2]))
+            forward_step = PARAMETERS['script_forward_step_m']
+            checks['wall_and_floor'] = (replay_data['wall_blocked'] and replay_data['floor_supported']
+                                        and replay_data['block_reason'] == 'measured_wall'
+                                        and floor_contact(scene, *replay_data['after']['position_m'])
+                                        and wall_contact(scene, 0, replay_data['wall_probe_final_z_m'] + forward_step))
+            proxy_matches = []
+            rgb_valid = []
+            for name in ('initial', 'after'):
+                with Image.open(output / 'proxy' / f'{name}.png') as image:
+                    rgb_valid.append(image.mode == 'RGB' and image.size == (
+                        scene['camera']['image_width'], scene['camera']['image_height']))
+                    proxy_matches.append(np.array_equal(np.asarray(image),
+                                                        np.asarray(render(scene, replay_data[name]))))
+            checks['proxy_rgb'] = all(rgb_valid)
+            checks['proxy_lineage'] = all(proxy_matches)
+        except Exception as exc:
+            reasons['replay_or_proxy'] = f'saved scene cannot be replayed or rendered: {type(exc).__name__}: {exc}'
     report = {'passed': bool(checks) and all(checks.values()), 'checks': checks,
-              'failure': chain.get('failure')}
+              'failure': chain.get('failure'), 'reasons': reasons}
     return report
 
 

@@ -20,7 +20,11 @@ Replace `CAPTURE_NAME` with the transferred observation directory name. `run`
 requires an empty output directory and writes `chain.json`
 even on a failed stage. `check` is read only and verifies output hashes,
 reloadable scene, input and output hashes, lineage, bounded movement,
-recomputed wall/floor contact and RGB proxy frames.
+recomputed wall/floor contact and RGB proxy frames. The check command also
+reruns the deterministic RGB scene inference, rebuilds the OBJ in memory and
+rerenders both proxy frames in memory. It therefore needs the original hashed
+RGB input directory and the same implementation/runtime available. Missing
+inputs or a changed runtime are reported as failed lineage checks.
 Local contract test:
 
 ```sh

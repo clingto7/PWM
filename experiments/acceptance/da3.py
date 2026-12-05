@@ -12,6 +12,7 @@ from pathlib import Path
 
 from experiments.indoor_static import da3_scene_builder, da3_first_person, da3_proxy_renderer
 from experiments.indoor_static import da3_object_replay
+from experiments.indoor_static import da3_multiview_object_replay
 
 SCHEMA = 'pwm.da3-acceptance-observations.v1'
 
@@ -52,8 +53,48 @@ def _object_contact_displacement(obj):
     return False
 
 
+def _multiview_object_observations(obj):
+    """Measure object motion and contacts from a checked multiview replay."""
+    initial = obj.get('initial') if isinstance(obj, dict) else None
+    steps = obj.get('steps') if isinstance(obj, dict) else None
+    if not isinstance(initial, dict) or not isinstance(steps, list):
+        raise ValueError('checked multiview object replay has invalid state records')
+    position = initial.get('object', {}).get('position_grid_m')
+    if not _valid_point(position):
+        raise ValueError('checked multiview object replay has invalid initial object position')
+    contact_displacements = []
+    idle_displacements = []
+    blocked_static_contacts = 0
+    for step in steps:
+        if not isinstance(step, dict):
+            raise ValueError('checked multiview object replay has invalid step')
+        next_position = step.get('object', {}).get('position_grid_m')
+        if not _valid_point(next_position):
+            raise ValueError('checked multiview object replay has invalid object position')
+        contacts = step.get('contacts', [])
+        if not isinstance(contacts, list):
+            raise ValueError('checked multiview object replay has invalid contacts')
+        horizontal = math.hypot(next_position[0] - position[0], next_position[2] - position[2])
+        if any(isinstance(c, dict) and c.get('type') == 'player_object_contact' for c in contacts):
+            contact_displacements.append(horizontal)
+        if any(isinstance(c, dict) and c.get('type') == 'static_scene_contact' for c in contacts):
+            blocked_static_contacts += 1
+        action = step.get('action')
+        move = action.get('move') if isinstance(action, dict) else None
+        if (isinstance(move, dict) and move.get('right') == 0 and move.get('forward') == 0
+                and not action.get('jump')):
+            idle_displacements.append(horizontal)
+        position = next_position
+    return contact_displacements, idle_displacements, blocked_static_contacts
+
+
+def _valid_point(point):
+    return (isinstance(point, list) and len(point) == 3 and
+            all(type(v) in (int, float) and math.isfinite(float(v)) for v in point))
+
+
 def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
-             heldout_diagnostics=None):
+             multiview_object_replay_run=None, heldout_diagnostics=None):
     """Re-run the artifact checkers and summarize only directly evidenced facts."""
     scene_run, replay_run, proxy_run = map(Path, (scene_run, replay_run, proxy_run))
     report = {'schema': SCHEMA, 'valid': False, 'checks': {}, 'observations': {},
@@ -109,7 +150,38 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
         report['observations']['static_column_obstruction'] = _observation(
             'unobserved', 'DA3 scene has no independently labeled static-column landmark')
 
-        if object_replay_run is not None:
+        if object_replay_run is not None and multiview_object_replay_run is not None:
+            raise ValueError('choose only one object replay mode')
+        if multiview_object_replay_run is not None:
+            multiview_object_replay_run = Path(multiview_object_replay_run)
+            objcheck = da3_multiview_object_replay.check(multiview_object_replay_run)
+            if not objcheck.get('passed'):
+                raise ValueError('DA3 multiview object replay checker rejected the replay')
+            obj_path = multiview_object_replay_run / 'replay.json'
+            obj = _read(obj_path)
+            if (obj.get('scene_sha256') != scene_digest or
+                    Path(obj.get('scene_path', '')).resolve() != scene_path.resolve() or
+                    obj.get('actions_sha256') != replay.get('actions_sha256')):
+                raise ValueError('DA3 multiview object replay scene/actions lineage differs from supplied replay')
+            contact_displacements, idle_displacements, blocked = _multiview_object_observations(obj)
+            report['checks']['multiview_object_replay'] = 'passed'
+            report['hashes']['multiview_object_replay_sha256'] = sha(obj_path)
+            report['hashes']['multiview_object_inputs'] = {
+                key: obj[key] for key in ('scene_sha256', 'proxy_sha256', 'association_sha256',
+                                          'proposal_manifest_sha256', 'rgb_manifest_sha256', 'actions_sha256')}
+            measured = [round(value, 7) for value in contact_displacements]
+            report['observations']['object_contact_displacement'] = _observation(
+                'observed' if any(value > 1e-5 for value in contact_displacements) else 'unobserved',
+                {'contact_steps': len(contact_displacements), 'horizontal_displacement_m': measured})
+            idle_stable = bool(idle_displacements) and all(value <= 1e-5 for value in idle_displacements)
+            report['observations']['object_idle_stability'] = _observation(
+                'observed' if idle_stable else 'unobserved',
+                {'idle_steps': len(idle_displacements),
+                 'horizontal_displacement_m': [round(value, 7) for value in idle_displacements],
+                 'stable_within_tolerance': idle_stable if idle_displacements else None})
+            report['observations']['blocked_static_object_contacts'] = _observation(
+                'observed' if blocked else 'unobserved', {'contact_steps': blocked})
+        elif object_replay_run is not None:
             object_replay_run = Path(object_replay_run)
             objcheck = da3_object_replay.check(object_replay_run)
             if not objcheck.get('passed'):
@@ -150,10 +222,12 @@ def main():
     p.add_argument('replay_run', type=Path)
     p.add_argument('proxy_run', type=Path)
     p.add_argument('--object-replay-run', type=Path)
+    p.add_argument('--multiview-object-replay-run', type=Path)
     p.add_argument('--heldout-diagnostics', type=Path)
     args = p.parse_args()
     result = evaluate(args.scene_run, args.replay_run, args.proxy_run,
                       object_replay_run=args.object_replay_run,
+                      multiview_object_replay_run=args.multiview_object_replay_run,
                       heldout_diagnostics=args.heldout_diagnostics)
     print(json.dumps(result, sort_keys=True, indent=2))
     raise SystemExit(0 if result['valid'] else 1)

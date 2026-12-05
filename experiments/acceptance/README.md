@@ -142,6 +142,19 @@ python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
   [--object-replay-run OBJECT_REPLAY_RUN]
 ```
 
+For the newer checked multiview object proxy replay, opt in with
+`--multiview-object-replay-run`. The adapter reruns that replay's checker,
+requires its scene and action hashes to match the supplied DA3 scene and
+first-person replay, and reports its proxy, association, proposal, RGB, and
+action hashes. It measures horizontal displacement on steps with a recorded
+player/object contact, idle-step displacement, and static-scene contact steps.
+Only one object replay mode may be supplied in a single invocation.
+
+```sh
+python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
+  --multiview-object-replay-run MULTIVIEW_OBJECT_REPLAY_RUN
+```
+
 This command reports observations and abstentions. It is not the #40 gate.
 DA3 scenes currently lack independently labeled doorway/column landmarks, and
 no checked transform binds #31 Doom held-out coordinates to the DA3 grid.

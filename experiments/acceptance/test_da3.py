@@ -9,6 +9,7 @@ from unittest.mock import patch
 from experiments.acceptance import da3
 from experiments.indoor_static import da3_first_person as fp, da3_scene_builder, da3_proxy_renderer
 from experiments.indoor_static import da3_object_replay
+from experiments.indoor_static import da3_multiview_object_replay
 
 
 def scene_doc():
@@ -144,6 +145,59 @@ class DA3AcceptanceTest(unittest.TestCase):
                 result = da3.evaluate(scene_a, replay_b, proxy_b)
             self.assertFalse(result['valid'])
             self.assertIn('replay scene lineage differs', result['errors'][0])
+
+    def test_checked_multiview_replay_reports_contact_idle_and_static_measurements(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_run, replay_run, proxy_run, object_run = [root/name for name in
+                ('scene', 'replay', 'proxy', 'multiview-object')]
+            record = make_scene_run(scene_run)
+            actions = root/'actions.json'
+            actions.write_text(json.dumps({'actions': [action()]}))
+            object_run.mkdir()
+            (object_run/'replay.json').write_text(json.dumps({
+                'scene_path': str((scene_run/'scene.json').resolve()),
+                'scene_sha256': fp.sha(scene_run/'scene.json'),
+                'actions_sha256': fp.sha(actions), 'proxy_sha256': 'proxy-hash',
+                'association_sha256': 'association-hash',
+                'proposal_manifest_sha256': 'proposal-hash', 'rgb_manifest_sha256': 'rgb-hash',
+                'initial': {'object': {'position_grid_m': [0., 0., 0.]}},
+                'steps': [
+                    {'action': {'move': {'right': 0, 'forward': 0}, 'jump': False},
+                     'object': {'position_grid_m': [0., 0., 0.]}, 'contacts': []},
+                    {'action': {'move': {'right': 1, 'forward': 0}, 'jump': False},
+                     'object': {'position_grid_m': [.2, 0., 0.]},
+                     'contacts': [{'type': 'player_object_contact'},
+                                  {'type': 'static_scene_contact'}]},
+                ]}))
+            with patch.object(da3_scene_builder, 'check', return_value=record):
+                fp.run(scene_run/'scene.json', actions, replay_run)
+                da3_proxy_renderer.run(scene_run, replay_run, proxy_run, size=(9, 7))
+                with patch.object(da3_multiview_object_replay, 'check', return_value={'passed': True}) as checker:
+                    result = da3.evaluate(scene_run, replay_run, proxy_run,
+                        multiview_object_replay_run=object_run)
+            checker.assert_called_once_with(object_run)
+            self.assertTrue(result['valid'], result['errors'])
+            self.assertEqual(result['hashes']['multiview_object_inputs']['proposal_manifest_sha256'], 'proposal-hash')
+            self.assertEqual(result['observations']['object_contact_displacement']['detail']['horizontal_displacement_m'], [.2])
+            self.assertEqual(result['observations']['object_idle_stability']['status'], 'observed')
+            self.assertEqual(result['observations']['blocked_static_object_contacts']['detail']['contact_steps'], 1)
+
+    def test_multiview_mode_fails_closed_when_checker_rejects_artifact(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_run, replay_run, proxy_run = [root/name for name in ('scene', 'replay', 'proxy')]
+            record = make_scene_run(scene_run)
+            actions = root/'actions.json'; actions.write_text(json.dumps({'actions': [action()]}))
+            object_run = root/'multiview-object'; object_run.mkdir()
+            with patch.object(da3_scene_builder, 'check', return_value=record):
+                fp.run(scene_run/'scene.json', actions, replay_run)
+                da3_proxy_renderer.run(scene_run, replay_run, proxy_run, size=(9, 7))
+                with patch.object(da3_multiview_object_replay, 'check', return_value={'passed': False}):
+                    result = da3.evaluate(scene_run, replay_run, proxy_run,
+                        multiview_object_replay_run=object_run)
+            self.assertFalse(result['valid'])
+            self.assertIn('checker rejected', result['errors'][0])
 
 
 if __name__ == '__main__':

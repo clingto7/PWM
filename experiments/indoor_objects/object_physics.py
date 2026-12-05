@@ -100,13 +100,34 @@ def sam2_proposals(rgb_path, weights, output, device='cuda'):
         raise ValueError('SAM 2.1 Large local weights required; no model download is permitted')
     import torch
     from transformers import Sam2Model
+    model=Sam2Model.from_pretrained(str(weights),local_files_only=True).to(device).eval()
+    return _sam2_proposals_with_model(rgb_path, model, torch, output, device)
+
+
+def sam2_proposals_batch(rgb_paths, weights, outputs, device='cuda'):
+    """Generate independent frame proposals while loading the #36 model once."""
+    if not weights or not (Path(weights)/'model.safetensors').is_file():
+        raise ValueError('SAM 2.1 Large local weights required; no model download is permitted')
+    import torch
+    from transformers import Sam2Model
+    model=Sam2Model.from_pretrained(str(weights),local_files_only=True).to(device).eval()
+    if len(rgb_paths) != len(outputs):
+        raise ValueError('SAM2 batch input/output cardinality mismatch')
+    results=[]
+    for rgb, output in zip(rgb_paths, outputs):
+        started=time.perf_counter()
+        result=_sam2_proposals_with_model(rgb, model, torch, output, device)
+        results.append((result,time.perf_counter()-started))
+    return results
+
+
+def _sam2_proposals_with_model(rgb_path, model, torch, output, device):
     image=Image.open(rgb_path).convert('RGB'); w,h=image.size
     from observation import letterbox, align_sam_mask
     canvas,transform=letterbox(image); pixels=np.asarray(canvas,dtype=np.float32)/255
     pixels=(pixels-np.array([.485,.456,.406]))/np.array([.229,.224,.225])
     points=np.array([(x*w,y*h) for y in np.linspace(.04,.96,9) for x in np.linspace(.04,.96,16)],dtype=np.float32)
     _,_,rw,rh,left,top=transform; prompt=points*np.array([rw/w,rh/h],dtype=np.float32)+[left,top]
-    model=Sam2Model.from_pretrained(str(weights),local_files_only=True).to(device).eval()
     with torch.inference_mode():
         result=model(pixel_values=torch.from_numpy(pixels.transpose(2,0,1).copy()).float()[None].to(device),input_points=torch.from_numpy(prompt).to(device)[None,:,None],multimask_output=True)
     scores_all=result.iou_scores[0].float().cpu().numpy(); best=scores_all.argmax(axis=1)

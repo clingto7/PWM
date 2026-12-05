@@ -1,5 +1,29 @@
 # RGB indoor movable object pilot (issue #36)
 
+## Framewise proposals for sparse multiview RGB
+
+`multiview_proposals.py` applies the existing #36 SAM2.1 Large uniform-point
+provider independently to every ordered frame in a 2–12-frame
+`pwm.rgb-observation.v1` package with `mode: sparse-multiview`. Each frame gets
+its own boolean proposal masks, scores, and prompt points in source-image
+pixels. No proposal is selected as an object, and masks are not associated
+across frames.
+
+```sh
+python3 experiments/indoor_objects/multiview_proposals.py run \
+  path/to/observations/multi path/to/sam2.1-hiera-large \
+  path/to/framewise-proposals --device cuda
+python3 experiments/indoor_objects/multiview_proposals.py check \
+  path/to/framewise-proposals path/to/observations/multi
+```
+
+The output contains one compressed NPZ per source frame and a manifest linking
+each artifact to the exact source manifest SHA, ordered frame names and hashes,
+weights-tree hash, provider versions, per-frame timing, and proposal shapes.
+The checker rereads the source package and verifies that linkage, array
+integrity, hashes, and exact output inventory. This stage establishes no claim
+that any proposal is a movable object.
+
 `object_physics.py` consumes a saved #32 `scene.json`, its anchor RGB image, a
 semantic action script, and optionally class-agnostic mask proposals. It does
 not read Doom/source-engine state, depth, or per-scene object labels. The

@@ -58,6 +58,8 @@ class ControllerBehavior(unittest.TestCase):
         self.assertGreater(jumped['position_m'][1], 0)
         self.assertGreater(jumped['velocity_y_m_s'], 0)
         self.assertTrue(jumped['upright'])
+        stale = fp.step(geometry, {**jumped, 'grounded':True}, {'jump':True}, .1)
+        self.assertLess(stale['velocity_y_m_s'], jumped['velocity_y_m_s'])
         rising = fp.step(geometry, jumped, {}, .3)
         self.assertGreater(rising['position_m'][1], jumped['position_m'][1])
         falling = fp.step(geometry, rising, {}, .2)
@@ -106,6 +108,15 @@ class ControllerBehavior(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(np.asarray(image).tobytes()).hexdigest(),frame['rgb_sha256'])
             after = {p.relative_to(output):hashlib.sha256(p.read_bytes()).hexdigest() for p in output.rglob('*') if p.is_file()}
             self.assertEqual(before,after)
+            forged_extra = output/'extra.txt'
+            forged_extra.write_text('unexpected output')
+            extra_manifest = json.loads((output/'manifest.json').read_text())
+            extra_manifest['outputs_sha256']['extra.txt'] = hashlib.sha256(forged_extra.read_bytes()).hexdigest()
+            (output/'manifest.json').write_text(json.dumps(extra_manifest))
+            self.assertFalse(fp.check(output)['checks']['output_hashes'])
+            forged_extra.unlink()
+            extra_manifest['outputs_sha256'].pop('extra.txt')
+            (output/'manifest.json').write_text(json.dumps(extra_manifest))
             # Retag altered state so hashes alone pass; semantic rerun must fail.
             artifact['steps'][0]['player']['position_m'][0] += 1
             (output/'replay.json').write_text(json.dumps(artifact,sort_keys=True,indent=2)+'\n')
@@ -115,6 +126,17 @@ class ControllerBehavior(unittest.TestCase):
             forged=subprocess.run([sys.executable,HERE/'controller.py','check',output],capture_output=True,text=True)
             self.assertEqual(forged.returncode,1)
             self.assertFalse(json.loads(forged.stdout)['checks']['deterministic_replay'])
+
+    def test_explicit_start_must_be_supported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scene_path, actions_path = root/'scene.json', root/'actions.json'
+            scene_path.write_text(json.dumps(scene_data()))
+            for height in (0.5, -0.5):
+                actions_path.write_text(json.dumps({'initial_position_m':[0,height,1],
+                                                     'actions':[{'dt_s':0.1}]}))
+                with self.assertRaisesRegex(ValueError, 'supported initial'):
+                    fp.run(scene_path, actions_path, root/'artifact')
 
     def test_grid_route_replays_as_local_semantic_actions(self):
         # A self-contained floor fixture with a wall opening. No scene file or

@@ -127,9 +127,12 @@ def step(geometry, state, action, dt, params=None):
             if x == old_x and z == old_z and not c['wall_segment_indices'] and not c['trusted_boundary']:
                 contacts.append({'type': 'wall_or_geometry_contact'})
     vy = float(state['velocity_y_m_s'])
-    was_grounded = bool(state['grounded'])
-    grounded_before = state['grounded']
-    if action.get('jump') and grounded_before:
+    # Recompute support from the supplied geometry. A stale caller flag must
+    # never grant another jump while the player is airborne.
+    was_grounded = (geometry.contact(x, foot_y, z)['floor']
+                    and abs(foot_y - geometry.floor_y) <= CONTACT_EPS
+                    and vy <= 0)
+    if action.get('jump') and was_grounded:
         vy = params['jump_speed_m_s']
     vy -= params['gravity_m_s2'] * dt
     foot_y += vy * dt
@@ -194,7 +197,10 @@ def _simulate(scene, actions_doc):
     if start is None:
         start = next(([0.0, geometry.floor_y, z] for z in np.arange(0.35, 1.001, 0.05)
                       if geometry.can_occupy(0, z)), None)
-    if start is None or not geometry.can_occupy(float(start[0]), float(start[2])):
+    if (start is None or len(start) != 3
+            or not all(math.isfinite(float(value)) for value in start)
+            or abs(float(start[1]) - geometry.floor_y) > CONTACT_EPS
+            or not geometry.can_occupy(float(start[0]), float(start[2]))):
         raise ValueError('no supported initial player position in inferred trusted geometry')
     state = {'position_m': list(map(float, start)), 'velocity_y_m_s': 0.0,
              'yaw_deg': float(scene['camera'].get('yaw_deg', 0)),
@@ -252,7 +258,14 @@ def check(output):
               'contact_correspondence': False}
     hashes = manifest.get('outputs_sha256', {})
     files = {str(p.relative_to(output)) for p in output.rglob('*') if p.is_file() and p.name != 'manifest.json'}
-    checks['output_hashes'] = files == set(hashes) and all((output/name).is_file() and _sha(output/name) == digest for name, digest in hashes.items())
+    steps = artifact.get('steps', [])
+    expected_files = ({'replay.json'} | {f'proxy/{index:05d}.png' for index in range(len(steps))}
+                      if isinstance(steps, list) else set())
+    checks['output_hashes'] = (isinstance(hashes, dict) and files == expected_files
+                                and set(hashes) == expected_files
+                                and all((output/name).is_file() and not (output/name).is_symlink()
+                                        and _sha(output/name) == digest
+                                        for name, digest in hashes.items()))
     scene_path, actions_path = Path(artifact.get('scene_path','')), Path(artifact.get('actions_path',''))
     if scene_path.is_file(): checks['scene_hash'] = _sha(scene_path) == artifact.get('scene_sha256')
     if actions_path.is_file(): checks['actions_hash'] = _sha(actions_path) == artifact.get('actions_sha256')

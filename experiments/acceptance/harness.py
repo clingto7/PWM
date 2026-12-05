@@ -1,0 +1,242 @@
+"""Read-only preflight for the three first-person input routes in issue #40.
+
+This tool deliberately leaves held-out geometry truth unverified. It cannot
+certify the full spec until an independent evaluation contract and real model
+outputs exist.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+INPUTS = ('single', 'multi', 'video')
+PIPELINES = {
+    'single': ('experiments/indoor_static/single_input.py',
+               'scene-chain/scene/scene.json', 'controller-chain/replay.json'),
+    'multi': ('experiments/indoor_static/run.py',
+              'scene/scene.json', None),
+    'video': ('experiments/first_person/video.py',
+              'reconstruction/scene/scene.json', 'semantic_replay/replay.json'),
+}
+SCHEMA = 'pwm.acceptance-preflight.v1'
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def resolve(base, value):
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else base / path
+
+
+def run_checker(script, arguments, *, report_has_passed=True):
+    """Invoke the existing checker, which recomputes its source evidence."""
+    command = [sys.executable, str(ROOT / script), *map(str, arguments)]
+    try:
+        process = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        report = json.loads(process.stdout)
+        passed = process.returncode == 0 and (
+            report.get('passed') is True if report_has_passed else isinstance(report.get('frames'), int))
+        return {'passed': bool(passed), 'exit_code': process.returncode,
+                'report': report, 'error': process.stderr[-1000:] or None}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {'passed': False, 'error': f'{type(exc).__name__}: {exc}'}
+
+
+def _action_class(path):
+    if path is None or not path.is_file():
+        return None
+    try:
+        actions = read_json(path)['actions']
+        if not isinstance(actions, list) or not actions:
+            return None
+        for action in actions:
+            if (not isinstance(action, dict) or
+                    not isinstance(action.get('move', {}), dict) or
+                    not isinstance(action.get('look_delta_deg', []), list) or
+                    len(action.get('look_delta_deg', [])) != 2 or
+                    not isinstance(action.get('jump'), bool) or
+                    not isinstance(action.get('dt_s'), (int, float)) or
+                    not 0 < float(action['dt_s']) <= .25):
+                return None
+        return 'pwm.first-person-semantic-actions.v1'
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _replay_behavior(replay, object_replay, floor_y):
+    steps = replay.get('steps', []) if isinstance(replay, dict) else []
+    object_steps = object_replay.get('steps', []) if isinstance(object_replay, dict) else []
+    wall = False
+    jumped = False
+    landed = False
+    for step in steps:
+        player = step.get('player', {})
+        contacts = player.get('contacts', [])
+        wall |= any(c.get('type') in ('wall', 'wall_or_geometry_contact')
+                    for c in contacts if isinstance(c, dict))
+        if step.get('action', {}).get('jump') and player.get('position_m', [0, floor_y, 0])[1] > floor_y:
+            jumped = True
+        if jumped and any(c.get('type') == 'floor' and c.get('event') == 'landed'
+                          for c in contacts if isinstance(c, dict)):
+            landed = True
+    pushed = False
+    initial_object = object_replay.get('object', {}) if isinstance(object_replay, dict) else {}
+    for before, after in zip([{'object': initial_object, 'contact': {}}] + object_steps,
+                             object_steps):
+        if after.get('contact', {}).get('type') != 'player_object_contact':
+            continue
+        first = before.get('object', {}).get('pose', {}).get('position_m')
+        second = after.get('object', {}).get('pose', {}).get('position_m')
+        if isinstance(first, list) and isinstance(second, list) and len(first) == len(second) == 3:
+            pushed |= math.dist(first, second) > 1e-5
+    return {'wall_contact': bool(wall), 'jump_and_landing': bool(jumped and landed),
+            'object_contact_displacement': bool(pushed)}
+
+
+def _check_input(name, entry, base, max_elapsed):
+    paths = {key: resolve(base, entry.get(key)) for key in ('pipeline', 'controller', 'object', 'v2v', 'actions')}
+    script, scene_rel, replay_rel = PIPELINES[name]
+    pipeline = paths['pipeline']
+    scene_path = pipeline / scene_rel if pipeline else None
+    replay_path = pipeline / replay_rel if pipeline and replay_rel else None
+    actions = paths['actions']
+    results = {}
+    results['pipeline'] = (run_checker(script, ('check', pipeline))
+                           if pipeline and pipeline.is_dir() else
+                           {'passed': False, 'error': 'pipeline output directory missing'})
+    if name == 'multi':
+        controller = paths['controller']
+        results['controller'] = (run_checker('experiments/first_person/controller.py', ('check', controller))
+                                 if controller and controller.is_dir() else
+                                 {'passed': False, 'error': 'multi-image controller output missing'})
+        replay_path = controller / 'replay.json' if controller else None
+    object_path = paths['object']
+    results['object'] = (run_checker('experiments/indoor_objects/object_physics.py', ('check', object_path))
+                         if object_path and object_path.is_dir() else
+                         {'passed': False, 'error': 'object output directory missing'})
+    v2v = paths['v2v']
+    results['v2v'] = (run_checker('experiments/first_person/edenlive_online_check.py',
+                                  (v2v, scene_path, actions), report_has_passed=False)
+                      if v2v and v2v.is_dir() and scene_path and scene_path.is_file()
+                      and actions and actions.is_file() else
+                      {'passed': False, 'error': 'V2V output or source scene/actions missing'})
+
+    try:
+        scene = read_json(scene_path) if scene_path and scene_path.is_file() else {}
+        replay = read_json(replay_path) if replay_path and replay_path.is_file() else {}
+        obj = read_json(object_path / 'replay.json') if object_path and (object_path / 'replay.json').is_file() else {}
+        ledger = read_json(v2v / 'action_timeline.json') if v2v and (v2v / 'action_timeline.json').is_file() else {}
+        source = read_json(pipeline / 'source.json') if name == 'video' and pipeline and (pipeline / 'source.json').is_file() else {}
+    except (OSError, ValueError, TypeError) as exc:
+        scene, replay, obj, ledger, source = {}, {}, {}, {}, {}
+        results['artifacts'] = {'passed': False, 'error': f'{type(exc).__name__}: {exc}'}
+
+    action_hash = sha(actions) if actions and actions.is_file() else None
+    scene_hash = sha(scene_path) if scene_path and scene_path.is_file() else None
+    linked_hashes = [replay.get('actions_sha256'), obj.get('actions_sha256'), ledger.get('actions_sha256')]
+    if name == 'video':
+        linked_hashes.append(source.get('semantic_actions_sha256'))
+    links = bool(action_hash and scene_hash and all(value == action_hash for value in linked_hashes)
+                 and replay.get('scene_sha256') == scene_hash
+                 and obj.get('scene_sha256') == scene_hash
+                 and ledger.get('scene_sha256') == scene_hash)
+    extent = scene.get('trusted_extent', {})
+    trusted = bool(extent.get('source') and extent.get('area_m2', 0) > 0 and
+                   extent.get('polygon_xz_m'))
+    behavior = _replay_behavior(replay, obj, scene.get('static_collision', {}).get('floor_y_m', 0))
+    generated = v2v / ledger.get('model_output', '') if v2v and ledger.get('model_output') else None
+    model_video = ((str(generated), sha(generated))
+                   if (generated and generated.is_file() and
+                       ledger.get('model_output_sha256') == sha(generated) and
+                       results['v2v']['passed']) else None)
+    elapsed = ledger.get('total_wall_s')
+    elapsed_ok = (isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and
+                  isinstance(max_elapsed, (int, float)) and elapsed <= max_elapsed)
+    checks = {'pipeline': results['pipeline']['passed'],
+              'controller': results.get('controller', {'passed': True})['passed'],
+              'object': results['object']['passed'], 'v2v': results['v2v']['passed'],
+              'semantic_action_class': _action_class(actions) is not None,
+              'scene_action_links': links, 'bounded_trusted_extent': trusted,
+              **behavior, 'generated_video_verified': model_video is not None,
+              'elapsed_threshold': bool(elapsed_ok),
+              # These require independent, held-out geometry evidence that the
+              # current Doom capture contract does not provide.
+              'held_out_doorway_and_column': False,
+              'held_out_geometry_thresholds': False}
+    missing = [key for key, passed in checks.items() if not passed]
+    return {'paths': {key: str(value) if value else None for key, value in paths.items()},
+            'checks': checks, 'stage_results': results, 'missing_evidence': missing,
+            'semantic_action_class': _action_class(actions),
+            'generated_video': {'path': model_video[0], 'sha256': model_video[1]} if model_video else None,
+            'trusted_extent': extent if trusted else None}
+
+
+def evaluate(config_path):
+    config_path = Path(config_path).resolve()
+    config = read_json(config_path)
+    base = config_path.parent
+    thresholds_path = resolve(base, config.get('thresholds'))
+    development = resolve(base, config.get('development_sample'))
+    thresholds = read_json(thresholds_path) if thresholds_path and thresholds_path.is_file() else {}
+    frozen = bool(development and development.is_file() and
+                  thresholds.get('schema') == 'pwm.acceptance-thresholds.v1' and
+                  thresholds.get('frozen_from_sha256') == sha(development))
+    maximum_elapsed = thresholds.get('values', {}).get('maximum_elapsed_time_s')
+    matrix = {name: _check_input(name, config.get('inputs', {}).get(name, {}), base, maximum_elapsed)
+              for name in INPUTS}
+    classes = [row['semantic_action_class'] for row in matrix.values()]
+    same_class = bool(classes and all(value == classes[0] and value is not None for value in classes))
+    generated = [row['generated_video']['sha256'] for row in matrix.values() if row['generated_video']]
+    review_path = resolve(base, config.get('review_record'))
+    review = read_json(review_path) if review_path and review_path.is_file() else {}
+    reviewed = bool(len(generated) == len(INPUTS) and review.get('human_review') is True and
+                    review.get('decision') == 'pass' and review.get('reviewer') and
+                    set(review.get('reviewed_video_sha256', [])) == set(generated))
+    checks = {'config_schema': config.get('schema') == 'pwm.acceptance-config.v1',
+              'thresholds_frozen_to_development_sample': frozen,
+              'same_semantic_action_class': same_class,
+              'all_input_preflights': all(all(row['checks'].values()) for row in matrix.values()),
+              'human_video_review': reviewed}
+    return {'schema': SCHEMA, 'status': 'incomplete', 'passed': False,
+            'checks': checks, 'input_matrix': matrix,
+            'missing_evidence': [key for key, value in checks.items() if not value],
+            'human_review': review or {'status': 'pending'},
+            'limitation': 'Held-out doorway/column and geometry metrics lack an independent verified contract; no full acceptance is claimed.'}
+
+
+def review_queue(config_path):
+    report = evaluate(config_path)
+    return {'schema': 'pwm.human-video-review-queue.v1', 'auto_pass_allowed': False,
+            'items': [{'input': name, 'video_path': row['generated_video']['path'],
+                       'video_sha256': row['generated_video']['sha256']}
+                      for name, row in report['input_matrix'].items() if row['generated_video']]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    for name in ('evaluate', 'review-queue'):
+        sub.add_parser(name).add_argument('--config', required=True, type=Path)
+    args = parser.parse_args()
+    result = evaluate(args.config) if args.command == 'evaluate' else review_queue(args.config)
+    print(json.dumps(result, sort_keys=True, indent=2))
+    if args.command == 'evaluate':
+        raise SystemExit(0 if result['passed'] else 1)
+
+
+if __name__ == '__main__':
+    main()

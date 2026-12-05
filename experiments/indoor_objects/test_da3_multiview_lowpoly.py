@@ -105,10 +105,11 @@ class MultiviewLowpolyTests(unittest.TestCase):
             self.assertEqual(result['status'],'candidate')
             self.assertEqual(result['visual']['dimensions_m'],[1.,2.,3.])
             self.assertEqual(result['visual']['center_world_m'],[4.,5.,6.])
-            checked=lowpoly.check(root/'out',*inputs[:5],inputs[5])
-            self.assertEqual(checked['status'],'complete')
-            (root/'out/visual_input.png').write_bytes(b'tampered')
-            self.assertEqual(lowpoly.check(root/'out',*inputs[:5],inputs[5])['status'],'failed')
+            with patch.object(lowpoly.proxy,'check',return_value={'status':'complete'}):
+                checked=lowpoly.check(root/'out',*inputs)
+                self.assertEqual(checked['status'],'complete')
+                (root/'out/visual_input.png').write_bytes(b'tampered')
+                self.assertEqual(lowpoly.check(root/'out',*inputs)['status'],'failed')
 
 
 if __name__ == '__main__': unittest.main()

@@ -98,6 +98,19 @@ class IndoorStaticChainTest(unittest.TestCase):
             self.assertEqual(json.loads(failed_scene.stdout)['outcome'], 'unverified')
             self.assertIsNone(json.loads(failed_scene.stdout)['verified_failure_stage'])
             chain_path.write_text(original_chain)
+            scene_path = output / 'scene' / 'scene.json'
+            original_scene = scene_path.read_text()
+            scene_path.write_text('{broken json')
+            chain = json.loads(original_chain)
+            chain.update(status='failed', stage='replay',
+                         failure={'stage': 'replay', 'error_type': 'ValueError', 'reason': 'forged'})
+            chain_path.write_text(json.dumps(chain))
+            corrupt_scene = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                           capture_output=True, text=True)
+            self.assertEqual(corrupt_scene.returncode, 1)
+            self.assertEqual(json.loads(corrupt_scene.stdout)['outcome'], 'unverified')
+            scene_path.write_text(original_scene)
+            chain_path.write_text(original_chain)
 
             # Genuine scene failure is recomputed from the hashed RGB package.
             genuine_scene_obs = root / 'genuine-scene-failure'

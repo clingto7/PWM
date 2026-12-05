@@ -804,19 +804,19 @@ def check(output):
                 except Exception:
                     verified_failure = 'scene'
                 else:
-                    replay_chain = output
-                    scene_artifact = replay_chain / 'scene' / 'scene.json'
+                    scene_artifact = output / 'scene' / 'scene.json'
                     if scene_artifact.is_file():
                         try:
                             saved_scene = json.loads(scene_artifact.read_text())
-                            if saved_scene != replay_scene:
-                                verified_failure = 'unverified'
-                            else:
-                                replay(replay_scene)
+                        except Exception:
+                            verified_failure = 'unverified'
+                        if verified_failure is None and saved_scene != replay_scene:
+                            verified_failure = 'unverified'
+                    if verified_failure is None:
+                        try:
+                            replay(replay_scene)
                         except Exception:
                             verified_failure = 'replay'
-                    else:
-                        verified_failure = 'replay'
         except Exception:
             verified_failure = 'unverified'
     outcome = ('finite_success' if passed else

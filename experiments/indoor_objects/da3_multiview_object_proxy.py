@@ -22,6 +22,66 @@ SCHEMA = 'pwm.da3-multiview-object-proxy.v1'
 CHECK_SCHEMA = 'pwm.da3-multiview-object-proxy-check.v1'
 
 
+def _static_components(voxels: set[tuple[int, int, int]]) -> list[set[tuple[int, int, int]]]:
+    """Return 6-connected components of the static voxel occupancy."""
+    remaining = set(voxels)
+    components = []
+    while remaining:
+        seed = min(remaining)
+        remaining.remove(seed)
+        component = {seed}
+        stack = [seed]
+        while stack:
+            x, z, h = stack.pop()
+            for neighbor in ((x-1,z,h),(x+1,z,h),(x,z-1,h),(x,z+1,h),(x,z,h-1),(x,z,h+1)):
+                if neighbor in remaining:
+                    remaining.remove(neighbor)
+                    component.add(neighbor)
+                    stack.append(neighbor)
+        components.append(component)
+    return components
+
+
+def _project_static_voxel(voxel, prediction, scale, voxel_size, origin, axis_x, normal, axis_z, mask,
+                          depth_tolerance):
+    """Count selected-mask and depth-consistent observations of one voxel center."""
+    x, z, h = voxel
+    point_world = origin + axis_x*((x+.5)*voxel_size) + normal*((h+.5)*voxel_size) + axis_z*((z+.5)*voxel_size)
+    point_shared = point_world / scale
+    # Undo the shared-world y-up conversion, then use each exact DA3 w2c pose
+    # expressed relative to frame zero (the same transform as camera_to_shared_world).
+    point_anchor_cv = point_shared * np.array([1., -1., 1.])
+    r0, t0 = prediction.extrinsics[0,:,:3], prediction.extrinsics[0,:,3]
+    visible_frames = mask_frames = agreement_frames = 0
+    details = []
+    for i, (intrinsics, ext) in enumerate(zip(prediction.intrinsics, prediction.extrinsics)):
+        rotation, translation = ext[:,:3], ext[:,3]
+        relative_rotation = r0 @ rotation.T
+        relative_translation = t0 - relative_rotation @ translation
+        camera_point = relative_rotation.T @ (point_anchor_cv-relative_translation)
+        if not np.isfinite(camera_point).all() or camera_point[2] <= 0:
+            continue
+        projected = intrinsics @ camera_point
+        u, v = int(np.rint(projected[0]/projected[2])), int(np.rint(projected[1]/projected[2]))
+        height, width = prediction.depth[i].shape
+        if not (0 <= u < width and 0 <= v < height):
+            continue
+        visible_frames += 1
+        observed_depth_m = float(prediction.depth[i,v,u]) * scale
+        selected = bool(mask[i,v,u])
+        depth_delta = abs(observed_depth_m-float(camera_point[2]*scale))
+        agrees = depth_delta <= depth_tolerance
+        if selected:
+            mask_frames += 1
+            if agrees:
+                agreement_frames += 1
+        details.append({'frame_index':i,'pixel_xy':[u,v],'selected_mask':selected,
+                        'depth_delta_m':round(depth_delta,6),
+                        'depth_agrees':bool(agrees)})
+    return {'voxel_xzh':list(voxel),'visible_frames':visible_frames,'selected_mask_frames':mask_frames,
+            'depth_agreement_frames':agreement_frames,'frame_evidence':details}
+
+
 def sha(path: Path) -> str:
     h = hashlib.sha256()
     with path.open('rb') as f:
@@ -87,7 +147,42 @@ def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels:
     center_world = origin+axis_x*center[0]+normal*center[1]+axis_z*center[2]
     fx = _positive_cells(bounds[0,0],bounds[1,0],voxel_size); fz = _positive_cells(bounds[0,2],bounds[1,2],voxel_size)
     fh = _positive_cells(0.,dims[1],voxel_size)
-    overlaps = any((x,z,h) in static_voxels for x in fx for z in fz for h in fh)
+    box_voxels = {(x,z,h) for x in fx for z in fz for h in fh}
+    overlapping_voxels = static_voxels & box_voxels
+    depth_tolerance = max(1.5 * voxel_size, .02 * float(np.linalg.norm(dims)))
+    components = _static_components(static_voxels)
+    component_by_voxel = {}
+    for component_index, component in enumerate(components):
+        for voxel in component:
+            component_by_voxel[voxel] = (component_index, component)
+    component_compact = {}
+    for component_index, component in enumerate(components):
+        spans = np.array([max(v[a] for v in component)-min(v[a] for v in component)+1
+                          for a in range(3)], dtype=float)
+        # A compact remnant may exceed the fitted box by one voxel at each
+        # face. Larger components are treated as connected architecture.
+        limits = np.array([len(fx), len(fz), len(fh)], dtype=float) + 2.0
+        component_compact[component_index] = bool(np.all(spans <= limits))
+    evidence_by_voxel = {}
+    residual_voxels = set()
+    ignored_records = []
+    for voxel in sorted(overlapping_voxels):
+        evidence = _project_static_voxel(voxel, prediction, scale, voxel_size, origin, axis_x, normal,
+                                         axis_z, mask, depth_tolerance)
+        evidence_by_voxel[voxel] = evidence
+        component_index, _component = component_by_voxel[voxel]
+        compact = component_compact[component_index]
+        supported = (evidence['depth_agreement_frames'] >= 3 and evidence['visible_frames'] > 0 and
+                     2 * evidence['depth_agreement_frames'] > evidence['visible_frames'])
+        if compact and supported:
+            residual_voxels.add(voxel)
+        else:
+            ignored_records.append({**evidence, 'component_index':component_index,
+                'component_compact':compact,
+                'ignored_reason':'architecture_connected_component' if not compact else
+                    'insufficient_multiview_mask_depth_evidence'})
+    remaining_static_voxels = static_voxels - residual_voxels
+    overlaps = bool(remaining_static_voxels & box_voxels)
     footprint = {(x,z) for x in fx for z in fz}; covered = footprint & floor_cells
     coverage = len(covered)/len(footprint) if footprint else 0.
     full_support = bool(footprint) and covered == footprint
@@ -103,6 +198,14 @@ def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels:
         'footprint_floor_cells':len(footprint),'depth_samples':total_kept,
         'supporting_frames':sum(c>=12 for c in frame_counts),'per_frame_depth_samples':frame_counts,
         'movable':movable,'mobility_reason':reason,
+        'ignored_static_voxels_xzh':[list(v) for v in sorted(overlapping_voxels-residual_voxels)],
+        'residual_object_voxels_xzh':[list(v) for v in sorted(residual_voxels)],
+        'static_overlap_evidence':{'policy':'compact_6_connected_component_and_multiview_mask_depth',
+            'depth_tolerance_m':round(depth_tolerance,6),'minimum_depth_agreement_frames':3,
+            'visible_frame_rule':'strict majority of frames with center projection inside DA3 image',
+            'selected_mask_frames_required':True,
+            'ignored_voxels':ignored_records,
+            'reclassified_voxels':[evidence_by_voxel[v] for v in sorted(residual_voxels)]},
         'mass_kg':round(float(np.prod(dims)) * object_physics.MASS_DENSITY, 5) if movable else None,
         'friction':object_physics.FRICTION if movable else None,
         'visual_mesh':{'type':'box','dimensions_m':np.round(dims,5).tolist(),'center_world_m':np.round(center_world,5).tolist()},

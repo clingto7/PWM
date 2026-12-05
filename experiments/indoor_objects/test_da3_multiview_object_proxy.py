@@ -1,10 +1,15 @@
 import unittest
+import json
+import tempfile
 from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from experiments.indoor_static.da3_geometry import _validate_prediction
-from experiments.indoor_objects.da3_multiview_object_proxy import _infer, _positive_cells
+from experiments.indoor_objects import da3_multiview_object_proxy as proxy
+from experiments.indoor_objects.da3_multiview_object_proxy import _infer, _positive_cells, _project_static_voxel
 
 
 class MultiviewObjectProxyTests(unittest.TestCase):
@@ -19,6 +24,22 @@ class MultiviewObjectProxyTests(unittest.TestCase):
         pred=_validate_prediction(depth,k,ext)
         mask=np.zeros((n,h,w),bool); mask[:,5:35,5:35]=True
         return pred,mask
+
+    def supported_overlap_voxel(self,pred,mask):
+        plane=np.array([0.,1.,0.,1.6]); size=.1
+        proxy=_infer(mask,pred,plane,set(),size,1.,set(),True)
+        dims=np.asarray(proxy['dimensions_m']); center=np.asarray(proxy['center_world_m'])
+        normal=plane[:3]/np.linalg.norm(plane[:3]); offset=plane[3]/np.linalg.norm(plane[:3])
+        axis_x=np.array([1.,0.,0.]); axis_x-=normal*(axis_x@normal); axis_x/=np.linalg.norm(axis_x)
+        axis_z=np.cross(axis_x,normal); axis_z/=np.linalg.norm(axis_z); origin=-offset*normal
+        fx=_positive_cells(center[0]-dims[0]/2,center[0]+dims[0]/2,size)
+        fz=_positive_cells(center[2]-dims[2]/2,center[2]+dims[2]/2,size)
+        fh=_positive_cells(0.,dims[1],size)
+        for voxel in sorted((x,z,h) for x in fx for z in fz for h in fh):
+            evidence=_project_static_voxel(voxel,pred,1.,size,origin,axis_x,normal,axis_z,mask,.15)
+            if evidence['depth_agreement_frames']>=3:
+                return voxel,evidence
+        self.fail('fixture has no depth-supported projected object voxel')
 
     def test_positive_cells_preserve_face_touch_semantics(self):
         self.assertEqual(_positive_cells(.1,.2,.1),(1,))
@@ -54,6 +75,53 @@ class MultiviewObjectProxyTests(unittest.TestCase):
         result=_infer(mask,pred,np.array([0.,1.,0.,0.]),set(),.1,1.,set(),True)
         self.assertFalse(result['movable'])
         self.assertEqual(result['mobility_reason'],'insufficient_multiview_depth_support')
+
+    def test_compact_depth_supported_residual_is_removed_from_static_overlap(self):
+        pred,mask=self.fixture(); floor={(x,z) for x in range(-20,21) for z in range(-20,21)}
+        voxel,_=self.supported_overlap_voxel(pred,mask)
+        result=_infer(mask,pred,np.array([0.,1.,0.,1.6]),{voxel},.1,1.,floor,True)
+        self.assertEqual(result['residual_object_voxels_xzh'],[list(voxel)])
+        self.assertEqual(result['ignored_static_voxels_xzh'],[])
+        self.assertFalse(result['static_overlap_evidence']['ignored_voxels'])
+        self.assertEqual(result['static_overlap_evidence']['reclassified_voxels'][0]['depth_agreement_frames'],3)
+
+    def test_architecture_connected_overlap_is_preserved(self):
+        pred,mask=self.fixture(); floor={(x,z) for x in range(-20,21) for z in range(-20,21)}
+        voxel,_=self.supported_overlap_voxel(pred,mask)
+        wall={(voxel[0],voxel[1],h) for h in range(voxel[2]-10,voxel[2]+6)}
+        result=_infer(mask,pred,np.array([0.,1.,0.,1.6]),wall,.1,1.,floor,True)
+        self.assertIn(list(voxel),result['ignored_static_voxels_xzh'])
+        evidence=next(row for row in result['static_overlap_evidence']['ignored_voxels']
+                      if row['voxel_xzh']==list(voxel))
+        self.assertEqual(evidence['ignored_reason'],'architecture_connected_component')
+        self.assertFalse(result['movable'])
+
+    def test_mask_hit_with_depth_mismatch_is_ignored(self):
+        pred,mask=self.fixture()
+        depth=pred.depth.copy()
+        voxel,evidence=self.supported_overlap_voxel(pred,mask)
+        for row in evidence['frame_evidence']:
+            depth[row['frame_index'],row['pixel_xy'][1],row['pixel_xy'][0]]=3.0
+        pred=SimpleNamespace(depth=depth,intrinsics=pred.intrinsics,extrinsics=pred.extrinsics)
+        floor={(x,z) for x in range(-20,21) for z in range(-20,21)}
+        result=_infer(mask,pred,np.array([0.,1.,0.,1.6]),{voxel},.1,1.,floor,True)
+        self.assertEqual(result['residual_object_voxels_xzh'],[])
+        evidence=result['static_overlap_evidence']['ignored_voxels'][0]
+        self.assertEqual(evidence['selected_mask_frames'],3)
+        self.assertEqual(evidence['depth_agreement_frames'],0)
+        self.assertEqual(evidence['ignored_reason'],'insufficient_multiview_mask_depth_evidence')
+
+    def test_checker_detects_tampered_voxel_evidence(self):
+        expected={'schema':proxy.SCHEMA,'proxy':{'ignored_static_voxels_xzh':[[1,2,3]],
+                  'static_overlap_evidence':{'depth_agreement_frames':3}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact=Path(tmp)/'proxy.json'
+            tampered=json.loads(json.dumps(expected)); tampered['proxy']['static_overlap_evidence']['depth_agreement_frames']=4
+            artifact.write_text(json.dumps(tampered))
+            with patch.object(proxy,'build',return_value=expected):
+                result=proxy.check(artifact,'assoc','proposals','rgb','da3','scene')
+        self.assertEqual(result['status'],'failed')
+        self.assertFalse(result['checks']['recomputed'])
 
 
 if __name__=='__main__': unittest.main()

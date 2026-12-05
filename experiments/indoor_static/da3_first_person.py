@@ -176,7 +176,14 @@ class DA3GridGeometry:
 
 
 def _first_supported(geometry):
-    for i, j in sorted(geometry.floor):
+    # Keep an automatically selected spawn near the source camera at the
+    # shared-frame origin. Lexicographic order can place it at a far room edge.
+    nearest_first = sorted(
+        geometry.floor,
+        key=lambda cell: (((cell[0] + 0.5) * geometry.cell) ** 2
+                          + ((cell[1] + 0.5) * geometry.cell) ** 2, cell),
+    )
+    for i, j in nearest_first:
         u, v = (i + 0.5) * geometry.cell, (j + 0.5) * geometry.cell
         if geometry.can_occupy(u, 0.0, v):
             return u, v

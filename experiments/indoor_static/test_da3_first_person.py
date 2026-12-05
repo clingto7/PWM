@@ -47,6 +47,16 @@ def authenticate_fake_scene(scene_path):
 
 
 class DA3FirstPersonTest(unittest.TestCase):
+    def test_auto_spawn_uses_nearest_supported_floor_patch(self):
+        candidate = scene()
+        distant = [[x, z] for x in range(-20, -14) for z in range(-20, -14)]
+        nearby = [[x, z] for x in range(1, 7) for z in range(1, 7)]
+        candidate['floor']['cells_xz'] = distant + nearby
+        result = fp.replay(candidate, {'actions': [action()]})
+        u, _, v = result['initial']['grid_position_m']
+        self.assertGreater(u, 0)
+        self.assertGreater(v, 0)
+
     def test_walk_is_supported_and_camera_stays_upright(self):
         result = fp.replay(scene(), {'actions': [action(forward=1)]})
         player = result['steps'][0]['player']

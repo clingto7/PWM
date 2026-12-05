@@ -92,7 +92,9 @@ def _read_inputs(proposal_run: Path, da3_run: Path, rgb_source: Path, *,
     order = [{'file': f['file'], 'sha256': f['sha256']} for f in frames]
     if (order != pdoc.get('source_frame_order') or order != ddoc.get('input', {}).get('frames')
             or sha(rgb_source / 'manifest.json') != pdoc.get('source_manifest_sha256')
-            or sha(rgb_source / 'manifest.json') != ddoc.get('input', {}).get('manifest_sha256')):
+            or sha(rgb_source / 'manifest.json') != ddoc.get('input', {}).get('manifest_sha256')
+            or rgb_doc.get('camera') != pdoc.get('camera')
+            or rgb_doc.get('camera') != ddoc.get('input', {}).get('camera')):
         raise ValueError('RGB manifest hash or ordered frame hashes differ')
     for frame in frames:
         if sha(rgb_source / frame['file']) != frame['sha256']:
@@ -306,7 +308,9 @@ def run(proposal_run: Path, da3_run: Path, rgb_source: Path, output: Path, *,
 def check(output: Path, proposal_run: Path, da3_run: Path, rgb_source: Path, *,
           inspect_unchecked_copies: bool = False) -> dict:
     output = Path(output).resolve()
-    if output.is_symlink() or not output.is_dir() or {p.name for p in output.iterdir()} != {'association.json'}:
+    artifact_path = output / 'association.json'
+    if (output.is_symlink() or not output.is_dir() or
+            {p.name for p in output.iterdir()} != {'association.json'} or artifact_path.is_symlink()):
         raise ValueError('association output must contain only association.json')
     actual = json.loads((output / 'association.json').read_text())
     expected = compute(proposal_run, da3_run, rgb_source,

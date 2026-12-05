@@ -45,13 +45,17 @@ def wad_bytes():
                                ((x*128,(y+1)*128),(x*128,y*128),(x-1,y))]:
             if neighbor in CELLS and cell_ids[neighbor] < cell_ids[(x,y)]:
                 continue
-            front = len(sidedefs)
-            sidedefs.append(f'sidedef {{ sector = {cell_ids[(x,y)]}; texturemiddle = "STARTAN3"; }}')
             if neighbor in CELLS:
+                # A midtexture on a two-sided line is drawn as a solid-looking
+                # wall even though the player can walk through the opening.
+                front = len(sidedefs)
+                sidedefs.append(f'sidedef {{ sector = {cell_ids[(x,y)]}; }}')
                 back = len(sidedefs)
                 sidedefs.append(f'sidedef {{ sector = {cell_ids[neighbor]}; }}')
                 linedefs.append(f'linedef {{ v1 = {vertex(*b)}; v2 = {vertex(*a)}; sidefront = {front}; sideback = {back}; twosided = true; }}')
             else:
+                front = len(sidedefs)
+                sidedefs.append(f'sidedef {{ sector = {cell_ids[(x,y)]}; texturemiddle = "STARTAN3"; }}')
                 linedefs.append(f'linedef {{ v1 = {vertex(*b)}; v2 = {vertex(*a)}; sidefront = {front}; blocking = true; }}')
     things = [
         'thing { x = 64; y = 64; angle = 0; type = 1; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
@@ -133,7 +137,7 @@ def capture(root):
                     'depth_sha256': digest(state.depth_buffer.tobytes()),
                     'objects': [{'name': o.name, 'x': o.position_x, 'y': o.position_y} for o in state.objects],
                 })
-            selections = {'single': [0], 'multi': [0, 35, 60, 110, 150, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
+            selections = {'single': [0], 'multi': [0, 100, 125, 175, 225, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
             for name, indices in selections.items():
                 folder = root / 'observations' / name
                 folder.mkdir(parents=True, exist_ok=True)

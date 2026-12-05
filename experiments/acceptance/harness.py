@@ -48,6 +48,8 @@ def run_checker(script, arguments, *, report_has_passed=True):
     try:
         process = subprocess.run(command, capture_output=True, text=True, timeout=600)
         report = json.loads(process.stdout)
+        if not isinstance(report, dict):
+            raise ValueError('checker report must be a JSON object')
         passed = process.returncode == 0 and (
             report.get('passed') is True if report_has_passed else isinstance(report.get('frames'), int))
         return {'passed': bool(passed), 'exit_code': process.returncode,
@@ -81,11 +83,17 @@ def run_heldout(scene_path, source_manifest, capture_root):
     try:
         process = subprocess.run(command, capture_output=True, text=True, timeout=600)
         report = json.loads(process.stdout)
+        if not isinstance(report, dict):
+            raise ValueError('held-out scorer report must be a JSON object')
         valid = process.returncode == 0 and report.get('valid') is True
         return {'valid': bool(valid), 'metrics': report.get('metrics', {}),
-                'hashes': report.get('hashes', {}), 'errors': report.get('errors', [])}
+                'hashes': report.get('hashes', {}),
+                'evidence_counts': report.get('evidence_counts', {}),
+                'calibration': report.get('calibration', {}),
+                'errors': report.get('errors', [])}
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return {'valid': False, 'metrics': {}, 'hashes': {},
+                'evidence_counts': {}, 'calibration': {},
                 'errors': [f'{type(exc).__name__}: {exc}']}
 
 
@@ -152,6 +160,7 @@ def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thr
                            if pipeline and pipeline.is_dir() else
                            {'passed': False, 'error': 'pipeline output directory missing'})
     heldout = {'valid': False, 'metrics': {}, 'hashes': {},
+               'evidence_counts': {}, 'calibration': {},
                'errors': ['held-out capture not configured']}
     if results['pipeline']['passed'] and capture_root and scene_path and scene_path.is_file():
         manifest = _source_manifest(name, pipeline)

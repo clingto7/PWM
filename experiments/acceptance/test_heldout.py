@@ -122,8 +122,12 @@ class HeldoutEvaluatorTests(unittest.TestCase):
             'frames': [{'file': '00005.ppm', 'tic': 49, 'sha256': selected_hash}]}))
         (pipeline_root / 'source.json').write_text(json.dumps({
             'schema': 'pwm.first-person-video.v1', 'source': {'frame_selection': {
-                'selected_frames': [{'index': 5, 'file': '0229.ppm', 'tic': 49,
-                                     'rgb_sha256': digest_bytes(bytes((1, 2, 3)))}]}}}))
+                'selected_source_indices': [0, 7, 18, 30, 42, 49],
+                'selected_frames': [{'index': index, 'file': f'{index + 180:05d}.ppm',
+                                     'tic': index + 44, 'rgb_sha256': '0' * 64}
+                                    for index in (0, 7, 18, 30, 42)] + [
+                    {'index': 49, 'file': '0229.ppm', 'tic': 49,
+                     'rgb_sha256': digest_bytes(bytes((1, 2, 3)))}]}}}))
         # Source observations and the separate #35 pipeline output mirror the
         # real A800 layout; evaluator receives both roots independently.
         self.source = observations / 'manifest.json'
@@ -132,6 +136,10 @@ class HeldoutEvaluatorTests(unittest.TestCase):
         scene['evidence']['anchor_view'] = '00005.ppm'
         self.write(self.scene, scene)
         decoded_manifest = selected_dir / 'manifest.json'
+        decoded_doc = {'frames': [{'file': f'{index:05d}.ppm', 'tic': index + 44,
+                                   'sha256': '0' * 64} for index in range(5)] + [
+            {'file': '00005.ppm', 'tic': 49, 'sha256': selected_hash}]}
+        decoded_manifest.write_text(json.dumps(decoded_doc))
         outputs = {'source.json': digest(pipeline_root / 'source.json'),
                    'decoded_observations/manifest.json': digest(decoded_manifest),
                    'decoded_observations/00005.ppm': digest(selected)}
@@ -140,11 +148,21 @@ class HeldoutEvaluatorTests(unittest.TestCase):
         self.assertTrue(result['valid'], result['errors'])
         self.assertEqual(result['calibration']['anchor_tic'], 49)
 
-        # A same-name selected file cannot override a changed original source.
+        # A self-consistent selected file/manifest cannot substitute RGB content
+        # that disagrees with the source record's raster hash.
+        selected.write_bytes(b'P6\n1 1\n255\n' + bytes((7, 8, 9)))
+        selected_hash = digest(selected)
+        decoded_doc['frames'][5]['sha256'] = selected_hash
+        decoded_manifest.write_text(json.dumps(decoded_doc))
+        outputs['decoded_observations/manifest.json'] = digest(decoded_manifest)
+        outputs['decoded_observations/00005.ppm'] = selected_hash
+        (pipeline_root / 'manifest.json').write_text(json.dumps({'outputs_sha256': outputs}))
+        result = evaluate(self.scene, self.source, self.capture, video_pipeline_root=pipeline_root)
+        self.assertFalse(result['valid'])
+        self.assertIn('RGB hash', result['errors'][0])
+
+        # A changed original source is still rejected even if its own manifest is updated.
         original.write_bytes(b'P6\n1 1\n255\n' + bytes((4, 5, 6)))
-        observations_manifest = json.loads(self.source.read_text())
-        observations_manifest['frames'][0]['sha256'] = digest(original)
-        self.write(self.source, observations_manifest)
         observations_manifest = json.loads(self.source.read_text())
         observations_manifest['frames'][0]['sha256'] = digest(original)
         self.write(self.source, observations_manifest)

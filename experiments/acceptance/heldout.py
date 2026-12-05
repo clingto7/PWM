@@ -70,6 +70,7 @@ def _anchor_frame(scene, source, source_manifest_path, source_manifest, video_pi
         raise ValueError('scene anchor_view is not a source manifest frame')
     selection = source.get('source', {}).get('frame_selection')
     selected = selection.get('selected_frames') if isinstance(selection, dict) else None
+    source_indices = selection.get('selected_source_indices') if isinstance(selection, dict) else None
     if video_pipeline_root is None:
         raise ValueError('video pipeline root is required for selected-frame anchor mapping')
     video_pipeline_root = Path(video_pipeline_root)
@@ -87,23 +88,31 @@ def _anchor_frame(scene, source, source_manifest_path, source_manifest, video_pi
     except (OSError, ValueError, TypeError) as exc:
         raise ValueError('video decoded-observation manifest is missing or invalid') from exc
     decoded_frames = decoded_manifest.get('frames')
-    if not isinstance(selected, list) or not isinstance(decoded_frames, list):
+    if (not isinstance(selected, list) or not isinstance(decoded_frames, list) or
+            not isinstance(source_indices, list) or len(selected) != len(source_indices) or
+            len(selected) != len(decoded_frames)):
         raise ValueError('video selected-frame lineage is missing')
     if artifact_hashes.get('decoded_observations/manifest.json') != sha(decoded_manifest_path):
         raise ValueError('decoded-observation manifest is not bound to video output manifest')
-    matches = [f for f in decoded_frames if isinstance(f, dict) and f.get('file') == anchor]
-    if len(matches) != 1:
-        raise ValueError('scene anchor_view is not a unique selected video frame')
-    decoded = matches[0]
+    try:
+        slot = int(anchor[:-4])
+    except ValueError as exc:
+        raise ValueError('scene anchor_view is not a numbered selected video frame') from exc
+    if slot < 0 or slot >= len(selected):
+        raise ValueError('scene anchor_view selection slot is out of range')
+    decoded = decoded_frames[slot]
+    if not isinstance(decoded, dict) or decoded.get('file') != anchor:
+        raise ValueError('decoded video manifest slot does not match scene anchor')
     decoded_path = decoded_dir / anchor
     if (artifact_hashes.get(f'decoded_observations/{anchor}') != sha(decoded_path) or
             decoded_path.is_symlink() or not decoded_path.is_file() or
             not isinstance(decoded.get('sha256'), str) or sha(decoded_path) != decoded['sha256']):
         raise ValueError('selected video anchor RGB hash mismatch')
-    lineage = [f for f in selected if isinstance(f, dict) and f.get('index') == int(anchor[:5])]
-    if len(lineage) != 1:
-        raise ValueError('selected video anchor lineage is missing or ambiguous')
-    source_record = lineage[0]
+    source_record = selected[slot]
+    if not isinstance(source_record, dict):
+        raise ValueError('selected video anchor lineage is invalid')
+    if source_indices[slot] != source_record.get('index'):
+        raise ValueError('selected source index does not match video lineage')
     if source_record.get('file') != next((f.get('file') for f in source_frames
                                           if isinstance(f, dict) and f.get('tic') == source_record.get('tic')), None):
         raise ValueError('selected video anchor source filename does not match source manifest')
@@ -125,7 +134,12 @@ def _anchor_frame(scene, source, source_manifest_path, source_manifest, video_pi
     import re
     data = original_path.read_bytes()
     match = re.match(rb'P6\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s', data, re.S)
-    if not match or int(match.group(3)) != 255 or hashlib.sha256(data[match.end():]).hexdigest() != raw_hash:
+    selected_data = decoded_path.read_bytes()
+    selected_match = re.match(rb'P6\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s', selected_data, re.S)
+    if (not match or not selected_match or int(match.group(3)) != 255 or
+            int(selected_match.group(3)) != 255 or
+            hashlib.sha256(data[match.end():]).hexdigest() != raw_hash or
+            hashlib.sha256(selected_data[selected_match.end():]).hexdigest() != raw_hash):
         raise ValueError('original video source RGB hash does not match selected-frame lineage')
     return original
 

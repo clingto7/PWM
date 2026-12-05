@@ -267,28 +267,43 @@ class ObjectGeometry:
         return self.base.can_occupy(x,z) and not (x+r>=x0 and x-r<=x1 and z+r>=z0 and z-r<=z1)
 
 
-def replay(scene, obj, actions_doc, collision_layer=None):
-    actions=actions_doc.get('actions') if isinstance(actions_doc,dict) else None
-    if not isinstance(actions,list) or not actions: raise ValueError('nonempty #33 actions list required')
-    geometry=ObjectGeometry(scene,obj,collision_layer)
-    start=actions_doc.get('initial_position_m')
-    if start is None:
-        start=next(([0.0,geometry.floor_y,z] for z in np.arange(.35,1.001,.05)
-                    if geometry.can_occupy(0,z)),None)
-    if (start is None or len(start)!=3 or not all(math.isfinite(float(v)) for v in start)
-            or abs(float(start[1])-geometry.floor_y)>first_person.CONTACT_EPS
-            or not geometry.can_occupy(float(start[0]),float(start[2]))):
-        raise ValueError('no supported initial player position in inferred static and object geometry')
-    state={'position_m':list(map(float,start)),'velocity_y_m_s':0.0,'yaw_deg':float(scene['camera'].get('yaw_deg',0)),
-           'pitch_deg':float(scene['camera'].get('pitch_deg',0)),'grounded':True,'upright':True,
-           'eye_height_m':float(scene['scale_prior']['player_eye_height_m'])}
-    # Explicit initialization is valid only on the saved trusted floor extent.
-    floor=scene['trusted_extent']['polygon_xz_m']
-    if not _inside(floor,state['position_m'][0],state['position_m'][2]):
-        raise ValueError('stable player start is outside trusted floor; provide a suitable RGB scene')
-    bounds=box2d(obj); original_static=json.dumps(scene['static_collision'],sort_keys=True)
-    frames=[]
-    for i,a in enumerate(actions):
+class ObjectSession:
+    """Incremental deterministic object/player replay for one action sequence."""
+    def __init__(self, scene, obj, actions_doc, collision_layer=None):
+        actions=actions_doc.get('actions') if isinstance(actions_doc,dict) else None
+        if not isinstance(actions,list) or not actions: raise ValueError('nonempty #33 actions list required')
+        self.actions=actions
+        geometry=ObjectGeometry(scene,obj,collision_layer)
+        self.scene=scene
+        self.obj=obj
+        self.geometry=geometry
+        start=actions_doc.get('initial_position_m')
+        if start is None:
+            start=next(([0.0,geometry.floor_y,z] for z in np.arange(.35,1.001,.05)
+                        if geometry.can_occupy(0,z)),None)
+        if (start is None or len(start)!=3 or not all(math.isfinite(float(v)) for v in start)
+                or abs(float(start[1])-geometry.floor_y)>first_person.CONTACT_EPS
+                or not geometry.can_occupy(float(start[0]),float(start[2]))):
+            raise ValueError('no supported initial player position in inferred static and object geometry')
+        state={'position_m':list(map(float,start)),'velocity_y_m_s':0.0,'yaw_deg':float(scene['camera'].get('yaw_deg',0)),
+               'pitch_deg':float(scene['camera'].get('pitch_deg',0)),'grounded':True,'upright':True,
+               'eye_height_m':float(scene['scale_prior']['player_eye_height_m'])}
+        floor=scene['trusted_extent']['polygon_xz_m']
+        if not _inside(floor,state['position_m'][0],state['position_m'][2]):
+            raise ValueError('stable player start is outside trusted floor; provide a suitable RGB scene')
+        self.floor=floor
+        self.state=state
+        self.bounds=box2d(obj)
+        self.original_static=json.dumps(scene['static_collision'],sort_keys=True)
+        self.frames=[]
+
+    def advance(self, action, index):
+        if index != len(self.frames) or index >= len(self.actions) or action != self.actions[index]:
+            raise ValueError('object actions must advance once in declared order')
+        scene,obj,geometry,state=self.scene,self.obj,self.geometry,self.state
+        floor=self.floor
+        bounds=self.bounds
+        i,a=index,action
         dt=float(a.get('dt_s',0))
         if not math.isfinite(dt) or dt<=0 or dt>.25: raise ValueError('dt_s must be in (0, .25]')
         old=list(state['position_m']); yaw=math.radians(state['yaw_deg']+float(a.get('look_delta_deg',[0,0])[0]))
@@ -313,6 +328,7 @@ def replay(scene, obj, actions_doc, collision_layer=None):
             if (not wall_block and all(_inside(floor,nx+sx,nz+sz) for sx in (-obj['dimensions_m'][0]/2,obj['dimensions_m'][0]/2) for sz in (-obj['dimensions_m'][2]/2,obj['dimensions_m'][2]/2))):
                 obj['pose']['position_m'][0]=round(nx,7); obj['pose']['position_m'][2]=round(nz,7)
                 bounds=box2d(obj)
+                self.bounds=bounds
                 push_event={'type':'object_push','object_id':obj['id'],'from_m':[ox,oz],'to_m':[nx,nz]}
             else:
                 push_event={'type':'object_push_blocked','object_id':obj['id'],'attempted_to_m':[nx,nz]}
@@ -332,10 +348,19 @@ def replay(scene, obj, actions_doc, collision_layer=None):
         if push_event is not None: step_contacts.append(push_event)
         object_contact={'type':'player_object_contact' if contact else 'no_contact','object_id':obj['id'] if contact else None}
         step_contacts.append(object_contact)
-        if json.dumps(scene['static_collision'],sort_keys=True)!=original_static: raise AssertionError('static geometry mutated')
-        frames.append({'index':i,'action':a,'player':dict(state),'object':json.loads(json.dumps(obj)),
-                       'contacts':step_contacts,'contact':object_contact})
-    return frames
+        if json.dumps(scene['static_collision'],sort_keys=True)!=self.original_static: raise AssertionError('static geometry mutated')
+        frame={'index':i,'action':a,'player':dict(state),'object':json.loads(json.dumps(obj)),
+               'contacts':step_contacts,'contact':object_contact}
+        self.state=state
+        self.frames.append(frame)
+        return frame
+
+
+def replay(scene, obj, actions_doc, collision_layer=None):
+    session=ObjectSession(scene,obj,actions_doc,collision_layer)
+    for i,action in enumerate(session.actions):
+        session.advance(action,i)
+    return session.frames
 
 
 def _inside(poly,x,z):

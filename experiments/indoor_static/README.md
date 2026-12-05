@@ -113,3 +113,26 @@ manifest bind per-step time, pose, RGB hashes, scene lineage, replay, and
 actions. Check reruns the stages and every frame, and rejects changed or extra
 outputs. This renderer is a deterministic implementation experiment; it does
 not establish video-to-video or acceptance success.
+
+## DA3 single-image chain
+
+`da3_single_chain.py` composes one `pwm.rgb-observation.v1` RGB frame, a
+semantic action JSON, local DA3 weights, the checked grid scene and replay
+stages, and the neutral RGB proxy renderer. It accepts `cpu` or `cuda`, writes
+`chain.json` with per-stage timings, hashes, checker results, and a failure
+stage, and requires an empty output directory. It does not repair intermediates
+or claim video-to-video acceptance.
+
+```sh
+python3 experiments/indoor_static/da3_single_chain.py run \
+  path/to/single-rgb-observation path/to/actions.json path/to/local-da3-weights \
+  path/to/da3-single-chain --device cpu
+python3 experiments/indoor_static/da3_single_chain.py check path/to/da3-single-chain
+```
+
+The provider-backed contract tests use synthetic predictions and do not load
+model weights or contact a remote server:
+
+```sh
+python3 -m unittest experiments.indoor_static.test_da3_single_chain -v
+```

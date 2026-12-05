@@ -53,17 +53,27 @@ evaluation. **Held-out truth and diagnostics are never passed to inference.**
 Per-input metrics and the scorer's input/evidence SHA-256 values appear under
 `held_out_evaluation`, separately from the pipeline stage results.
 The scorer verifies every held-out RGB frame and source RGB frame, aligns the
-engine route to the inferred scene at the recorded anchor camera pose, and
-uses the captured initial camera height to express Doom units in the scene's
-eye-height scale. This is a Doom-specific geometry diagnostic; it does not
-measure general world reconstruction or movable-body physics.
+engine route to the inferred scene at the recorded anchor camera pose, and uses
+the captured initial camera height to express Doom units in the scene's
+eye-height scale. It measures supported-route fraction, doorway sample
+passability, and fixed-column containment/collision for every route. This is a
+Doom-specific geometry diagnostic; it does not measure general world
+reconstruction or movable-body physics.
 
-`held_out_doorway_and_column` requires a valid score, full doorway sample
-passability, and the fixed column inside trusted extent and blocked by a wall.
-`held_out_geometry_thresholds` additionally requires both geometry thresholds
-to be numeric values in `[0, 1]`, frozen against the configured development
-sample, and met by the scorer metrics. The example thresholds remain null; no
-acceptance value is assumed.
+Landmark applicability is a frozen, explicit per-route policy in
+`thresholds.json` (`values.landmark_applicability`). Set each of `single`,
+`multi`, and `video` to `true` when doorway and column checks apply, or `false`
+when that route's trusted extent does not claim those landmarks. All three
+values must be booleans. A non-applicable route is still scored and must meet
+the minimum supported-route fraction; its landmark measurements remain in the
+report, but do not gate it. Every applicable route must meet the doorway
+passability minimum and pass full doorway and column checks. Set
+`minimum_landmark_routes` to an integer from 1 to 3; at least that many routes
+must be declared applicable, and every declared route must pass. This keeps
+landmark checks in aggregate while allowing a single-image route to have a
+smaller trusted extent. Missing or malformed policy, thresholds, or frozen
+development-sample hash fails closed. The example leaves values null and makes
+no acceptance claim.
 
 ```sh
 python3 experiments/acceptance/harness.py evaluate --config CONFIG.json

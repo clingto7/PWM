@@ -67,6 +67,67 @@ class OnlineAdapterTests(unittest.TestCase):
             {'move': {}, 'dt_s': .1}]}))
         return scene, actions
 
+    def test_object_run_is_authenticated_before_model_and_advances_lazily(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene_path, actions_path = self.setup_files(root)
+            scene = json.loads(scene_path.read_text()); actions_doc = json.loads(actions_path.read_text())
+            obj_root = root / 'object-run'; obj_root.mkdir()
+            replay_path, manifest_path = obj_root/'replay.json', obj_root/'manifest.json'
+            artifact = {'scene_sha256': hashlib.sha256(scene_path.read_bytes()).hexdigest(),
+                        'actions_sha256': hashlib.sha256(actions_path.read_bytes()).hexdigest(),
+                        'object': {'pose': {'position_m': [0, .5, 1]}, 'id': 'box'},
+                        'collision_layer': {}}
+            replay_path.write_text(json.dumps(artifact)); manifest_path.write_text('{}')
+
+            class Session:
+                def __init__(self, _scene, obj, _actions, _layer):
+                    self.obj = obj; self.state = {'position_m': [0, 0, 1]}
+                    self.geometry = online.SceneGeometry.from_scene(_scene)
+                def advance(self, action, index):
+                    # The first requested frame pushes the box forward. Calls
+                    # beyond the requested model window must remain lazy.
+                    self.obj['pose']['position_m'][2] += action['move'].get('forward', 0) * .1
+                    return {'player': self.state, 'object': json.loads(json.dumps(self.obj)),
+                            'contacts': [{'type': 'player_object_contact'}],
+                            'contact': {'type': 'player_object_contact', 'object_id': 'box'}}
+
+            fake_physics = types.SimpleNamespace(check=lambda _root: {'passed': True},
+                ObjectSession=Session,
+                render=lambda _scene, obj, _player, size: __import__('PIL.Image', fromlist=['Image']).new(
+                    'RGB', size, (int(obj['pose']['position_m'][2] * 10), 0, 0)))
+            output = root/'out'; observed = []
+            with patch.dict(sys.modules, {'indoor_objects.object_physics': fake_physics}):
+                def model(feed):
+                    self.assertEqual(len(feed.events), 0)
+                    feed.chunk(0, 1)
+                    self.assertEqual(len(feed.events), 1)
+                    observed.append(feed.events[0])
+                    target = output/'model/final.mp4'; target.parent.mkdir(parents=True)
+                    target.write_bytes(b'fake generated model video')
+                online.run_online(scene_path, actions_path, output, model,
+                    resize_rgb=lambda image: image.resize((48, 36)), tensor_ops=Ops,
+                    object_run=obj_root)
+            self.assertEqual(observed[0]['object']['pose']['position_m'][2], 1.1)
+            self.assertIn('contact', observed[0])
+            self.assertEqual(len(list((output/'proxy').glob('*.png'))), 13)
+            self.assertEqual(json.loads((output/'action_timeline.json').read_text())['object_run']['replay_sha256'],
+                             hashlib.sha256(replay_path.read_bytes()).hexdigest())
+
+    def test_object_run_rejects_scene_hash_mismatch_before_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene, actions = self.setup_files(root)
+            obj_root = root/'object'; obj_root.mkdir()
+            (obj_root/'replay.json').write_text(json.dumps({'scene_sha256': 'wrong',
+                'actions_sha256': hashlib.sha256(actions.read_bytes()).hexdigest()}))
+            (obj_root/'manifest.json').write_text('{}')
+            fake = types.SimpleNamespace(check=lambda _root: {'passed': True})
+            called = []
+            with patch.dict(sys.modules, {'indoor_objects.object_physics': fake}):
+                with self.assertRaisesRegex(ValueError, 'scene/actions hashes'):
+                    online.run_online(scene, actions, root/'out', lambda _feed: called.append(True),
+                        resize_rgb=lambda image: image, tensor_ops=Ops, object_run=obj_root)
+            self.assertEqual(called, [])
+
     def test_model_requests_drive_incremental_proxy_and_correspondence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); scene, actions = self.setup_files(root); output = root / 'out'

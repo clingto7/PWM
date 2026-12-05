@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -50,6 +51,12 @@ def check(root, scene_path, actions_path):
         raise ValueError('run is not a complete first-person online rollout')
     if ledger.get('scene_sha256') != digest(scene_path) or ledger.get('actions_sha256') != digest(actions_path):
         raise ValueError('scene or action script hash differs from the run ledger')
+    if ('first_frame_sha256' in ledger) != ('first_frame_path' in ledger):
+        raise ValueError('model first-frame path/hash binding is incomplete')
+    if ledger.get('first_frame_sha256') is not None:
+        first_frame = Path(ledger.get('first_frame_path', ''))
+        if not first_frame.is_file() or digest(first_frame) != ledger['first_frame_sha256']:
+            raise ValueError('model first-frame input hash differs from action timeline')
     if count < 9 or (count - 1) % 4 or ledger.get('frame_count') != count or ledger.get('fps') != 24:
         raise ValueError('invalid action count or run FPS')
 
@@ -57,16 +64,54 @@ def check(root, scene_path, actions_path):
     embedded = ledger.get('action_physics_proxy')
     if events != embedded or len(events) != count:
         raise ValueError('step event ledger is incomplete or differs from steps.jsonl')
+    object_binding = ledger.get('object_run')
+    object_artifact = object_physics = replay = scene_doc = None
+    if object_binding is not None:
+        object_root = Path(object_binding.get('path', '')).resolve()
+        experiments = str(Path(__file__).resolve().parents[1])
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        import importlib
+        object_physics = importlib.import_module('indoor_objects.object_physics')
+        audit = object_physics.check(object_root)
+        if not audit.get('passed'):
+            raise ValueError(f'#36 object run failed authentication: {audit}')
+        replay_path, manifest_path = object_root / 'replay.json', object_root / 'manifest.json'
+        if (digest(replay_path) != object_binding.get('replay_sha256')
+                or digest(manifest_path) != object_binding.get('manifest_sha256')):
+            raise ValueError('#36 object replay or manifest SHA differs from #37 ledger')
+        object_artifact = json.loads(replay_path.read_text())
+        if (object_artifact.get('scene_sha256') != digest(scene_path)
+                or object_artifact.get('actions_sha256') != digest(actions_path)):
+            raise ValueError('#36 object run scene/actions hashes do not match #37 inputs')
+        scene_doc = json.loads(scene_path.read_text())
+        replay = object_physics.replay(scene_doc,
+            json.loads(json.dumps(object_artifact['object'])), actions_doc,
+            object_artifact['collision_layer'])
     expected_actions = actions
     for index, (event, action) in enumerate(zip(events, expected_actions)):
         if event.get('index') != index or event.get('action') != action or event.get('dt_s') != float(action['dt_s']):
             raise ValueError(f'action step {index} is missing, reordered, or mismatched')
-        if index and event.get('action_received_wall_s', -1) < events[index - 1].get('action_received_wall_s', -1):
-            raise ValueError('step event timing is out of order')
         proxy_rel = Path(event.get('proxy_png', ''))
         if proxy_rel.is_absolute() or '..' in proxy_rel.parts:
             raise ValueError('unsafe proxy path in step ledger')
         proxy = root / proxy_rel
+        if replay is not None:
+            expected = replay[index]
+            if (event.get('player') != expected['player'] or event.get('object') != expected['object']
+                    or event.get('contact') != expected['contact']
+                    or event.get('contacts') != expected['contacts']):
+                raise ValueError(f'#36 object/player/contact replay differs at step {index}')
+            from PIL import Image
+            import numpy as np
+            with Image.open(proxy) as source_image:
+                proxy_image = source_image.convert('RGB')
+                expected_image = object_physics.render(scene_doc,
+                    expected['object'], expected['player'], size=proxy_image.size)
+                if not np.array_equal(np.asarray(proxy_image), np.asarray(expected_image)):
+                    raise ValueError(f'object proxy pixels differ at step {index}')
+        if index and event.get('action_received_wall_s', -1) < events[index - 1].get('action_received_wall_s', -1):
+            raise ValueError('step event timing is out of order')
         if digest(proxy) != event.get('proxy_sha256'):
             raise ValueError(f'proxy PNG hash differs at step {index}')
 
@@ -132,6 +177,10 @@ def check(root, scene_path, actions_path):
     result = json.loads((root / 'result.json').read_text())
     if result.get('action_timeline') != 'action_timeline.json' or result.get('proxy_review_video_sha256') != digest(proxy_video):
         raise ValueError('result manifest does not describe the completed proxy stage')
+    if ledger.get('first_frame_sha256') is not None and (
+            result.get('first_frame_path') != ledger.get('first_frame_path')
+            or result.get('first_frame_sha256') != ledger.get('first_frame_sha256')):
+        raise ValueError('result manifest does not describe the model first-frame input')
     result_chunks = result.get('model_chunks', result.get('chunks'))
     if result_chunks is not None and result_chunks != chunks:
         raise ValueError('result manifest model chunks differ from action timeline')

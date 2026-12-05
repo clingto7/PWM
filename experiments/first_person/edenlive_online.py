@@ -26,14 +26,17 @@ class ActionProxyFeed:
     """Advance the #33 simulation only through the current model window."""
 
     def __init__(self, scene, actions_doc, output, *, resize_rgb, tensor_ops,
-                 initial_state=None):
+                 initial_state=None, object_session=None, object_physics=None,
+                 object_run=None):
         self.scene = scene
-        self.geometry = SceneGeometry.from_scene(scene)
+        self.geometry = object_session.geometry if object_session is not None else SceneGeometry.from_scene(scene)
         self.actions = iter(actions_doc['actions'])
         self.frame_count = len(actions_doc['actions'])
         self.output = Path(output)
         self.resize_rgb = resize_rgb
         self.tensor_ops = tensor_ops
+        self.object_session, self.object_physics = object_session, object_physics
+        self.object_run = str(Path(object_run).resolve()) if object_run else None
         self.next_frame = 0
         self.started = time.perf_counter()
         self.events = []
@@ -41,32 +44,43 @@ class ActionProxyFeed:
         self.next_latent = 0
         self.output.mkdir(parents=True, exist_ok=True)
         (self.output / 'proxy').mkdir(exist_ok=True)
-        start = initial_state or actions_doc.get('initial_position_m')
-        if start is None:
-            start = next(([0.0, self.geometry.floor_y, z]
-                          for z in [i / 100 for i in range(35, 101, 5)]
-                          if self.geometry.can_occupy(0, z)), None)
-        if (start is None or len(start) != 3
-                or abs(float(start[1]) - self.geometry.floor_y) > 1e-6
-                or not self.geometry.can_occupy(float(start[0]), float(start[2]))):
-            raise ValueError('no supported initial player position in inferred trusted geometry')
-        self.state = {'position_m': list(map(float, start)), 'velocity_y_m_s': 0.0,
-                      'yaw_deg': float(scene['camera'].get('yaw_deg', 0)),
-                      'pitch_deg': float(scene['camera'].get('pitch_deg', 0)),
-                      'grounded': True, 'upright': True,
-                      'eye_height_m': float(scene['scale_prior']['player_eye_height_m'])}
+        if object_session is not None:
+            if initial_state is not None:
+                raise ValueError('object-aware feed uses the authenticated #36 initial state')
+            self.state = object_session.state
+        else:
+            start = initial_state or actions_doc.get('initial_position_m')
+            if start is None:
+                start = next(([0.0, self.geometry.floor_y, z]
+                              for z in [i / 100 for i in range(35, 101, 5)]
+                              if self.geometry.can_occupy(0, z)), None)
+            if (start is None or len(start) != 3
+                    or abs(float(start[1]) - self.geometry.floor_y) > 1e-6
+                    or not self.geometry.can_occupy(float(start[0]), float(start[2]))):
+                raise ValueError('no supported initial player position in inferred trusted geometry')
+            self.state = {'position_m': list(map(float, start)), 'velocity_y_m_s': 0.0,
+                          'yaw_deg': float(scene['camera'].get('yaw_deg', 0)),
+                          'pitch_deg': float(scene['camera'].get('pitch_deg', 0)),
+                          'grounded': True, 'upright': True,
+                          'eye_height_m': float(scene['scale_prior']['player_eye_height_m'])}
 
     def _advance(self):
         index = self.next_frame
         action_started = time.perf_counter()
         action = next(self.actions)
-        self.state = step(self.geometry, self.state, action, float(action['dt_s']),
-                          {**PLAYER, 'radius_m': self.geometry.radius,
-                           'eye_height_m': self.state['eye_height_m']})
+        object_frame = None
+        if self.object_session is not None:
+            object_frame = self.object_session.advance(action, index)
+            self.state = object_frame['player']
+        else:
+            self.state = step(self.geometry, self.state, action, float(action['dt_s']),
+                              {**PLAYER, 'radius_m': self.geometry.radius,
+                               'eye_height_m': self.state['eye_height_m']})
         physics_elapsed = time.perf_counter() - action_started
         render_started = time.perf_counter()
-        image = _render(self.scene, self.state,
-                        (self.scene['camera']['image_width'], self.scene['camera']['image_height']))
+        size = (self.scene['camera']['image_width'], self.scene['camera']['image_height'])
+        image = (self.object_physics.render(self.scene, object_frame['object'], self.state, size=size)
+                 if object_frame is not None else _render(self.scene, self.state, size))
         render_elapsed = time.perf_counter() - render_started
         proxy_path = self.output / 'proxy' / f'{index:05d}.png'
         proxy_started = time.perf_counter()
@@ -82,6 +96,9 @@ class ActionProxyFeed:
                'proxy_save_wall_s': proxy_elapsed,
                'proxy_png': str(proxy_path.relative_to(self.output)),
                'proxy_sha256': hashlib.sha256(proxy_path.read_bytes()).hexdigest()}
+        if object_frame is not None:
+            row.update({'object': object_frame['object'], 'contact': object_frame['contact'],
+                        'contacts': object_frame['contacts']})
         self.events.append(row)
         with (self.output / 'steps.jsonl').open('a') as stream:
             stream.write(json.dumps(row, sort_keys=True) + '\n')
@@ -119,7 +136,8 @@ class ActionProxyFeed:
 
 
 def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
-               tensor_ops, initial_state=None, feed_factory=None):
+               tensor_ops, initial_state=None, feed_factory=None, object_run=None,
+               first_frame=None):
     """Run a supplied chunk model callback and always leave a stage ledger.
 
     ``model_runner(feed)`` must call ``feed.chunk(start, count)`` in latent
@@ -131,6 +149,29 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
                                           (scene_path, actions_path, output))
     scene = json.loads(scene_path.read_text())
     actions_doc = json.loads(actions_path.read_text())
+    first_frame = Path(first_frame).resolve() if first_frame is not None else None
+    first_frame_sha256 = hashlib.sha256(first_frame.read_bytes()).hexdigest() if first_frame else None
+    object_module = object_session = object_artifact = None
+    object_binding = None
+    if object_run is not None:
+        object_path = Path(object_run).resolve()
+        experiments = str(Path(__file__).resolve().parents[1])
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        import importlib
+        object_module = importlib.import_module('indoor_objects.object_physics')
+        audit = object_module.check(object_path)
+        if not audit.get('passed'):
+            raise ValueError(f'#36 object run failed authentication: {audit}')
+        replay_path, manifest_path = object_path / 'replay.json', object_path / 'manifest.json'
+        object_artifact = json.loads(replay_path.read_text())
+        if (object_artifact.get('scene_sha256') != hashlib.sha256(scene_path.read_bytes()).hexdigest()
+                or object_artifact.get('actions_sha256') != hashlib.sha256(actions_path.read_bytes()).hexdigest()):
+            raise ValueError('#36 object run scene/actions hashes do not match current inputs')
+        object_session = object_module.ObjectSession(scene, json.loads(json.dumps(object_artifact['object'])),
+            actions_doc, object_artifact['collision_layer'])
+        object_binding = {'path': str(object_path), 'replay_sha256': hashlib.sha256(replay_path.read_bytes()).hexdigest(),
+                          'manifest_sha256': hashlib.sha256(manifest_path.read_bytes()).hexdigest()}
     if not isinstance(actions_doc.get('actions'), list) or not actions_doc['actions']:
         raise ValueError('action script must contain a nonempty actions list')
     if output.exists() and any(output.iterdir()):
@@ -142,13 +183,20 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
               'actions_sha256': hashlib.sha256(actions_path.read_bytes()).hexdigest(),
               'frame_count': len(actions_doc['actions']), 'fps': 24,
               'model': 'EdenLive online chunk runner', 'status': 'running'}
+    if object_binding:
+        ledger['object_run'] = object_binding
+    if first_frame is not None:
+        ledger['first_frame_path'] = str(first_frame)
+        ledger['first_frame_sha256'] = first_frame_sha256
     (output / 'action_timeline.json').write_text(json.dumps(ledger, indent=2, sort_keys=True) + '\n')
     stage = 'physics_proxy'
     feed = None
     try:
-        feed = (feed_factory(scene, actions_doc, output) if feed_factory else
+        feed = (feed_factory(scene, actions_doc, output, object_session, object_module, object_run) if feed_factory else
                 ActionProxyFeed(scene, actions_doc, output, resize_rgb=resize_rgb,
-                                tensor_ops=tensor_ops, initial_state=initial_state))
+                                tensor_ops=tensor_ops, initial_state=initial_state,
+                                object_session=object_session, object_physics=object_module,
+                                object_run=object_run))
         stage = 'model_chunks'
         model_started = time.perf_counter()
         result = model_runner(feed)
@@ -178,6 +226,9 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
             result.update({'action_timeline': 'action_timeline.json',
                            'proxy_review_video': 'proxy_review.mp4',
                            'proxy_review_video_sha256': ledger['proxy_review_video_sha256']})
+            if first_frame is not None:
+                result.update({'first_frame_path': str(first_frame),
+                               'first_frame_sha256': ledger['first_frame_sha256']})
             result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
             ledger['model_chunks'] = result.get('chunks', [])
             ledger['model_timeline'] = result.get('timeline')
@@ -221,7 +272,7 @@ def load_runner(path=None):
 
 
 def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
-                 prompt='', initial_state=None, runner=None, tensor_ops=None):
+                 prompt='', initial_state=None, runner=None, tensor_ops=None, object_run=None):
     """Concrete entrypoint using the existing skeleton EdenLive model code."""
     import yaml
     import torch
@@ -260,9 +311,11 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
                           initialized_output_contract=output),
                       resize_rgb=resize_frame, tensor_ops=tensor_ops,
                       initial_state=initial_state,
-                      feed_factory=lambda scene_doc, actions_doc, root: ActionProxyFeed(
+                      object_run=object_run, first_frame=first_frame,
+                      feed_factory=lambda scene_doc, actions_doc, root, session, physics, obj_path: ActionProxyFeed(
                           scene_doc, actions_doc, root, resize_rgb=resize_frame,
-                          tensor_ops=tensor_ops, initial_state=initial_state))
+                          tensor_ops=tensor_ops, initial_state=initial_state,
+                          object_session=session, object_physics=physics, object_run=obj_path))
 
 
 def main():
@@ -275,9 +328,11 @@ def main():
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--prompt', default='')
     parser.add_argument('--runner', type=Path, help='existing skeleton edenlive_online.py')
+    parser.add_argument('--object-run', type=Path, help='authenticated #36 object physics artifact directory')
     args = parser.parse_args()
     run_edenlive(args.scene, args.actions, args.first_frame, args.output, args.config,
-                 prompt=args.prompt, runner=load_runner(args.runner) if args.runner else None)
+                 prompt=args.prompt, runner=load_runner(args.runner) if args.runner else None,
+                 object_run=args.object_run)
 
 
 if __name__ == '__main__':

@@ -136,3 +136,30 @@ model weights or contact a remote server:
 ```sh
 python3 -m unittest experiments.indoor_static.test_da3_single_chain -v
 ```
+
+
+## DA3 sparse multi-image chain
+
+`da3_multiview_chain.py` accepts 2–12 ordered RGB frames in a
+`pwm.rgb-observation.v1` directory whose manifest declares
+`mode: "sparse-multiview"`. Each frame entry carries a basename and SHA-256;
+the camera object carries RGB24 format, dimensions, and horizontal FOV. A
+caller may prepare this directory from selected or decoded observations before
+invoking the chain. The chain composes the existing DA3 observation, shared
+scene, replay, and neutral RGB proxy stages. It records frame order and hashes
+and checks those against the DA3 observation lineage. This does not claim V2V
+or full spec acceptance.
+
+```sh
+python3 experiments/indoor_static/da3_multiview_chain.py run \
+  path/to/sparse-multiview-rgb-observation path/to/actions.json \
+  path/to/local-da3-weights path/to/da3-multiview-chain --device cpu
+python3 experiments/indoor_static/da3_multiview_chain.py check path/to/da3-multiview-chain
+```
+
+The provider-backed contract tests use synthetic predictions and do not load
+model weights or contact a remote server:
+
+```sh
+python3 -m unittest experiments.indoor_static.test_da3_single_chain -v
+```

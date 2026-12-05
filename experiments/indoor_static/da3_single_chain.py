@@ -22,6 +22,10 @@ except ImportError:  # direct script execution
 
 SCHEMA = "pwm.da3-single-image-chain.v1"
 STAGES = ("observation", "scene", "replay", "proxy")
+MULTI_SCHEMA = "pwm.da3-sparse-multiview-chain.v1"
+MULTI_CHECK_SCHEMA = "pwm.da3-sparse-multiview-chain-check.v1"
+MIN_MULTI_FRAMES = 2
+MAX_MULTI_FRAMES = 12
 
 
 def sha(path: Path) -> str:
@@ -59,8 +63,8 @@ def _inventory(root: Path) -> dict:
 
 
 def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
-        device: str, *, observation_provider=None) -> dict:
-    """Run the four DA3 stages, recording checked lineage and failures."""
+        device: str, *, observation_provider=None, multi_image=False) -> dict:
+    """Run the shared DA3 stages for one image or sparse multi-image input."""
     rgb_dir, actions_path, weights = map(lambda p: Path(p).resolve(),
                                          (rgb_dir, actions_path, weights))
     output = Path(output).resolve()
@@ -70,7 +74,8 @@ def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
     if any(output.iterdir()):
         raise ValueError("output directory must be empty")
     started = time.perf_counter()
-    chain = {"schema": SCHEMA, "status": "running", "stage": "input",
+    schema = MULTI_SCHEMA if multi_image else SCHEMA
+    chain = {"schema": schema, "status": "running", "stage": "input",
              "revision": _revision(), "python": platform.python_version(),
              "device": device, "inputs": {"rgb_directory": str(rgb_dir),
                 "actions_path": str(actions_path), "actions_sha256": None,
@@ -78,6 +83,8 @@ def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
              "stages": {}, "timing_s": {},
              "limitations": ["neutral geometry proxy; appearance is not reconstructed",
                              "no video-to-video model was run or accepted"]}
+    if multi_image:
+        chain["mode"] = "sparse-multiview"
     _json(output / "chain.json", chain)
     current_stage = "input"
     try:
@@ -87,9 +94,20 @@ def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
         if not isinstance(actions_doc, dict) or not isinstance(actions_doc.get("actions"), list):
             raise ValueError("semantic action JSON must contain an actions list")
         chain["inputs"]["actions_sha256"] = sha(actions_path)
-        _, rgb_frames, _ = da3_observation._read_inputs(rgb_dir)
-        if len(rgb_frames) != 1:
+        input_manifest, input_frames, input_manifest_sha = da3_observation._read_inputs(rgb_dir)
+        if multi_image and not MIN_MULTI_FRAMES <= len(input_frames) <= MAX_MULTI_FRAMES:
+            raise ValueError(f"sparse multi-image DA3 chain requires {MIN_MULTI_FRAMES}..{MAX_MULTI_FRAMES} RGB frames")
+        if not multi_image and len(input_frames) != 1:
             raise ValueError("single-image DA3 chain requires exactly one RGB frame")
+        if multi_image and input_manifest.get("mode") != "sparse-multiview":
+            raise ValueError("multi-image RGB manifest must declare mode=sparse-multiview")
+        if multi_image:
+            chain["inputs"]["frame_count"] = len(input_frames)
+            chain["inputs"]["frames"] = [{"order": i, "file": name, "sha256": digest}
+                                           for i, (name, _, digest) in enumerate(input_frames)]
+            chain["inputs"]["rgb_manifest_sha256"] = input_manifest_sha
+            chain["inputs"]["observation_mode"] = "sparse-multiview"
+            chain["inputs"]["manifest_mode"] = input_manifest.get("mode")
 
         destinations = {"observation": output / "observation",
                         "scene": output / "scene", "replay": output / "replay",
@@ -130,6 +148,9 @@ def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
             if name == "observation":
                 observation = json.loads(run_path.read_text())
                 chain["inputs"]["rgb_manifest_sha256"] = observation["input"]["manifest_sha256"]
+                if multi_image:
+                    chain["inputs"]["frames"] = [{"order": i, **frame}
+                                                   for i, frame in enumerate(observation["input"]["frames"])]
                 chain["model"] = observation["model"]
             elif name == "scene":
                 scene_run = json.loads(run_path.read_text())
@@ -180,7 +201,10 @@ def check(output: Path) -> dict:
             raise ValueError("chain output and chain.json must be regular files/directories")
         chain = json.loads(chain_path.read_text())
         files = _inventory(output)
-        checks = {"schema": chain.get("schema") == SCHEMA,
+        multi = chain.get("schema") == MULTI_SCHEMA
+        expected_schema = MULTI_SCHEMA if multi else SCHEMA
+        checks = {"schema": chain.get("schema") == expected_schema and
+                            (chain.get("mode") == "sparse-multiview" if multi else "mode" not in chain),
                   "output_inventory": chain.get("outputs") == files,
                   "status_consistent": chain.get("status") in ("complete", "failed") and
                     ((chain.get("status") == "complete" and chain.get("stage") == "complete"
@@ -230,6 +254,14 @@ def check(output: Path) -> dict:
                 proxy = json.loads((output / "proxy/render.json").read_text())
                 checks["chain_linkage"] = (
                     obs["input"]["manifest_sha256"] == chain["inputs"].get("rgb_manifest_sha256")
+                    and (not multi or (chain["inputs"].get("frame_count") == len(obs["input"]["frames"])
+                        and chain["inputs"].get("frames") == [{"order": i, **frame}
+                            for i, frame in enumerate(obs["input"]["frames"])]
+                        and 2 <= len(obs["input"]["frames"]) <= MAX_MULTI_FRAMES
+                        and chain["inputs"].get("observation_mode") == "sparse-multiview"
+                        and chain["inputs"].get("manifest_mode") == "sparse-multiview"
+                        and json.loads((output / "observation/inputs/manifest.json").read_text()).get("mode") == "sparse-multiview"))
+                    and (multi or len(obs["input"]["frames"]) == 1)
                     and Path(obs["input"]["source_dir"]).resolve() == Path(chain["inputs"]["rgb_directory"]).resolve()
                     and scene["observation_run_sha256"] == sha(output / "observation/run.json")
                     and Path(scene["observation_dir"]).resolve() == (output / "observation").resolve()
@@ -260,7 +292,7 @@ def check(output: Path) -> dict:
                 for name, record in chain.get("stages", {}).items()
                 if name == chain.get("stage"))
         passed = all(value is True for value in checks.values())
-        return {"schema": "pwm.da3-single-image-chain-check.v1", "passed": passed,
+        return {"schema": MULTI_CHECK_SCHEMA if multi else "pwm.da3-single-image-chain-check.v1", "passed": passed,
                 "status": chain.get("status"), "checks": checks,
                 "failure": chain.get("failure")}
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:

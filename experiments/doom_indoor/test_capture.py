@@ -12,12 +12,29 @@ SCRIPT = Path(__file__).with_name("capture.py")
 
 
 class CaptureContractTest(unittest.TestCase):
+    def test_capture_rejects_nonempty_output_without_changing_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "run"
+            output.mkdir()
+            marker = output / "existing.ppm"
+            marker.write_bytes(b"preserve this file")
+            result = subprocess.run([sys.executable, str(SCRIPT), "capture", str(output)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("nonempty", result.stderr)
+            self.assertEqual(list(output.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"preserve this file")
+
     def test_packages_are_repeatable_and_diagnostics_are_isolated(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = Path(root) / "a", Path(root) / "b"
             for dest in (a, b):
                 subprocess.run([sys.executable, str(SCRIPT), "capture", str(dest)], check=True)
                 subprocess.run([sys.executable, str(SCRIPT), "check", str(dest)], check=True)
+            rerun = subprocess.run([sys.executable, str(SCRIPT), "capture", str(a)],
+                                   capture_output=True, text=True)
+            self.assertNotEqual(rerun.returncode, 0)
+            self.assertIn("nonempty", rerun.stderr)
             for name in ("single", "multi", "video", "held_out"):
                 ma = json.loads((a / "observations" / name / "manifest.json").read_text())
                 mb = json.loads((b / "observations" / name / "manifest.json").read_text())

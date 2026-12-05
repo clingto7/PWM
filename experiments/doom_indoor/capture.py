@@ -80,6 +80,8 @@ def write_json(path, obj):
 
 def capture(root):
     root = Path(root)
+    if root.exists() and any(root.iterdir()):
+        raise ValueError(f'nonempty output directory: {root}')
     map_data = wad_bytes()
     scenario = root / 'diagnostics' / 'indoor.wad'
     scenario.parent.mkdir(parents=True, exist_ok=True)
@@ -102,9 +104,9 @@ def capture(root):
         game.add_available_button(button)
     previous_cwd = Path.cwd()
     os.chdir(scenario.parent)  # ViZDoom writes _vizdoom.ini in its working directory.
-    game.init()
     diagnostics = {'scene_sha256': digest(map_data), 'seed': SEED, 'routes': {}, 'engine': 'ViZDoom', 'version': vzd.__version__}
     try:
+        game.init()
         for route_name, script in ROUTES.items():
             game.set_seed(SEED)
             game.new_episode()
@@ -153,8 +155,10 @@ def capture(root):
                                     '-framerate', '35', '-i', str(folder / '%04d.ppm'),
                                     '-c:v', 'ffv1', '-level', '3', str(folder / 'rgb.mkv')], check=True)
     finally:
-        game.close()
-        os.chdir(previous_cwd)
+        try:
+            game.close()
+        finally:
+            os.chdir(previous_cwd)
     write_json(root / 'diagnostics' / 'engine.json', diagnostics)
 
 

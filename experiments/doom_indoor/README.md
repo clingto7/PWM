@@ -8,6 +8,10 @@ Run with the existing ViZDoom environment and system ffmpeg/ffprobe:
 /Users/m1zu/ws/vizdoom/.venv/bin/python -m unittest discover -s experiments/doom_indoor -p 'test_*.py'
 ```
 
+Use a new or empty output directory for each capture. The command rejects a
+nonempty directory before writing anything, so reruns cannot leave stale RGB
+files beside a new manifest. It never deletes an existing capture.
+
 `capture.py` creates the UDMF scenario from checked-in geometry and uses the
 bundled Freedoom IWAD. The map has two connected rooms, a one-cell doorway,
 a turning corridor, a fixed column and a separate barrel. The survey route

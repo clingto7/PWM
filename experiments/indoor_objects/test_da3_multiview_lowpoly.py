@@ -1,0 +1,86 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from experiments.indoor_objects import da3_multiview_lowpoly as lowpoly
+
+
+class MultiviewLowpolyTests(unittest.TestCase):
+    def fixture(self, root):
+        assoc, proposals, rgb, da3, scene, proxy_json = [root / x for x in
+            ('assoc', 'proposals', 'rgb', 'da3', 'scene', 'proxy.json')]
+        for path in (assoc, proposals / 'frames', rgb, da3, scene): path.mkdir(parents=True)
+        image = np.zeros((32, 32, 3), dtype=np.uint8); image[8:24, 9:23] = [220, 30, 50]
+        Image.fromarray(image).save(rgb / 'frame.png')
+        rgb_doc = {'schema':'pwm.rgb-observation.v1','frames':[{'file':'frame.png','sha256':lowpoly.sha(rgb/'frame.png')} ]}
+        (rgb/'manifest.json').write_text(json.dumps(rgb_doc))
+        mask = np.zeros((32,32),bool); mask[8:24,9:23]=True
+        np.savez_compressed(proposals/'frames/0000.npz', masks=np.stack([mask]))
+        pdoc={'schema':'test','frames':[{'file':'0000.npz','sha256':lowpoly.sha(proposals/'frames/0000.npz')} ]}
+        (proposals/'manifest.json').write_text(json.dumps(pdoc))
+        member={'frame_index':0,'proposal_index':0,'mask_sha256':'unused'}
+        (assoc/'association.json').write_text(json.dumps({'selected':{'members':[member]}}))
+        (da3/'x').write_text(''); (scene/'x').write_text('')
+        lineage={'selected_members':[{'frame_index':0,'proposal_mask_sha256':__import__('hashlib').sha256(np.packbits(mask.reshape(-1),bitorder='little').tobytes()).hexdigest()}]}
+        proxy_doc={'mask_lineage':lineage,'proxy':{'dimensions_m':[1.,2.,3.],'center_world_m':[4.,5.,6.],
+            'collision_mesh':{'type':'box','dimensions_m':[1.,2.,3.],'center_world_m':[4.,5.,6.]}}}
+        proxy_json.write_text(json.dumps(proxy_doc))
+        return assoc,proposals,rgb,da3,scene,proxy_json
+
+    def run_stage(self, root, provider=None):
+        assoc,proposals,rgb,da3,scene,proxy_json=self.fixture(root)
+        with patch.object(lowpoly.proxy,'check',return_value={'status':'complete'}):
+            result=lowpoly.build(assoc,proposals,rgb,da3,scene,proxy_json,root/'out',provider_fn=provider)
+        return result, (assoc,proposals,rgb,da3,scene,proxy_json)
+
+    def test_missing_provider_keeps_box_fallback_and_records_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); result,_=self.run_stage(root)
+            self.assertEqual(result['status'],'fallback')
+            self.assertEqual(result['visual']['type'],'box')
+            self.assertIn('unavailable',result['failure'])
+
+    def test_invalid_association_proposal_index_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); inputs=self.fixture(root)
+            assoc,proposals,rgb,da3,scene,proxy_json=inputs
+            (assoc/'association.json').write_text(json.dumps({'selected':{'members':[
+                {'frame_index':0,'proposal_index':32}]}}))
+            with patch.object(lowpoly.proxy,'check',return_value={'status':'complete'}):
+                with self.assertRaisesRegex(ValueError,'proposal index'):
+                    lowpoly.build(assoc,proposals,rgb,da3,scene,proxy_json,root/'out')
+
+    def test_proxy_checker_failure_prevents_provider_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); inputs=self.fixture(root)
+            provider=lambda *_: self.fail('provider must not run')
+            with patch.object(lowpoly.proxy,'check',return_value={'status':'failed'}):
+                with self.assertRaisesRegex(ValueError,'checker did not pass'):
+                    lowpoly.build(*inputs[:5],inputs[5],root/'out',provider_fn=provider)
+
+    def test_provider_output_is_fitted_and_hash_bound(self):
+        try:
+            import trimesh
+        except ImportError:
+            self.skipTest('trimesh unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            def provider(_rgba, output, _weights):
+                trimesh.creation.box(extents=[2.,1.,.5]).export(output)
+                return {'model_revision':'mock-r1','weights_sha256':'mock','parameters':{'seed':1}}
+            result,inputs=self.run_stage(root,provider)
+            self.assertEqual(result['status'],'candidate')
+            self.assertEqual(result['visual']['dimensions_m'],[1.,2.,3.])
+            self.assertEqual(result['visual']['center_world_m'],[4.,5.,6.])
+            checked=lowpoly.check(root/'out',*inputs[:5],inputs[5])
+            self.assertEqual(checked['status'],'complete')
+            (root/'out/visual_input.png').write_bytes(b'tampered')
+            self.assertEqual(lowpoly.check(root/'out',*inputs[:5],inputs[5])['status'],'failed')
+
+
+if __name__ == '__main__': unittest.main()

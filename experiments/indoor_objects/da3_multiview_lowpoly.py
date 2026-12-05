@@ -1,0 +1,219 @@
+"""Optional RGB-derived low-poly visual fitted to a checked multiview box.
+
+This stage never changes the collision proxy. A provider is injected by the
+local caller; absent providers and all provider failures retain the box visual.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from . import da3_multiview_object_proxy as proxy
+from . import da3_multiview_association as association
+
+SCHEMA = 'pwm.da3-multiview-lowpoly.v1'
+CHECK_SCHEMA = 'pwm.da3-multiview-lowpoly-check.v1'
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _bridge():
+    path = Path(__file__).with_name('skeleton_mesh_bridge.py')
+    spec = importlib.util.spec_from_file_location('pwm_skeleton_mesh_bridge', path)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+def _associated_frame(association_run, proposal_run, rgb_source, proxy_doc):
+    """Select the lowest-index authenticated association frame deterministically."""
+    doc = json.loads((Path(association_run) / 'association.json').read_text())
+    selected = doc.get('selected') or {}
+    members = selected.get('members', [])
+    if not members:
+        raise ValueError('association has no selected multiview members')
+    candidates = [(member.get('frame_index'), member) for member in members
+                  if isinstance(member, dict) and type(member.get('frame_index')) is int]
+    if not candidates:
+        raise ValueError('association has no valid selected frame index')
+    member = min(candidates, key=lambda item: item[0])[1]
+    rgb_doc = json.loads((Path(rgb_source) / 'manifest.json').read_text())
+    frames = rgb_doc['frames']; index = member['frame_index']
+    if not 0 <= index < len(frames):
+        raise ValueError('association frame index is outside RGB manifest')
+    frame = Path(rgb_source) / frames[index]['file']
+    if sha(frame) != frames[index]['sha256']:
+        raise ValueError('selected RGB frame hash mismatch')
+    # Resolve selected proposal mask from association mask lineage.
+    lineage_member = next((x for x in proxy_doc['mask_lineage']['selected_members']
+                           if x['frame_index'] == index), None)
+    if lineage_member is None:
+        raise ValueError('selected association frame has no checked scene mask lineage')
+    mask_path = Path(proposal_run) / 'frames' / f"{index:04d}.npz"
+    with np.load(mask_path, allow_pickle=False) as data:
+        masks = np.asarray(data['masks'], dtype=bool)
+    proposal_index = member.get('proposal_index')
+    if masks.ndim != 3 or type(proposal_index) is not int or not (0 <= proposal_index < masks.shape[0]):
+        raise ValueError('association selected proposal index is invalid')
+    raw_mask = masks[proposal_index]
+    expected = lineage_member.get('proposal_mask_sha256')
+    if expected and association.mask_sha(raw_mask) != expected:
+        raise ValueError('selected raw mask differs from checked proxy lineage')
+    # Association members hash masks on the DA3 grid. To obtain the selected
+    # raw RGB alpha, isolate the proposal's source-grid mask recorded above.
+    mask = raw_mask
+    return index, frame, mask
+
+
+def _fit_glb(path, dimensions, center):
+    """Scale a provider GLB's aggregate bounds exactly to proxy dimensions."""
+    import trimesh
+    mesh = trimesh.load(path, force='scene')
+    bounds = mesh.bounds
+    extent = bounds[1] - bounds[0]
+    if not np.isfinite(extent).all() or np.any(extent <= 1e-8):
+        raise ValueError('provider GLB has degenerate bounds')
+    target = np.asarray(dimensions, dtype=float)
+    mesh.apply_translation(-(bounds[0] + bounds[1]) / 2)
+    mesh.apply_scale(target / extent)
+    mesh.apply_translation(np.asarray(center, dtype=float))
+    mesh.export(path, file_type='glb')
+    fitted = trimesh.load(path, force='scene')
+    if not np.allclose(fitted.bounds[1] - fitted.bounds[0], target, atol=1e-5):
+        raise ValueError('fitted GLB bounds do not match checked proxy dimensions')
+    if not np.allclose((fitted.bounds[0] + fitted.bounds[1]) / 2, center, atol=1e-5):
+        raise ValueError('fitted GLB center does not match checked proxy center')
+
+
+def build(association_run, proposal_run, rgb_source, da3_run, scene_dir,
+          proxy_json, output_dir, provider_fn=None, provider='hunyuan3d21', weights=None):
+    started = time.perf_counter()
+    output = Path(output_dir).resolve()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError('low-poly output directory must be empty')
+    output.mkdir(parents=True, exist_ok=True)
+    inputs = [Path(p).resolve() for p in (association_run, proposal_run, rgb_source, da3_run, scene_dir)]
+    assoc, proposals, rgb, observation, scene = inputs
+    proxy_check = proxy.check(proxy_json, assoc, proposals, rgb, observation, scene)
+    if proxy_check.get('status') != 'complete':
+        raise ValueError('checked multiview object proxy checker did not pass')
+    proxy_doc = json.loads(Path(proxy_json).read_text())
+    index, frame, mask = _associated_frame(assoc, proposals, rgb, proxy_doc)
+    rgba, crop = _bridge().prepare_rgba(frame, mask)
+    rgba_path = output / 'visual_input.png'; rgba.save(rgba_path)
+    box = proxy_doc['proxy']
+    dimensions = box.get('dimensions_m')
+    center = box.get('center_world_m')
+    record = {'schema': SCHEMA, 'status': 'fallback',
+        'inputs': {'association_sha256': sha(assoc/'association.json'),
+            'proposal_manifest_sha256': sha(proposals/'manifest.json'),
+            'rgb_manifest_sha256': sha(rgb/'manifest.json'), 'rgb_sha256': sha(frame),
+            'selected_mask_sha256': association.mask_sha(mask),
+            'proxy_sha256': sha(proxy_json)},
+        'selected_frame_index': index, 'rgba_crop': crop,
+        'rgba_sha256': sha(rgba_path), 'provider': provider,
+        'model_revision': None, 'weights_sha256': None, 'parameters': {},
+        'latency_seconds': None, 'failure': None,
+        'visual': {'type': 'box', 'dimensions_m': dimensions, 'center_world_m': center},
+        'collision': box.get('collision_mesh', {'type':'box','dimensions_m':dimensions,'center_world_m':center}),
+        'candidate_mesh': None}
+    try:
+        if not dimensions or not center:
+            raise ValueError('checked proxy has no metric dimensions or center')
+        if provider_fn is None:
+            raise RuntimeError('Hunyuan low-poly provider unavailable in this runtime')
+        mesh_path = output / 'visual_candidate.glb'
+        meta = provider_fn(rgba_path, mesh_path, weights)
+        if not mesh_path.is_file() or mesh_path.stat().st_size == 0:
+            raise ValueError('provider did not create a GLB')
+        from . import object_physics
+        object_physics.validate_visual_glb(mesh_path)
+        _fit_glb(mesh_path, dimensions, center)
+        record.update({'status':'candidate', 'model_revision':meta.get('model_revision'),
+            'weights_sha256':meta.get('weights_sha256'), 'parameters':meta.get('parameters',{}),
+            'candidate_mesh':'visual_candidate.glb', 'candidate_sha256':sha(mesh_path),
+            'visual':{'type':'low_poly_mesh','file':'visual_candidate.glb',
+                'dimensions_m':dimensions,'center_world_m':center}})
+    except Exception as exc:
+        (output/'visual_candidate.glb').unlink(missing_ok=True)
+        record['failure'] = f'{type(exc).__name__}: {exc}'
+    record['latency_seconds'] = time.perf_counter() - started
+    record['collision'] = box.get('collision_mesh', record['collision'])
+    record['recorded_at_runtime'] = True
+    (output/'artifact.json').write_text(json.dumps(record, sort_keys=True, indent=2)+'\n')
+    return record
+
+
+def check(artifact_dir, association_run, proposal_run, rgb_source, da3_run, scene_dir, proxy_json):
+    root = Path(artifact_dir); doc = json.loads((root/'artifact.json').read_text())
+    assoc, proposals, rgb, observation, scene = map(Path,
+        (association_run, proposal_run, rgb_source, da3_run, scene_dir))
+    try:
+        upstream = proxy.check(proxy_json, assoc, proposals, rgb, observation, scene)
+        proxy_doc = json.loads(Path(proxy_json).read_text())
+        index, frame, mask = _associated_frame(assoc, proposals, rgb, proxy_doc)
+        rgba, crop = _bridge().prepare_rgba(frame, mask)
+        crop_path = root/'visual_input.png'
+        with Image.open(crop_path) as saved:
+            same_crop = saved.convert('RGBA').size == rgba.size and np.array_equal(
+                np.asarray(saved.convert('RGBA')), np.asarray(rgba))
+        box = proxy_doc['proxy']
+        expected_collision = box.get('collision_mesh', {'type':'box',
+            'dimensions_m':box.get('dimensions_m'),'center_world_m':box.get('center_world_m')})
+        checks = {'upstream_proxy':upstream.get('status') == 'complete',
+            'schema':doc.get('schema') == SCHEMA,
+            'association_hash':doc['inputs']['association_sha256'] == sha(assoc/'association.json'),
+            'proposal_hash':doc['inputs']['proposal_manifest_sha256'] == sha(proposals/'manifest.json'),
+            'rgb_manifest_hash':doc['inputs']['rgb_manifest_sha256'] == sha(rgb/'manifest.json'),
+            'rgb_hash':doc['inputs']['rgb_sha256'] == sha(frame),
+            'selected_frame':doc.get('selected_frame_index') == index,
+            'selected_mask':doc['inputs']['selected_mask_sha256'] == association.mask_sha(mask),
+            'proxy_hash':doc['inputs']['proxy_sha256'] == sha(proxy_json),
+            'crop_metadata':doc.get('rgba_crop') == crop,
+            'rgba_hash':doc['rgba_sha256'] == sha(crop_path) and same_crop,
+            'collision_unchanged':doc.get('collision') == expected_collision}
+    except Exception:
+        return {'schema':CHECK_SCHEMA,'status':'failed','checks':{'recompute_inputs':False}}
+    mesh = root/'visual_candidate.glb'
+    if doc.get('status') == 'candidate':
+        try:
+            from . import object_physics
+            object_physics.validate_visual_glb(mesh)
+            import trimesh
+            loaded = trimesh.load(mesh, force='scene')
+            dimensions = np.asarray(doc['visual']['dimensions_m'], dtype=float)
+            center = np.asarray(doc['visual']['center_world_m'], dtype=float)
+            checks['mesh_hash'] = doc['candidate_sha256'] == sha(mesh)
+            checks['mesh_dimensions'] = np.allclose(loaded.bounds[1]-loaded.bounds[0], dimensions, atol=1e-5)
+            checks['mesh_center'] = np.allclose((loaded.bounds[0]+loaded.bounds[1])/2, center, atol=1e-5)
+            checks['visual_proxy_fit'] = np.array_equal(dimensions, np.asarray(proxy_doc['proxy']['dimensions_m'], dtype=float)) and np.array_equal(center, np.asarray(proxy_doc['proxy']['center_world_m'], dtype=float))
+        except Exception:
+            checks['mesh_hash'] = False
+            checks['mesh_dimensions'] = False
+            checks['mesh_center'] = False
+    else:
+        checks['fallback_box'] = (doc.get('visual',{}).get('type') == 'box' and
+            doc.get('visual',{}).get('dimensions_m') == proxy_doc['proxy'].get('dimensions_m') and
+            doc.get('visual',{}).get('center_world_m') == proxy_doc['proxy'].get('center_world_m'))
+    return {'schema':CHECK_SCHEMA,'status':'complete' if all(checks.values()) else 'failed','checks':checks}
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__); s=p.add_subparsers(dest='command',required=True)
+    r=s.add_parser('run')
+    for name in ('association_run','proposal_run','rgb_source','da3_run','scene_dir','proxy_json','output_dir'): r.add_argument(name,type=Path)
+    c=s.add_parser('check')
+    for name in ('artifact_dir','association_run','proposal_run','rgb_source','da3_run','scene_dir','proxy_json'): c.add_argument(name,type=Path)
+    a=p.parse_args()
+    result=build(a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json,a.output_dir) if a.command=='run' else check(a.artifact_dir,a.association_run,a.proposal_run,a.rgb_source,a.da3_run,a.scene_dir,a.proxy_json)
+    print(json.dumps(result,sort_keys=True))
+
+if __name__ == '__main__': main()

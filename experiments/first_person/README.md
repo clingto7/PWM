@@ -86,7 +86,8 @@ PYTHONPATH="PATH_TO_EDENLIVE_SOURCE:PATH_TO_NVDIFFRAST_TARGET" \
 PWM_PHYSICS_SITE_PACKAGES=PATH_TO_EXISTING_PWM_SITE_PACKAGES \
 PATH_TO_EDENLIVE_PYTHON experiments/first_person/edenlive_online.py \
   SAVED_SCENE/scene.json ACTIONS.json TARGET_FIRST_FRAME.png EMPTY_OUTPUT_DIR \
-  --config PINNED_5B_RESOLVED_YAML --prompt "indoor scene"
+  --config PINNED_5B_RESOLVED_YAML --prompt "indoor scene" \
+  --object-run AUTHENTICATED_ISSUE36_OUTPUT
 ```
 
 The action list must contain `4n+1` frames (at least 9) for EdenLive's Wan
@@ -94,6 +95,14 @@ temporal layout. This entrypoint reuses the 1280×704, 24 FPS, chunk-causal
 EdenLive settings in `experiments/skeleton/edenlive_online.py`. It has not
 been run against model weights on a Mac; validate the real runner on A800
 after the reviewed local revision is published. No real-time claim is made.
+`--object-run` is optional for earlier static-only experiments. When supplied,
+the adapter first rechecks the #36 RGB-derived artifact and its scene/action
+hashes, then advances the player and movable object together only as the model
+requests each condition chunk. The proxy frame is rendered from that same
+object state. The ledger binds the #36 replay and manifest hashes as well as
+the model's source first-frame hash; the read-only checker recomputes object
+events and proxy pixels. A static-only rollout does not demonstrate object
+interaction in V2V.
 
 Audit a completed online run without changing it (the checker verifies hashes
 against the exact scene and action files supplied):

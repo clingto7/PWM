@@ -23,6 +23,41 @@ def make_video(path, frames, fps, size):
         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(path)], check=True)
 
 
+def write_complete_model_fixture(feed, output, frames):
+    """Write valid CPU model/chunk artifacts matching the feed's spans."""
+    output = Path(output)
+    latent_count = (frames - 1) // 4 + 1
+    next_latent = feed.spans[-1]['latent_start'] + feed.spans[-1]['latent_count'] if feed.spans else 0
+    while next_latent < latent_count:
+        amount = min(3, latent_count - next_latent)
+        samples = [4 * index for index in range(next_latent, next_latent + amount)]
+        feed.spans.append({'latent_start': next_latent, 'latent_count': amount,
+            'source_frame_indices': samples, 'physics_frames_through': samples[-1],
+            'proxy_sha256': [feed.events[index]['proxy_sha256'] for index in samples],
+            'resize_wall_s': 0.0, 'model_condition_ready_wall_s': 0.0})
+        next_latent += amount
+    model_path = output/'model/final.mp4'
+    make_video(model_path, frames, 24, '1280x704')
+    chunks = []; decoded_start = 0
+    for index, span in enumerate(feed.spans):
+        preview = output/'model/conditions'/f"{span['latent_start']:04d}.mp4"
+        make_video(preview, span['latent_count'], 6, '1280x704')
+        span['condition_preview'] = str(preview.relative_to(output))
+        span['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
+        decoded_end = 4 * (span['latent_start'] + span['latent_count'] - 1) + 1
+        chunk_path = output/'model/chunks'/f'{index:04d}.mp4'
+        make_video(chunk_path, decoded_end - decoded_start, 24, '1280x704')
+        chunks.append({'chunk_index': index, 'latent_start': span['latent_start'],
+            'latent_count': span['latent_count'], 'decoded_frame_start': decoded_start,
+            'decoded_frame_end_exclusive': decoded_end,
+            'video': f'chunks/{index:04d}.mp4',
+            'sha256': hashlib.sha256(chunk_path.read_bytes()).hexdigest()})
+        decoded_start = decoded_end
+    (output/'model/chunks.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in chunks))
+    (output/'result.json').write_text(json.dumps({'chunks': chunks, 'timeline': None}))
+    return model_path
+
+
 class ImageTensor:
     def __init__(self, image):
         self.image = image
@@ -127,6 +162,99 @@ class OnlineAdapterTests(unittest.TestCase):
                     online.run_online(scene, actions, root/'out', lambda _feed: called.append(True),
                         resize_rgb=lambda image: image, tensor_ops=Ops, object_run=obj_root)
             self.assertEqual(called, [])
+
+    def test_real_object_physics_artifact_drives_lazy_online_proxy(self):
+        # This is the same small RGB-only indoor scene used by #36's CPU tests.
+        import numpy as np
+        from PIL import Image, ImageDraw
+        experiments = str(HERE.parent)
+        if experiments not in sys.path:
+            sys.path.insert(0, experiments)
+        import indoor_objects.object_physics as object_physics
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scene = {'schema': 'pwm.indoor-static-scene.v1',
+                'camera': {'fov_degrees': 90, 'image_width': 160, 'image_height': 120},
+                'scale_prior': {'player_eye_height_m': 1.6},
+                'static_collision': {'floor_y_m': 0., 'wall_segments_m': [[[-4, 12], [4, 12]]]},
+                'trusted_extent': {'polygon_xz_m': [[-4, -2], [4, -2], [4, 14], [-4, 14]]},
+                'visual_geometry': {'floor_rgb': [80, 90, 70], 'wall_rgb': [130, 110, 90],
+                                    'wall_height_m': 2.8},
+                'evidence': {'anchor_view': 'frame.png'}}
+            rgb_path = root/'frame.png'
+            image = Image.new('RGB', (160, 120), (130, 110, 90)); draw = ImageDraw.Draw(image)
+            draw.rectangle((0, 60, 159, 119), fill=(80, 90, 70))
+            draw.rectangle((70, 84, 89, 103), fill=(220, 45, 30)); image.save(rgb_path)
+            scene['evidence']['anchor_sha256'] = object_physics.sha(rgb_path)
+            scene_path = root/'scene.json'; scene_path.write_text(json.dumps(scene))
+            obj = object_physics.infer_object(scene, rgb_path, scene_path)
+            x, _, z = obj['pose']['position_m']; half_z = obj['dimensions_m'][2]/2
+            actions_doc = {'initial_position_m': [x, 0, z-half_z-.18-.08], 'actions': [
+                {'move': {'forward': 1}, 'look_delta_deg': [0, 0], 'jump': False, 'dt_s': .1},
+                *[{'move': {}, 'look_delta_deg': [0, 0], 'jump': False, 'dt_s': .1}
+                  for _ in range(12)]]}
+            actions_path = root/'actions.json'; actions_path.write_text(json.dumps(actions_doc))
+            object_run = root/'object-run'
+            artifact = object_physics.run(scene_path, rgb_path, actions_path, object_run)
+            self.assertTrue(object_physics.check(object_run)['passed'])
+
+            output = root/'online'; seen = []
+            def model(feed):
+                self.assertEqual(feed.events, [])
+                feed.chunk(0, 1)
+                self.assertEqual([event['index'] for event in feed.events], [0])
+                seen.extend(feed.events)
+                feed.chunk(1, 2)
+                self.assertEqual(len(feed.events), 9)
+                feed.chunk(3, 1)
+                feed.finish()
+                return write_complete_model_fixture(feed, output, 13)
+            ledger = online.run_online(scene_path, actions_path, output, model,
+                resize_rgb=lambda frame: frame.resize((48, 36)), tensor_ops=Ops,
+                object_run=object_run)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]['contact']['type'], 'player_object_contact')
+            self.assertIn('object_push', [event['type'] for event in seen[0]['contacts']])
+            self.assertNotEqual(seen[0]['object']['pose']['position_m'],
+                                artifact['object']['pose']['position_m'])
+            with Image.open(output/'proxy/00000.png') as actual:
+                expected = object_physics.render(scene, seen[0]['object'], seen[0]['player'],
+                                                 size=actual.size)
+                self.assertTrue(np.array_equal(np.asarray(actual.convert('RGB')),
+                                               np.asarray(expected.convert('RGB'))))
+            self.assertEqual(ledger['object_run']['replay_sha256'],
+                             object_physics.sha(object_run/'replay.json'))
+            self.assertEqual(ledger['object_run']['manifest_sha256'],
+                             object_physics.sha(object_run/'manifest.json'))
+            import importlib.util
+            checker_spec = importlib.util.spec_from_file_location(
+                'pwm_real_object_online_checker', HERE/'edenlive_online_check.py')
+            checker_module = importlib.util.module_from_spec(checker_spec)
+            checker_spec.loader.exec_module(checker_module)
+            check_online = checker_module.check
+            checked = check_online(output, scene_path, actions_path)
+            self.assertEqual(checked['frames'], 13)
+            # Keep JSONL and embedded ledger mutually consistent while altering
+            # the event, so the deterministic #36 replay comparison catches it.
+            timeline_path = output/'action_timeline.json'
+            original_timeline = timeline_path.read_bytes()
+            original_steps = (output/'steps.jsonl').read_bytes()
+            tampered_ledger = json.loads(original_timeline)
+            tampered_events = tampered_ledger['action_physics_proxy']
+            tampered_events[0]['object']['pose']['position_m'][2] += .2
+            tampered_ledger['steps_jsonl'] = tampered_events
+            timeline_path.write_text(json.dumps(tampered_ledger))
+            (output/'steps.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in tampered_events))
+            with self.assertRaisesRegex(ValueError, 'object/player/contact replay differs'):
+                check_online(output, scene_path, actions_path)
+            timeline_path.write_bytes(original_timeline)
+            (output/'steps.jsonl').write_bytes(original_steps)
+            # The #36 checker accepts harmless manifest formatting, allowing
+            # the #37 source binding to detect the changed manifest bytes.
+            manifest_path = object_run/'manifest.json'
+            manifest_path.write_bytes(manifest_path.read_bytes() + b'\n')
+            with self.assertRaisesRegex(ValueError, 'replay or manifest SHA'):
+                check_online(output, scene_path, actions_path)
 
     def test_model_requests_drive_incremental_proxy_and_correspondence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,36 +435,8 @@ class OnlineAdapterTests(unittest.TestCase):
                 # Chunk size 3 latent frames covers all 13 decoded action frames.
                 feed.chunk(0, 3)
                 feed.finish()
-                model_path = output/'model/final.mp4'
-                make_video(model_path, 13, 24, '1280x704')
-                for span in feed.spans:
-                    preview = output/'model/conditions'/f"{span['latent_start']:04d}.mp4"
-                    make_video(preview, span['latent_count'], 6, '1280x704')
-                    span['condition_preview'] = str(preview.relative_to(output))
-                    span['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
-                feed.spans.append({'latent_start': 3, 'latent_count': 1,
-                    'source_frame_indices': [12], 'physics_frames_through': 12,
-                    'proxy_sha256': [feed.events[12]['proxy_sha256']],
-                    'condition_preview': 'model/conditions/0003.mp4',
-                    'condition_preview_sha256': ''})
-                make_video(output/'model/conditions/0003.mp4', 1, 6, '1280x704')
-                feed.spans[-1]['condition_preview_sha256'] = hashlib.sha256(
-                    (output/'model/conditions/0003.mp4').read_bytes()).hexdigest()
-                chunk_dir = output/'model/chunks'; chunk_dir.mkdir(parents=True)
-                first_chunk, last_chunk = chunk_dir/'0000.mp4', chunk_dir/'0001.mp4'
-                make_video(first_chunk, 9, 24, '1280x704')
-                make_video(last_chunk, 4, 24, '1280x704')
-                chunk_events = [
-                    {'chunk_index': 0, 'latent_start': 0, 'latent_count': 3,
-                     'decoded_frame_start': 0, 'decoded_frame_end_exclusive': 9,
-                     'video': 'chunks/0000.mp4', 'sha256': hashlib.sha256(first_chunk.read_bytes()).hexdigest()},
-                    {'chunk_index': 1, 'latent_start': 3, 'latent_count': 1,
-                     'decoded_frame_start': 9, 'decoded_frame_end_exclusive': 13,
-                     'video': 'chunks/0001.mp4', 'sha256': hashlib.sha256(last_chunk.read_bytes()).hexdigest()}]
-                (output/'model/chunks.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in chunk_events))
-                (output/'result.json').write_text(json.dumps({'chunks': chunk_events, 'timeline': None}))
-                observed['output'] = model_path
-                return model_path
+                observed['output'] = write_complete_model_fixture(feed, output, 13)
+                return observed['output']
             # The adapter's proxy review encoding is real ffmpeg; model and
             # condition videos are also valid, tiny lavfi CPU fixtures.
             ledger = online.run_online(scene, actions, output, model,

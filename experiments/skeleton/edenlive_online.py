@@ -185,6 +185,28 @@ def mark_local_proxy_timeline(prepared, start, count):
     return prepared
 
 
+def validate_condition_contract(condition, *, device, count, height=704, width=1280,
+                                torch_module=None):
+    """Validate the model handoff shape, device, normalized range and size."""
+    if getattr(condition, 'ndim', None) != 5:
+        raise ValueError('model condition must have [B,C,T,H,W] dimensions')
+    shape = tuple(int(value) for value in condition.shape)
+    if shape[0] != 1 or shape[1] != 3 or shape[2] != count or shape[3:] != (height, width):
+        raise ValueError(f'invalid model condition dimensions: {shape}')
+    if condition.device != device:
+        raise ValueError(f'model condition device {condition.device} differs from runtime {device}')
+    if torch_module is None:
+        import torch as torch_module
+    if not torch_module.is_floating_point(condition):
+        raise ValueError('model condition must use a floating point dtype')
+    if not bool(torch_module.isfinite(condition).all()):
+        raise ValueError('model condition contains non-finite values')
+    minimum, maximum = torch_module.aminmax(condition.detach())
+    if float(minimum) < -1.001 or float(maximum) > 1.001:
+        raise ValueError('model condition values must be normalized to [-1,1]')
+    return condition
+
+
 def load_model(config):
     import torch
     from edenlive.core.factory import build_model_adapter, build_runtime_plugins
@@ -227,19 +249,32 @@ def run(scene, first_frame, output, config, controls, *, frames, prompt,
             prompt=prompt, session=session, started=time.perf_counter())
 
 
-def run_with_feed(first_frame, output, config, feed, *, frames, prompt=''):
+def run_with_feed(first_frame, output, config, feed, *, frames, prompt='',
+                 initialized_output_contract=None):
     """Use EdenLive's existing model path with a caller-provided lazy RGB feed.
 
     The feed must implement ``chunk(latent_start, latent_count)``, ``finish()``,
     and expose ``spans``. It must return CUDA `[1,3,T,H,W]` conditions.
     """
-    return _run_with_feed(None, first_frame, Path(output), config, feed,
+    allow_initialized_output = False
+    output = Path(output)
+    if initialized_output_contract is not None:
+        expected = Path(initialized_output_contract).resolve()
+        actual = output.resolve()
+        if expected != actual or not (actual / 'action_timeline.json').is_file():
+            raise ValueError('initialized output contract must identify this adapter ledger directory')
+        ledger = json.loads((actual / 'action_timeline.json').read_text())
+        if (ledger.get('schema') != 'pwm.first-person-edenlive-online.v1'
+                or ledger.get('status') != 'running'):
+            raise ValueError('initialized output contract requires an active first-person ledger')
+        allow_initialized_output = True
+    return _run_with_feed(None, first_frame, output, config, feed,
                           frames=frames, prompt=prompt, session=None,
-                          started=time.perf_counter())
+                          started=time.perf_counter(), allow_initialized_output=allow_initialized_output)
 
 
 def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
-                   session, started):
+                   session, started, allow_initialized_output=False):
     import torch
     from edenlive.core.types import ConditionBundle, ModalityPayload
     from edenlive.inference.io import _save_video_array
@@ -257,7 +292,8 @@ def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
     proxy_config = config['model'].get('proxy_dino', {})
     if not proxy_config.get('enabled') or proxy_config.get('video_context_time_axis') != 'latent':
         raise ValueError('online baseline requires latent-time Proxy-DINO conditioning')
-    if session is None and output.exists() and any(output.iterdir()):
+    if (session is None and not allow_initialized_output
+            and output.exists() and any(output.iterdir())):
         raise ValueError('output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)
     model, runtime = load_model(config)
@@ -281,7 +317,9 @@ def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
         noise = model.offload_generation_latents(noise, runtime)
 
     def prepare_chunk(start, count):
-        proxy = feed.chunk(start, count)
+        proxy = validate_condition_contract(feed.chunk(start, count),
+                                            device=runtime.device, count=count,
+                                            torch_module=torch)
         bundle = ConditionBundle(items={'video_context': ModalityPayload(
             'video_context', proxy, metadata={'value_range': '-1,1', 'time_axis': 'latent'})})
         prepared = mark_local_proxy_timeline(

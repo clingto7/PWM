@@ -7,11 +7,20 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import subprocess
+import hashlib
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 import edenlive_online as online
 from test_controller import scene_data
+
+
+def make_video(path, frames, fps, size):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
+        '-i', f'color=c=red:s={size}:r={fps}', '-frames:v', str(frames),
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(path)], check=True)
 
 
 class ImageTensor:
@@ -97,10 +106,112 @@ class OnlineAdapterTests(unittest.TestCase):
             self.assertEqual(ledger['failure_stage'], 'model_chunks')
             self.assertEqual(len(list((output / 'proxy').glob('*.png'))), 1)
 
+    def test_real_skeleton_bridge_accepts_initialized_caller_feed_before_model_load(self):
+        class FakeRunner:
+            module = None
+            resize_proxy_cuda = staticmethod(lambda image: image.resize((32, 24)))
+            def run_with_feed(self, first, output, config, feed, *, frames, prompt,
+                              initialized_output_contract=None):
+                # This calls the actual skeleton bridge; load_model is mocked
+                # before its implementation can import any EdenLive modules.
+                return self.module.run_with_feed(first, output, config, feed,
+                    frames=frames, prompt=prompt,
+                    initialized_output_contract=initialized_output_contract)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene, actions = self.setup_files(root)
+            first = root / 'first.png'; first.write_bytes(b'fake first frame')
+            config = {'inference': {'strategy': 'chunk_causal', 'chunk_size': 3,
+                'guidance_scale': 1, 'pack_first_frame': True, 'height': 704,
+                'width': 1280, 'fps': 24, 'num_inference_steps': 1},
+                'model': {'proxy_dino': {'enabled': True, 'video_context_time_axis': 'latent'}}}
+            config_path = root / 'config.yaml'; config_path.write_text('fake: config')
+            output = root / 'out'
+            fake_model = types.SimpleNamespace()
+            fake_runtime = types.SimpleNamespace(device='cpu', cache={})
+            import importlib.util
+            module_name = 'pwm_test_skeleton_online_bridge'
+            spec = importlib.util.spec_from_file_location(
+                module_name, HERE.parent / 'skeleton' / 'edenlive_online.py')
+            skeleton_online = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = skeleton_online
+            sys.path.insert(0, str(HERE.parent / 'skeleton'))
+            spec.loader.exec_module(skeleton_online)
+            skeleton_online.load_model = lambda _config: (fake_model, fake_runtime)
+            FakeRunner.module = skeleton_online
+            with patch.object(skeleton_online, 'load_model', return_value=(fake_model, fake_runtime)):
+                # Remaining model internals are unreachable after this mock. The
+                # key regression assertion is that the output guard is passed.
+                with patch.dict(sys.modules, {'torch': types.SimpleNamespace(
+                        no_grad=lambda: __import__('contextlib').nullcontext()),
+                        'edenlive.core.types': types.SimpleNamespace(
+                        ConditionBundle=object, ModalityPayload=object),
+                        'edenlive.inference.strategies.utils': types.SimpleNamespace(
+                            generator_from_params=lambda *args: (_ for _ in ()).throw(RuntimeError('past guard')),
+                            resolve_guidance=lambda _params: None),
+                        'edenlive.inference.io': types.SimpleNamespace(_save_video_array=lambda *args, **kwargs: None),
+                        'edenlive.runtime.cache': types.SimpleNamespace(ChunkCausalGenerationManager=object),
+                        'edenlive.schedulers': types.SimpleNamespace(InferenceSchedulerSpec=object,
+                            build_inference_scheduler=lambda *args: None)}), \
+                     patch.object(online, 'load_runner', return_value=FakeRunner()), \
+                     patch.dict(sys.modules, {'yaml': types.SimpleNamespace(
+                         safe_load=lambda _text: config)}):
+                        with self.assertRaisesRegex(RuntimeError, 'past guard'):
+                            online.run_edenlive(scene, actions, first, output, config_path,
+                                                runner=FakeRunner(), tensor_ops=Ops)
+            ledger = json.loads((output / 'action_timeline.json').read_text())
+            self.assertEqual(ledger['failure_stage'], 'model_chunks')
+            self.assertEqual(ledger['error'], 'past guard')
+            self.assertFalse((output / 'steps.jsonl').exists())
+
+    def test_public_skeleton_bridge_rejects_nonempty_output_without_contract(self):
+        import importlib.util
+        module_name = 'pwm_test_skeleton_public_guard'
+        spec = importlib.util.spec_from_file_location(
+            module_name, HERE.parent / 'skeleton' / 'edenlive_online.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        sys.path.insert(0, str(HERE.parent / 'skeleton'))
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'out'; output.mkdir()
+            (output/'keep.txt').write_text('existing')
+            stubs = {'torch': types.SimpleNamespace(),
+                'edenlive.core.types': types.SimpleNamespace(ConditionBundle=object, ModalityPayload=object),
+                'edenlive.inference.io': types.SimpleNamespace(_save_video_array=None),
+                'edenlive.inference.strategies.utils': types.SimpleNamespace(
+                    generator_from_params=None, resolve_guidance=None),
+                'edenlive.runtime.cache': types.SimpleNamespace(ChunkCausalGenerationManager=object),
+                'edenlive.schedulers': types.SimpleNamespace(InferenceSchedulerSpec=object,
+                    build_inference_scheduler=None)}
+            with patch.dict(sys.modules, stubs):
+                with self.assertRaisesRegex(ValueError, 'output directory must be empty'):
+                    config = {'inference': {'strategy': 'chunk_causal', 'chunk_size': 3,
+                        'guidance_scale': 1, 'pack_first_frame': True,
+                        'height': 704, 'width': 1280, 'fps': 24},
+                        'model': {'proxy_dino': {'enabled': True,
+                            'video_context_time_axis': 'latent'}}}
+                    module.run_with_feed('first.png', output, config, object(), frames=9)
+            self.assertEqual((output/'keep.txt').read_text(), 'existing')
+
+    def test_failure_ledger_preserves_every_available_step_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene, actions = self.setup_files(root); output = root / 'out'
+            def fail(feed):
+                feed.chunk(0, 3)
+                raise RuntimeError('after steps')
+            with self.assertRaisesRegex(RuntimeError, 'after steps'):
+                online.run_online(scene, actions, output, fail,
+                    resize_rgb=lambda image: image, tensor_ops=Ops)
+            ledger = json.loads((output/'action_timeline.json').read_text())
+            self.assertEqual(len(ledger['action_physics_proxy']), 9)
+            self.assertEqual(len(ledger['steps_jsonl']), 9)
+
     def test_concrete_runner_entrypoint_returns_video_artifact(self):
         class FakeRunner:
             resize_proxy_cuda = staticmethod(lambda image: image.resize((32, 24)))
-            def run_with_feed(self, first_frame, output, config, feed, *, frames, prompt):
+            def run_with_feed(self, first_frame, output, config, feed, *, frames, prompt,
+                              initialized_output_contract=None):
                 assert frames == 13
                 assert prompt == 'indoor'
                 first_chunk = feed.chunk(0, 3)
@@ -125,6 +236,77 @@ class OnlineAdapterTests(unittest.TestCase):
             self.assertEqual(ledger['status'], 'complete')
             self.assertTrue((output / 'model' / 'final.mp4').is_file())
             self.assertEqual(Path(ledger['model_result']), output.resolve() / 'model' / 'final.mp4')
+
+    def test_first_person_checker_verifies_completed_run_and_detects_tamper(self):
+        from edenlive_online_check import check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene, actions = self.setup_files(root); output = root/'out'
+            observed = {}
+            def model(feed):
+                # Chunk size 3 latent frames covers all 13 decoded action frames.
+                feed.chunk(0, 3)
+                feed.finish()
+                model_path = output/'model/final.mp4'
+                make_video(model_path, 13, 24, '1280x704')
+                for span in feed.spans:
+                    preview = output/'model/conditions'/f"{span['latent_start']:04d}.mp4"
+                    make_video(preview, span['latent_count'], 6, '1280x704')
+                    span['condition_preview'] = str(preview.relative_to(output))
+                    span['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
+                feed.spans.append({'latent_start': 3, 'latent_count': 1,
+                    'source_frame_indices': [12], 'physics_frames_through': 12,
+                    'proxy_sha256': [feed.events[12]['proxy_sha256']],
+                    'condition_preview': 'model/conditions/0003.mp4',
+                    'condition_preview_sha256': ''})
+                make_video(output/'model/conditions/0003.mp4', 1, 6, '1280x704')
+                feed.spans[-1]['condition_preview_sha256'] = hashlib.sha256(
+                    (output/'model/conditions/0003.mp4').read_bytes()).hexdigest()
+                chunk_dir = output/'model/chunks'; chunk_dir.mkdir(parents=True)
+                first_chunk, last_chunk = chunk_dir/'0000.mp4', chunk_dir/'0001.mp4'
+                make_video(first_chunk, 9, 24, '1280x704')
+                make_video(last_chunk, 4, 24, '1280x704')
+                chunk_events = [
+                    {'chunk_index': 0, 'latent_start': 0, 'latent_count': 3,
+                     'decoded_frame_start': 0, 'decoded_frame_end_exclusive': 9,
+                     'video': 'chunks/0000.mp4', 'sha256': hashlib.sha256(first_chunk.read_bytes()).hexdigest()},
+                    {'chunk_index': 1, 'latent_start': 3, 'latent_count': 1,
+                     'decoded_frame_start': 9, 'decoded_frame_end_exclusive': 13,
+                     'video': 'chunks/0001.mp4', 'sha256': hashlib.sha256(last_chunk.read_bytes()).hexdigest()}]
+                (output/'model/chunks.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in chunk_events))
+                (output/'result.json').write_text(json.dumps({'chunks': chunk_events, 'timeline': None}))
+                observed['output'] = model_path
+                return model_path
+            # The adapter's proxy review encoding is real ffmpeg; model and
+            # condition videos are also valid, tiny lavfi CPU fixtures.
+            ledger = online.run_online(scene, actions, output, model,
+                resize_rgb=lambda image: image.resize((1280, 704)), tensor_ops=Ops)
+            self.assertEqual(check(output, scene, actions)['frames'], 13)
+            proxy = output/'proxy/00000.png'
+            proxy.write_bytes(proxy.read_bytes() + b'tamper')
+            with self.assertRaisesRegex(ValueError, 'proxy PNG hash'):
+                check(output, scene, actions)
+
+    def test_checker_rejects_modified_action_script_hash(self):
+        from edenlive_online_check import check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); scene, actions = self.setup_files(root); output = root/'out'
+            def model(feed):
+                feed.chunk(0, 3)
+                target = output/'model/final.mp4'
+                make_video(target, 13, 24, '1280x704')
+                for span in feed.spans:
+                    preview = output/'model/conditions'/f"{span['latent_start']:04d}.mp4"
+                    make_video(preview, span['latent_count'], 6, '1280x704')
+                    span['condition_preview'] = str(preview.relative_to(output))
+                    span['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
+                (output/'result.json').write_text(json.dumps({'chunks': [{'fixture': True}], 'timeline': None}))
+                return target
+            online.run_online(scene, actions, output, model,
+                resize_rgb=lambda image: image.resize((1280, 704)), tensor_ops=Ops)
+            payload = json.loads(actions.read_text()); payload['actions'][0]['dt_s'] = .2
+            actions.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, 'scene or action script hash'):
+                check(output, scene, actions)
 
 
 if __name__ == '__main__':

@@ -152,6 +152,9 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
         stage = 'model_chunks'
         model_started = time.perf_counter()
         result = model_runner(feed)
+        if feed.next_frame < feed.frame_count:
+            stage = 'proxy_completion'
+            feed.finish()
         ledger['model_wall_s'] = time.perf_counter() - model_started
         if not (output / 'model' / 'final.mp4').is_file():
             raise RuntimeError('model runner returned without writing model/final.mp4')
@@ -180,6 +183,11 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
             ledger['model_timeline'] = result.get('timeline')
         ledger.update({'status': 'complete', 'failure_stage': None,
                        'action_physics_proxy': feed.events, 'spans': feed.spans,
+                       'model_chunks': (json.loads((output / 'result.json').read_text()).get('chunks', [])
+                                        if (output / 'result.json').is_file() else []),
+                       'model_timeline': (json.loads((output / 'result.json').read_text()).get('timeline')
+                                          if (output / 'result.json').is_file() else None),
+                       'steps_jsonl': feed.events,
                        'total_wall_s': time.perf_counter() - started,
                        'model_result': str(result) if result is not None else None})
     except Exception as exc:
@@ -187,6 +195,9 @@ def run_online(scene_path, actions_path, output, model_runner, *, resize_rgb,
                        'error_type': type(exc).__name__, 'error': str(exc),
                        'total_wall_s': time.perf_counter() - started,
                        'action_physics_proxy': feed.events if feed else [],
+                       'steps_jsonl': [json.loads(line) for line in
+                           (output / 'steps.jsonl').read_text().splitlines()]
+                           if (output / 'steps.jsonl').is_file() else [],
                        'spans': feed.spans if feed else []})
         raise
     finally:
@@ -245,7 +256,8 @@ def run_edenlive(scene_path, actions_path, first_frame, output, config_path, *,
     return run_online(scene_path, actions_path, output,
                       lambda feed: model_runner.run_with_feed(
                           first_frame, output, config, feed,
-                          frames=len(actions_doc['actions']), prompt=prompt),
+                          frames=len(actions_doc['actions']), prompt=prompt,
+                          initialized_output_contract=output),
                       resize_rgb=resize_frame, tensor_ops=tensor_ops,
                       initial_state=initial_state,
                       feed_factory=lambda scene_doc, actions_doc, root: ActionProxyFeed(

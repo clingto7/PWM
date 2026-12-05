@@ -64,3 +64,16 @@ temporal layout. This entrypoint reuses the 1280×704, 24 FPS, chunk-causal
 EdenLive settings in `experiments/skeleton/edenlive_online.py`. It has not
 been run against model weights on a Mac; validate the real runner on A800
 after the reviewed local revision is published. No real-time claim is made.
+
+Audit a completed online run without changing it (the checker verifies hashes
+against the exact scene and action files supplied):
+
+```sh
+python3 experiments/first_person/edenlive_online_check.py \
+  TARGET_OUTPUT_DIR SAVED_SCENE/scene.json ACTIONS.json
+```
+
+The audit checks action and scene hashes, step timing/order, proxy PNG hashes,
+latent sample order, condition/model/proxy video frames and FPS, output hashes,
+and completed stage manifests. The skeleton live-session checker is not
+applicable to this action-script feed.

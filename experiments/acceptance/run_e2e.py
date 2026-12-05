@@ -6,11 +6,16 @@ import json
 import os
 import subprocess
 import sys
+import shutil
+from datetime import datetime, timezone
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = 'pwm.e2e-run.v1'
+A800_ASSIGNED_DIR = '/KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777'
+RESOURCE_TIMEOUT_SECONDS = 10
+RESOURCE_OUTPUT_LIMIT = 65536
 ROUTES = {
     'single': {'pipeline': ('experiments/indoor_static/single_input.py', 'scene-chain/scene/scene.json', 'scene-chain/chain.json'), 'controller': None},
     'multi': {'pipeline': ('experiments/indoor_static/run.py', 'scene/scene.json', 'chain.json'), 'controller': 'experiments/first_person/controller.py'},
@@ -80,6 +85,91 @@ def source_anchor(route, pipeline, scene_path):
     return candidate
 
 
+
+def resource_command(argv):
+    """Run one bounded, read-only host probe without a shell."""
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=RESOURCE_TIMEOUT_SECONDS)
+        stdout = result.stdout[:RESOURCE_OUTPUT_LIMIT]
+        stderr = result.stderr[:1000]
+        return {'status': 'valid' if result.returncode == 0 else 'unavailable',
+                'exit_code': result.returncode, 'stdout': stdout, 'stderr': stderr}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'status': 'unavailable', 'stdout': '', 'error': f'{type(exc).__name__}: {exc}'}
+
+
+def resource_snapshot(label, route=None, stage_name=None):
+    """Capture bounded GPU and assigned-storage evidence; never chooses a GPU."""
+    stamp = datetime.now(timezone.utc).isoformat()
+    smi = shutil.which('nvidia-smi')
+    probes = {}
+    if smi:
+        gpu = resource_command([smi, '--query-gpu=index,name,memory.total,memory.used,utilization.gpu',
+                                '--format=csv,noheader,nounits'])
+        jobs = resource_command([smi, '--query-compute-apps=pid,process_name,used_memory',
+                                 '--format=csv,noheader,nounits'])
+    else:
+        missing = {'status': 'unavailable', 'stdout': '', 'error': 'nvidia-smi not found on PATH'}
+        gpu, jobs = missing.copy(), missing.copy()
+    probes['gpu_inventory'] = gpu
+    probes['compute_jobs'] = jobs
+    assigned = A800_ASSIGNED_DIR
+    probes['shared_filesystem'] = resource_command(['df', '-P', '-B1', assigned])
+    probes['assigned_directory'] = resource_command(['du', '-s', '-B1', assigned])
+    parsed = {'gpu_count': None, 'gpus': [], 'compute_jobs': [],
+              'filesystem': None, 'assigned_directory_bytes': None}
+    try:
+        rows = [line.strip() for line in gpu['stdout'].splitlines() if line.strip()]
+        if gpu['status'] != 'valid' or len(rows) > 64:
+            raise ValueError('GPU inventory unavailable or exceeds 64 rows')
+        for row in rows:
+            cells = [part.strip() for part in row.split(',')]
+            if len(cells) != 5: raise ValueError('malformed GPU inventory row')
+            parsed['gpus'].append({'index': int(cells[0]), 'name': cells[1],
+                'memory_total_mib': int(cells[2]), 'memory_used_mib': int(cells[3]),
+                'utilization_percent': int(cells[4])})
+        if not rows: raise ValueError('no GPUs reported')
+        parsed['gpu_count'] = len(rows)
+        if jobs['status'] != 'valid': raise ValueError('compute jobs unavailable')
+        job_rows = [line.strip() for line in jobs['stdout'].splitlines() if line.strip()]
+        if len(job_rows) > 512: raise ValueError('compute job inventory exceeds 512 rows')
+        for row in job_rows:
+            cells = [part.strip() for part in row.split(',', 2)]
+            if len(cells) != 3: raise ValueError('malformed compute job row')
+            parsed['compute_jobs'].append({'pid': int(cells[0]), 'process_name': cells[1],
+                                           'memory_used_mib': int(cells[2])})
+        fs = probes['shared_filesystem']
+        if fs['status'] != 'valid': raise ValueError('shared filesystem capacity unavailable')
+        lines = fs['stdout'].splitlines()
+        if len(lines) < 2: raise ValueError('malformed df output')
+        fields = lines[-1].split()
+        if len(fields) < 6: raise ValueError('malformed df row')
+        parsed['filesystem'] = {'filesystem': fields[0], 'capacity_bytes': int(fields[1]),
+                                'used_bytes': int(fields[2]), 'free_bytes': int(fields[3]),
+                                'mount': fields[5]}
+        du = probes['assigned_directory']
+        if du['status'] != 'valid': raise ValueError('assigned directory size unavailable')
+        du_fields = du['stdout'].split()
+        if len(du_fields) < 2: raise ValueError('malformed du output')
+        parsed['assigned_directory_bytes'] = int(du_fields[0])
+        status = 'valid'
+    except (ValueError, IndexError) as exc:
+        status = 'unavailable'
+        parsed['error'] = str(exc)
+    return {'label': label, 'route': route, 'stage': stage_name, 'timestamp_utc': stamp,
+            'status': status, 'assigned_directory': assigned, 'probes': probes, **parsed}
+
+
+class ResourceEvidence:
+    def __init__(self): self.snapshots = []
+
+    def capture(self, label, route=None, stage_name=None):
+        snapshot = resource_snapshot(label, route, stage_name)
+        snapshot['id'] = len(self.snapshots)
+        self.snapshots.append(snapshot)
+        return snapshot['id']
+
+
 def stage(name, argv, python, output, env=None):
     code, stdout, stderr, elapsed = run(argv, python, env=env)
     logged = [str(x) for x in argv]
@@ -94,8 +184,12 @@ def invoke_checker(script, output, python):
     return run([python, ROOT / script, 'check', output], python)
 
 
-def execute_route(name, entry, root, config, python, eden_python, eden_env):
+def execute_route(name, entry, root, config, python, eden_python, eden_env, resources=None):
     record = {'status': 'failed', 'stages': [], 'failed_stage': 'preflight'}
+    resources = resources or ResourceEvidence()
+    def failed():
+        record['route_failure_resource_snapshot'] = resources.capture('route_failure', name, record.get('failed_stage'))
+        return record
     try:
         observations = resolved(config['_base'], entry['observations'])
         actions = resolved(config['_base'], entry['actions'])
@@ -109,42 +203,46 @@ def execute_route(name, entry, root, config, python, eden_python, eden_env):
         else: pargv = [python, ROOT / script, 'run', observations, actions, pipe]
         record['failed_stage'] = 'pipeline'
         record['stages'].append(stage('pipeline', pargv, python, pipe))
-        if record['stages'][-1]['exit_code']: return record
+        if record['stages'][-1]['exit_code']: return failed()
         cc = invoke_checker(script, pipe, python)
         record['stages'][-1]['checker'] = checker_record(cc)
         record['stages'][-1]['checker_argv'] = [str(python), str(ROOT / script), 'check', str(pipe)]
-        if not record['stages'][-1]['checker']['passed']: return record
+        if not record['stages'][-1]['checker']['passed']: return failed()
         scene = pipe / scene_rel
         anchor = source_anchor(name, pipe, scene)
         if name == 'multi':
             cargv = [python, ROOT / ROUTES[name]['controller'], 'run', scene, actions, controller]
             record['stages'].append(stage('controller', cargv, python, controller))
             record['failed_stage'] = 'controller'
-            if record['stages'][-1]['exit_code']: return record
+            if record['stages'][-1]['exit_code']: return failed()
             cc = invoke_checker(ROUTES[name]['controller'], controller, python)
             record['stages'][-1]['checker'] = checker_record(cc)
             record['stages'][-1]['checker_argv'] = [str(python), str(ROOT / ROUTES[name]['controller']), 'check', str(controller)]
-            if not record['stages'][-1]['checker']['passed']: return record
+            if not record['stages'][-1]['checker']['passed']: return failed()
         sam = resolved(config['_base'], config['sam2_weights'])
         proposals = out / 'sam2-proposals.npz'
         oargv = [python, ROOT / OBJECT, 'run', scene, anchor, actions, obj, '--sam2-weights', sam,
                  '--generate-sam2-proposals', proposals]
+        object_before = resources.capture('before_model_stage', name, 'object')
         record['stages'].append(stage('object', oargv, python, obj))
+        record['stages'][-1]['resource_snapshots'] = {'before': object_before, 'after': resources.capture('after_model_stage', name, 'object')}
         record['failed_stage'] = 'object'
-        if record['stages'][-1]['exit_code']: return record
+        if record['stages'][-1]['exit_code']: return failed()
         cc = invoke_checker(OBJECT, obj, python)
         record['stages'][-1]['checker'] = checker_record(cc)
         record['stages'][-1]['checker_argv'] = [str(python), str(ROOT / OBJECT), 'check', str(obj)]
-        if not record['stages'][-1]['checker']['passed']: return record
+        if not record['stages'][-1]['checker']['passed']: return failed()
         prompt = resolved(config['_base'], config['prompt_file'])
         eden_conf = resolved(config['_base'], config['edenlive_config'])
         prompt_text = prompt.read_text()
         first_frame = anchor
         eargv = [eden_python, ROOT / EDEN, scene, actions, first_frame, eden, '--config', eden_conf,
                  '--prompt', prompt_text, '--object-run', obj]
+        eden_before = resources.capture('before_model_stage', name, 'edenlive')
         record['stages'].append(stage('edenlive', eargv, eden_python, eden, env=eden_env))
+        record['stages'][-1]['resource_snapshots'] = {'before': eden_before, 'after': resources.capture('after_model_stage', name, 'edenlive')}
         record['failed_stage'] = 'edenlive'
-        if record['stages'][-1]['exit_code']: return record
+        if record['stages'][-1]['exit_code']: return failed()
         check_script = 'experiments/first_person/edenlive_online_check.py'
         cargv = [eden_python, ROOT / check_script, eden, scene, actions]
         code, stdout, stderr, elapsed = run(cargv, eden_python, env=eden_env)
@@ -152,13 +250,14 @@ def execute_route(name, entry, root, config, python, eden_python, eden_env):
         passed = code == 0 and isinstance(report.get('frames'), int) and report['frames'] > 0
         record['stages'][-1]['checker'] = {'exit_code': code, 'stderr': stderr, 'seconds': round(elapsed, 6), 'report': report, 'passed': passed}
         record['stages'][-1]['checker_argv'] = [str(eden_python), str(ROOT / check_script), str(eden), str(scene), str(actions)]
-        if not passed: return record
+        if not passed: return failed()
         record['status'] = 'complete'
         record.pop('failed_stage', None)
     except (KeyError, OSError, ValueError, TypeError) as e:
         if record.get('failed_stage') == 'preflight' and record['stages']:
             record['failed_stage'] = record['stages'][-1]['name']
         record['error'] = f'{type(e).__name__}: {e}'
+        return failed()
     return record
 
 
@@ -241,12 +340,14 @@ def run_e2e(config_path, output):
     pythonpath = [env_paths['edenlive_pythonpath_source'], env_paths['edenlive_pythonpath_nvdiffrast']]
     eden_env['PYTHONPATH'] = os.pathsep.join(pythonpath)
     eden_env['PWM_PHYSICS_SITE_PACKAGES'] = env_paths['pwm_physics_site_packages']
+    resources = ResourceEvidence()
     manifest = {'schema': SCHEMA, 'code_revision': revision, 'input_hashes': hashes,
+                'resource_evidence': {'assigned_directory': A800_ASSIGNED_DIR, 'snapshots': resources.snapshots},
                 'edenlive_environment_paths': env_paths,
                 'source_hashes': {p: sha(ROOT / p) for p in sorted(set([x[1] for x in sum((v for v in CHECKERS.values()), [])] + [OBJECT, EDEN, 'experiments/first_person/edenlive_online_check.py', str(Path(__file__).resolve().relative_to(ROOT))]))},
                 'routes': {}}
     for route in ROUTES:
-        manifest['routes'][route] = execute_route(route, config['routes'][route], output, config, runtime, eden_python, eden_env)
+        manifest['routes'][route] = execute_route(route, config['routes'][route], output, config, runtime, eden_python, eden_env, resources)
     for route in manifest['routes'].values():
         for st in route['stages']:
             target = Path(st['output'])
@@ -326,6 +427,31 @@ def check_output(output):
             target = Path(st['output'])
             actual = {str(f.relative_to(target)): sha(f) for f in sorted(target.rglob('*')) if f.is_file()} if target.is_dir() else {}
             if actual != st.get('output_hashes', {}): raise ValueError(f"stage output changed: {st['name']} at {target}")
+    resource_evidence = manifest.get('resource_evidence', {})
+    if not isinstance(resource_evidence, dict): resource_evidence = {}
+    snapshots = resource_evidence.get('snapshots', [])
+    if not isinstance(snapshots, list): snapshots = []
+    resource_ok = (resource_evidence.get('assigned_directory') == A800_ASSIGNED_DIR and bool(snapshots) and all(
+        isinstance(item, dict) and item.get('status') == 'valid' and
+        item.get('assigned_directory') == A800_ASSIGNED_DIR and
+        isinstance(item.get('probes'), dict) and all(
+            isinstance(item['probes'].get(key), dict) and item['probes'][key].get('status') == 'valid'
+            for key in ('gpu_inventory', 'compute_jobs', 'shared_filesystem', 'assigned_directory')) and
+        isinstance(item.get('gpu_count'), int) and item['gpu_count'] > 0 and
+        len(item.get('gpus', [])) == item.get('gpu_count') and
+        isinstance(item.get('filesystem'), dict) and
+        isinstance(item.get('assigned_directory_bytes'), int)
+        for item in snapshots))
+    for route, record in manifest['routes'].items():
+        failure_id = record.get('route_failure_resource_snapshot')
+        if record.get('status') == 'failed' and (not isinstance(failure_id, int) or failure_id < 0 or failure_id >= len(snapshots)):
+            raise ValueError(f'{route}: missing route failure resource evidence')
+        for st in record.get('stages', []):
+            if st.get('name') in ('object', 'edenlive'):
+                pair = st.get('resource_snapshots', {})
+                ids = [pair.get('before'), pair.get('after')]
+                if any(not isinstance(i, int) or i < 0 or i >= len(snapshots) for i in ids):
+                    raise ValueError(f"{route}: missing resource snapshots around {st.get('name')}")
     reports = {}
     for route, record in manifest['routes'].items():
         reports[route] = {'passed': record.get('status') == 'complete', 'stages': []}
@@ -354,8 +480,9 @@ def check_output(output):
             passed = code == 0 and (report.get('passed') is True if st['name'] != 'edenlive' else isinstance(report.get('frames'), int) and report['frames'] > 0)
             item.update({'report': report, 'passed': passed})
             if not passed: reports[route]['passed'] = False
-    passed = all(x['passed'] for x in reports.values())
-    return {'schema': SCHEMA, 'passed': passed, 'routes': reports}
+    passed = all(x['passed'] for x in reports.values()) and resource_ok
+    return {'schema': SCHEMA, 'passed': passed, 'resource_evidence_valid': resource_ok,
+            'resource_snapshot_count': len(snapshots) if isinstance(snapshots, list) else 0, 'routes': reports}
 
 
 def main():

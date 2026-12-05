@@ -18,6 +18,9 @@ ROUTES = {
     "survey": [(4, 35), (0, 25), (5, 35), (0, 90), (6, 8), (4, 28), (0, 35), (5, 45)],
     "held_out": [(4, 34), (0, 24), (5, 34), (0, 85), (4, 20), (0, 25), (6, 8)],
 }
+# Keep neighboring views at three survey waypoints for RGB-only overlap
+# estimation, plus wider views that show the route across both rooms.
+MULTI_SURVEY_WAYPOINTS = [0, 10, 100, 125, 126, 225, 226]
 SEED = 31030
 
 
@@ -137,7 +140,7 @@ def capture(root):
                     'depth_sha256': digest(state.depth_buffer.tobytes()),
                     'objects': [{'name': o.name, 'x': o.position_x, 'y': o.position_y} for o in state.objects],
                 })
-            selections = {'single': [0], 'multi': [0, 100, 125, 175, 225, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
+            selections = {'single': [0], 'multi': [*MULTI_SURVEY_WAYPOINTS, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
             for name, indices in selections.items():
                 folder = root / 'observations' / name
                 folder.mkdir(parents=True, exist_ok=True)

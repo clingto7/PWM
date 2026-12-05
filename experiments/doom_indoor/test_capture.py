@@ -22,6 +22,10 @@ def mean_red_green(ppm, y0, y1):
     return sum(differences) / len(differences)
 
 
+def rgb_bytes(folder, frame):
+    return (folder / frame['file']).read_bytes().split(b'\n', 3)[3]
+
+
 class CaptureContractTest(unittest.TestCase):
     def test_capture_rejects_nonempty_output_without_changing_it(self):
         with tempfile.TemporaryDirectory() as root:
@@ -59,6 +63,22 @@ class CaptureContractTest(unittest.TestCase):
             self.assertEqual(len(json.loads((a / "observations/single/manifest.json").read_text())["frames"]), 1)
             self.assertGreater(len(json.loads((a / "observations/video/manifest.json").read_text())["frames"]),
                                len(json.loads((a / "observations/multi/manifest.json").read_text())["frames"]))
+            multi = json.loads((a / 'observations/multi/manifest.json').read_text())['frames']
+            close_pairs = [(first, second) for i, first in enumerate(multi)
+                           for second in multi[i + 1:]
+                           if 0 < second['tic'] - first['tic'] <= 10]
+            spread_pairs = []
+            for first, second in close_pairs:
+                if not spread_pairs or first['tic'] - spread_pairs[-1][0]['tic'] >= 80:
+                    spread_pairs.append((first, second))
+            self.assertGreaterEqual(len(spread_pairs), 3)  # overlapping views at three route waypoints
+            for first, second in spread_pairs:
+                folder = a / 'observations/multi'
+                left, right = rgb_bytes(folder, first), rgb_bytes(folder, second)
+                self.assertEqual(len(left), len(right))
+                mean_change = sum(abs(x - y) for x, y in zip(left, right)) / len(left)
+                self.assertGreater(mean_change, 2)  # actual view change, not duplicate frames
+                self.assertLess(mean_change, 35)  # substantial RGB overlap remains
             self.assertTrue((a / "diagnostics" / "engine.json").exists())
             engine = json.loads((a / "diagnostics" / "engine.json").read_text())
             survey = engine['routes']['survey']

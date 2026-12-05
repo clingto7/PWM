@@ -19,9 +19,11 @@ walks through the doorway and bend, jumps, and faces the barrel. The held-out
 route uses a different action sequence and is never part of `single`, `multi`,
 or `video`. Both start with seed 31030 and the same player start.
 Internal two-sided cell boundaries have no middle texture, so openings stay
-visually open as well as physically passable. The six sparse multi-view frames
-sample the first room, doorway/corridor, and second room rather than clustering
-at the initial wall.
+visually open as well as physically passable. The eight multi-view frames
+sample the first room, doorway/corridor, and second room. Three short-interval
+view pairs preserve RGB overlap for visual registration; the wider waypoints
+show the route's room-to-room coverage. This is still a sparse input, with
+unknown camera poses, and the capture does not provide reconstructed geometry.
 
 The only inference inputs are the directories under `observations/`. Each has
 a manifest with scene SHA-256 version, camera image dimensions and format,

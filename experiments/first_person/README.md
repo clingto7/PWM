@@ -70,3 +70,40 @@ source video/frame hashes, selection policy, and action-script hash;
 reruns #32 and #33 checks, and verifies chronology, hashes, RGB lineage, and
 deterministic semantic replay. It does not consult the sibling Doom diagnostics
 or treat source-engine actions as replay commands.
+
+## Online EdenLive V2V (issue #37)
+
+`edenlive_online.py` advances the #33 action script lazily as the existing
+EdenLive autoregressive runner requests each condition chunk. It saves RGB
+proxy PNGs as they are generated, applies the runner's CUDA resize function,
+and records frame/action/physics/proxy/model-chunk correspondence and stage
+timings in `action_timeline.json`. A run also writes the runner's per-chunk previews,
+`model/final.mp4`, and `result.json`. The model consumes CUDA tensors directly;
+the complete proxy MP4 is never an input.
+
+```sh
+PYTHONPATH="PATH_TO_EDENLIVE_SOURCE:PATH_TO_NVDIFFRAST_TARGET" \
+PWM_PHYSICS_SITE_PACKAGES=PATH_TO_EXISTING_PWM_SITE_PACKAGES \
+PATH_TO_EDENLIVE_PYTHON experiments/first_person/edenlive_online.py \
+  SAVED_SCENE/scene.json ACTIONS.json TARGET_FIRST_FRAME.png EMPTY_OUTPUT_DIR \
+  --config PINNED_5B_RESOLVED_YAML --prompt "indoor scene"
+```
+
+The action list must contain `4n+1` frames (at least 9) for EdenLive's Wan
+temporal layout. This entrypoint reuses the 1280×704, 24 FPS, chunk-causal
+EdenLive settings in `experiments/skeleton/edenlive_online.py`. It has not
+been run against model weights on a Mac; validate the real runner on A800
+after the reviewed local revision is published. No real-time claim is made.
+
+Audit a completed online run without changing it (the checker verifies hashes
+against the exact scene and action files supplied):
+
+```sh
+python3 experiments/first_person/edenlive_online_check.py \
+  TARGET_OUTPUT_DIR SAVED_SCENE/scene.json ACTIONS.json
+```
+
+The audit checks action and scene hashes, step timing/order, proxy PNG hashes,
+latent sample order, condition/model/proxy video frames and FPS, output hashes,
+and completed stage manifests. The skeleton live-session checker is not
+applicable to this action-script feed.

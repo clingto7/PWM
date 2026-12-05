@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from edenlive_online import (OnlineProxyFeed, ObservableCacheBackend,
-                             mark_local_proxy_timeline, validate_frame_count)
+                             mark_local_proxy_timeline, validate_frame_count,
+                             validate_condition_contract)
 from live_session import encode_proxy_video
 
 
@@ -95,6 +96,23 @@ class OnlineFeedTest(unittest.TestCase):
 
 
 class CacheObservationTest(unittest.TestCase):
+    def test_condition_contract_accepts_injected_cpu_tensor_and_rejects_bad_range(self):
+        class FakeTensor:
+            ndim = 5
+            shape = (1, 3, 2, 4, 5)
+            device = 'cpu'
+            def __init__(self, lo, hi): self.lo, self.hi = lo, hi
+            def detach(self): return self
+        fake_torch = types.SimpleNamespace(is_floating_point=lambda _value: True,
+            isfinite=lambda _value: types.SimpleNamespace(all=lambda: True),
+            aminmax=lambda value: (value.lo, value.hi))
+        value = FakeTensor(-1, 1)
+        self.assertIs(validate_condition_contract(value, device='cpu', count=2,
+            height=4, width=5, torch_module=fake_torch), value)
+        with self.assertRaisesRegex(ValueError, 'normalized'):
+            validate_condition_contract(FakeTensor(-1.1, 1), device='cpu', count=2,
+                height=4, width=5, torch_module=fake_torch)
+
     def test_chunk_features_keep_global_latent_origin(self):
         data = types.SimpleNamespace(is_cuda=True, shape=(1, 1024, 3, 44, 80))
         payload = types.SimpleNamespace(data=data, metadata={})

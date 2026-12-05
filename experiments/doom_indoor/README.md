@@ -53,3 +53,28 @@ diagnostic truth; the RGB camera pose remains unknown to inference. This
 scenario uses Doom geometry and props, so it does not establish independent
 movable-body physics truth. The local run validates capture and navigation;
 no A800 deployment is performed here.
+
+## Doom multi RGB to DA3 scene/replay/proxy
+
+`multi_da3_chain.py` validates the original eight-frame `observations/multi`
+package, copies its PPM files byte-for-byte, adds
+`mode: "sparse-multiview"` to a derived manifest, and runs the shared DA3
+observation, scene, semantic replay, and neutral RGB proxy stages. It does not
+edit the source package. The output lineage retains the source manifest hash,
+camera metadata, ordered frame records, tics, and source RGB hashes; `check`
+recomputes those values and verifies the output inventory and chain.
+
+```sh
+python3 experiments/doom_indoor/multi_da3_chain.py run \
+  path/to/pwm31-run/observations/multi path/to/actions.json \
+  path/to/local-da3-weights path/to/doom-multi-da3-chain --device cpu
+python3 experiments/doom_indoor/multi_da3_chain.py check \
+  path/to/doom-multi-da3-chain
+```
+
+The provider-backed contract test uses synthetic DA3 predictions and does not
+load model weights:
+
+```sh
+python3 -m unittest experiments.doom_indoor.test_multi_da3_chain -v
+```

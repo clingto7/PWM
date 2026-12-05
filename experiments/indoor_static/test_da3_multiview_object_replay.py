@@ -79,6 +79,20 @@ class MultiviewObjectReplayTests(unittest.TestCase):
         self.assertFalse(replay._static_object_clear(geometry, .75, 0., 1.05, obj,
                                                       geometry.obstacles - {(7, 7, 0)}))
 
+    def test_blocked_contact_does_not_report_object_push(self):
+        data = scene()
+        data['static_geometry']['voxels_xzh'].append([7, 7, 0])
+        data['floor']['cells_xz'] = [cell for cell in data['floor']['cells_xz']
+                                     if cell[1] != 10]
+        result = replay.replay(data, proxy()['proxy'], proxy(),
+                               {'initial_position_grid_m': [.75, .15],
+                                'actions': [action(forward=1, dt=.1)]})
+        step = result['steps'][0]
+        self.assertEqual(step['object']['position_grid_m'],
+                         result['initial']['object']['position_grid_m'])
+        self.assertEqual([c['type'] for c in step['contacts']],
+                         ['player_object_contact', 'static_scene_contact', 'floor_contact'])
+
     def test_immovable_proxy_rejected(self):
         with self.assertRaisesRegex(ValueError, 'immovable'):
             replay.replay(scene(), proxy(False)['proxy'], proxy(False),

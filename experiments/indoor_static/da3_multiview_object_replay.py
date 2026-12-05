@@ -203,8 +203,10 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
         prior_u, prior_v = state['grid_position_m'][0], state['grid_position_m'][2]
         du, dv = pu-prior_u, pv-prior_v
         prior_foot = state['grid_position_m'][1]
+        had_player_contact = False
         if _swept_overlap(prior_u, prior_v, pu, pv, geometry.radius, obj,
                           prior_foot, pf, old_foot, next_foot, geometry.height):
+            had_player_contact = True
             # Use the first-contact tangent only; a step ending past the proxy
             # cannot create an impulse in the far-side direction.
             speed = math.hypot(du, dv) / dt
@@ -222,11 +224,8 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
             # candidate object position cannot resolve the capsule overlap.
             if (_overlap(pu, pv, geometry.radius, {**obj, 'position_grid_m': [nx, next_foot, nz]}) and
                     _vertical_overlap(pf, geometry.height, next_foot, obj['dimensions_m'][1])):
-                nx, nz = old_u, old_v
+                nx, nz, vx, vz = old_u, old_v, 0.0, 0.0
                 contacts.append({'type': 'object_player_blocked'})
-            else:
-                contacts.append({'type': 'object_push', 'from_grid_m': [old_u, old_v],
-                                 'to_grid_m': [nx, nz]})
         # Reject static-geometry penetration; the immovable environment wins.
         # The checked inferred cells form a fixed object-only support region.
         # This lets the proxy settle and move slightly over its occluded
@@ -234,6 +233,9 @@ def replay(scene, object_shape, proxy_artifact, actions_doc):
         if not _static_object_clear(geometry, nx, next_foot, nz, obj, overlay, inferred):
             nx, nz, next_foot, vx, vz, vy = old_u, old_v, old_foot, 0.0, 0.0, 0.0
             contacts.append({'type': 'static_scene_contact', 'response': 'blocked_inelastic'})
+        if had_player_contact and math.hypot(nx-old_u, nz-old_v) > EPS:
+            contacts.append({'type': 'object_push', 'from_grid_m': [old_u, old_v],
+                             'to_grid_m': [nx, nz]})
         if next_foot == 0:
             contacts.append({'type': 'floor_contact', 'response': 'settled'})
         obj['position_grid_m'] = [round(nx, 7), round(next_foot, 7), round(nz, 7)]

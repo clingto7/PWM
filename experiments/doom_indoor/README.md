@@ -18,6 +18,10 @@ a turning corridor, a fixed column and a separate barrel. The survey route
 walks through the doorway and bend, jumps, and faces the barrel. The held-out
 route uses a different action sequence and is never part of `single`, `multi`,
 or `video`. Both start with seed 31030 and the same player start.
+Internal two-sided cell boundaries have no middle texture, so openings stay
+visually open as well as physically passable. The six sparse multi-view frames
+sample the first room, doorway/corridor, and second room rather than clustering
+at the initial wall.
 
 The only inference inputs are the directories under `observations/`. Each has
 a manifest with scene SHA-256 version, camera image dimensions and format,

@@ -11,6 +11,17 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name("capture.py")
 
 
+def mean_red_green(ppm, y0, y1):
+    """Measure warm ceiling/floor in a central image patch of an RGB capture."""
+    pixels = ppm.split(b'\n', 3)[3]
+    differences = []
+    for y in range(y0, y1, 5):
+        for x in range(100, 220, 5):
+            offset = 3 * (y * 320 + x)
+            differences.append(pixels[offset] - pixels[offset + 1])
+    return sum(differences) / len(differences)
+
+
 class CaptureContractTest(unittest.TestCase):
     def test_capture_rejects_nonempty_output_without_changing_it(self):
         with tempfile.TemporaryDirectory() as root:
@@ -55,6 +66,12 @@ class CaptureContractTest(unittest.TestCase):
             self.assertGreater(max(p['y'] for p in survey), 300)  # reaches second room
             self.assertGreater(max(p['z'] for p in survey), 20)  # jump visibly changes height
             self.assertTrue(any(o['name'] == 'ExplosiveBarrel' for o in survey[-1]['objects']))
+            # The first camera should see a room through the internal sector
+            # seams. An opaque midtexture there leaves the center of the image
+            # looking like wall from ceiling to floor despite valid movement.
+            first_rgb = (a / 'observations/single/0000.ppm').read_bytes()
+            self.assertGreater(mean_red_green(first_rgb, 0, 35), 12)
+            self.assertGreater(mean_red_green(first_rgb, 205, 240), 12)
             video = a / 'observations/video/rgb.mkv'
             probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
                                     '-show_entries', 'stream=nb_read_frames', '-of', 'default=nokey=1:noprint_wrappers=1',

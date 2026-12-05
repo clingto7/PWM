@@ -167,19 +167,17 @@ python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
 ```
 
 This command reports observations and abstentions. It is not the #40 gate.
-DA3 scenes currently lack independently labeled doorway/column landmarks, and
-no checked transform binds #31 Doom held-out coordinates to the DA3 grid.
+Doom doorway/column labels and the source-only camera calibration are checked
+by the separate diagnostic below.
 
 ## Standalone DA3 Doom held-out geometry diagnostic
 
-`da3_heldout.py` evaluates a checked DA3 multiview scene against either the
-Doom `survey` or `object_survey` source route and the independent `held_out`
-route. It rechecks
-the scene and observation runs, authenticates the source RGB manifest and
-frames, checks selected source tic/file/hash records against the full
-matching `observations/multi` or `observations/object_multi` capture manifest,
-and verifies the held-out RGB
-manifest against the full engine route and the capture WAD hash. Engine state
+`da3_heldout.py` evaluates a checked DA3 scene from the Doom `survey` or
+`object_survey` multiview package, or from the `video` or `room_video` FFV1
+package, against the independent `held_out` route. It rechecks the scene,
+observation, and applicable video adapter runs; authenticates selected RGB
+frames against their capture package; and verifies the held-out RGB manifest
+against the full engine route and the capture WAD hash. Engine state
 and private doorway/column coordinates are opened only by this evaluation
 command; they are never inputs to DA3 inference or scene construction.
 
@@ -199,7 +197,7 @@ null until a separate acceptance policy supplies thresholds.
 ```sh
 python3 experiments/acceptance/da3_heldout.py \
   path/to/checked-da3-scene-run path/to/checked-da3-observation-run \
-  path/to/object-multiview-rgb/manifest.json path/to/full-doom-capture
+  path/to/checked-source-rgb/manifest.json path/to/full-doom-capture
 ```
 
 This is a standalone diagnostic and is not wired into `run_da3.py`.

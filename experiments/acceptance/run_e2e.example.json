@@ -1,0 +1,16 @@
+{
+  "schema": "pwm.e2e-run.v1",
+  "runtime_python": "/path/to/existing/runtime/python",
+  "edenlive_python": "/path/to/existing/edenlive/python",
+  "edenlive_config": "/path/to/resolved/edenlive.yaml",
+  "edenlive_pythonpath_source": "/path/to/existing/edenlive/source",
+  "edenlive_pythonpath_nvdiffrast": "/path/to/existing/nvdiffrast/target",
+  "pwm_physics_site_packages": "/path/to/existing/physics/site-packages",
+  "prompt_file": "/path/to/pinned/prompt.txt",
+  "sam2_weights": "/path/to/existing/sam2.1-hiera-large",
+  "routes": {
+    "single": {"observations": "/path/to/single/rgb", "actions": "/path/to/actions.json"},
+    "multi": {"observations": "/path/to/multi/rgb", "actions": "/path/to/actions.json"},
+    "video": {"observations": "/path/to/video/frames", "actions": "/path/to/actions.json"}
+  }
+}

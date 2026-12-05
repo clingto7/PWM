@@ -1,5 +1,33 @@
 # Issue #40 read-only acceptance preflight
 
+## Unattended RGB end-to-end driver
+
+`run_e2e.py` runs single-image (#34), multi-image (#32 plus #33), and video
+(#35) routes independently, followed by checked #36 SAM2 object inference and
+#37 EdenLive. Each route entry in `run_e2e.example.json` supplies its RGB
+observation directory and semantic action file. Configure already installed
+runtime and EdenLive Python executables, an existing SAM2 weights directory,
+and pinned resolved EdenLive YAML and prompt files. The driver downloads or
+installs nothing and does not select a GPU. It resolves the object RGB frame
+from that route's stage-chain observation directory and scene anchor evidence,
+and checks its recorded hash against both the scene evidence and source
+observation manifest before #36. Supply existing `edenlive_pythonpath_source`,
+`edenlive_pythonpath_nvdiffrast`, and `pwm_physics_site_packages` directories;
+the first two form the EdenLive `PYTHONPATH`, and the third is exported as
+`PWM_PHYSICS_SITE_PACKAGES` for the EdenLive subprocess and its checker.
+
+```sh
+python3 experiments/acceptance/run_e2e.py run --config CONFIG.json --output OUTPUT
+python3 experiments/acceptance/run_e2e.py check OUTPUT
+```
+
+The output root must be absent or empty. A run writes `manifest.json` even
+when routes fail, preserving completed stage outputs and recording each
+failure so later routes still run. The read-only `check` command verifies
+input, source, and stage output hashes, then reruns the recorded stage
+checkers. Successful stage artifacts are evidence of checker validity, not
+claims that uninspected model behavior is acceptable.
+
 `harness.py` checks the existing single-image (#34), multi-image (#32 with
 separate #33 controller), and video (#35) routes independently. Each row
 requires its own pipeline output, semantic action file, #36 object output,

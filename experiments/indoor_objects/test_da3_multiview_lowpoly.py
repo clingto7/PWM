@@ -40,10 +40,14 @@ class MultiviewLowpolyTests(unittest.TestCase):
 
     def test_missing_provider_keeps_box_fallback_and_records_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp); result,_=self.run_stage(root)
+            root=Path(tmp); result,inputs=self.run_stage(root)
             self.assertEqual(result['status'],'fallback')
             self.assertEqual(result['visual']['type'],'box')
             self.assertIn('unavailable',result['failure'])
+            with patch.object(lowpoly.proxy,'check',return_value={'status':'complete'}):
+                self.assertEqual(lowpoly.check(root/'out',*inputs)['status'],'complete')
+                (root/'out/extra.txt').write_text('unexpected')
+                self.assertEqual(lowpoly.check(root/'out',*inputs)['status'],'failed')
 
     def test_invalid_association_proposal_index_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

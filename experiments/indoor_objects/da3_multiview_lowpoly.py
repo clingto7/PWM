@@ -182,7 +182,13 @@ def check(artifact_dir, association_run, proposal_run, rgb_source, da3_run, scen
         box = proxy_doc['proxy']
         expected_collision = box.get('collision_mesh', {'type':'box',
             'dimensions_m':box.get('dimensions_m'),'center_world_m':box.get('center_world_m')})
-        checks = {'upstream_proxy':upstream.get('status') == 'complete',
+        expected_files = {'artifact.json', 'visual_input.png'}
+        if doc['status'] == 'candidate':
+            expected_files.add('visual_candidate.glb')
+        checks = {'output_inventory':root.is_dir() and
+            {path.name for path in root.iterdir()} == expected_files and
+            all(path.is_file() and not path.is_symlink() for path in root.iterdir()),
+            'upstream_proxy':upstream.get('status') == 'complete',
             'schema':doc.get('schema') == SCHEMA,
             'association_hash':doc['inputs']['association_sha256'] == sha(assoc/'association.json'),
             'proposal_hash':doc['inputs']['proposal_manifest_sha256'] == sha(proposals/'manifest.json'),

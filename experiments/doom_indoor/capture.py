@@ -1,0 +1,180 @@
+"""Deterministic, local ViZDoom indoor RGB capture. No engine truth enters observations."""
+
+import hashlib
+import json
+import os
+import subprocess
+import struct
+import sys
+from pathlib import Path
+
+import vizdoom as vzd
+
+HERE = Path(__file__).resolve().parent
+CELLS = {(x, y) for x in range(3) for y in range(3)} | {(3, 1), (4, 1), (5, 1)} | {(x, y) for x in (5, 6, 7) for y in (1, 2, 3)}
+BUTTONS = [vzd.Button.MOVE_FORWARD, vzd.Button.MOVE_BACKWARD, vzd.Button.MOVE_LEFT,
+           vzd.Button.MOVE_RIGHT, vzd.Button.TURN_LEFT, vzd.Button.TURN_RIGHT, vzd.Button.JUMP]
+ROUTES = {
+    "survey": [(4, 35), (0, 25), (5, 35), (0, 90), (6, 8), (4, 28), (0, 35), (5, 45)],
+    "held_out": [(4, 34), (0, 24), (5, 34), (0, 85), (4, 20), (0, 25), (6, 8)],
+}
+SEED = 31030
+
+
+def wad_bytes():
+    """Build a UDMF map with two rooms, a narrow doorway, an occluding bend and props."""
+    vertices, sectors, sidedefs, linedefs = [], [], [], []
+    vertex_ids = {}
+    cell_ids = {cell: i for i, cell in enumerate(sorted(CELLS))}
+
+    def vertex(x, y):
+        key = (x, y)
+        if key not in vertex_ids:
+            vertex_ids[key] = len(vertices)
+            vertices.append(f"vertex {{ x = {x}; y = {y}; }}")
+        return vertex_ids[key]
+
+    for cell in sorted(CELLS):
+        sectors.append('sector { heightfloor = 0; heightceiling = 128; texturefloor = "FLOOR0_1"; textureceiling = "CEIL1_1"; lightlevel = 192; }')
+    for x, y in sorted(CELLS):
+        # Doom's front side is right of the directed line, so reverse the
+        # counterclockwise cell boundary below.
+        for a, b, neighbor in [((x*128,y*128),((x+1)*128,y*128),(x,y-1)),
+                               (((x+1)*128,y*128),((x+1)*128,(y+1)*128),(x+1,y)),
+                               (((x+1)*128,(y+1)*128),(x*128,(y+1)*128),(x,y+1)),
+                               ((x*128,(y+1)*128),(x*128,y*128),(x-1,y))]:
+            if neighbor in CELLS and cell_ids[neighbor] < cell_ids[(x,y)]:
+                continue
+            front = len(sidedefs)
+            sidedefs.append(f'sidedef {{ sector = {cell_ids[(x,y)]}; texturemiddle = "STARTAN3"; }}')
+            if neighbor in CELLS:
+                back = len(sidedefs)
+                sidedefs.append(f'sidedef {{ sector = {cell_ids[neighbor]}; }}')
+                linedefs.append(f'linedef {{ v1 = {vertex(*b)}; v2 = {vertex(*a)}; sidefront = {front}; sideback = {back}; twosided = true; }}')
+            else:
+                linedefs.append(f'linedef {{ v1 = {vertex(*b)}; v2 = {vertex(*a)}; sidefront = {front}; blocking = true; }}')
+    things = [
+        'thing { x = 64; y = 64; angle = 0; type = 1; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
+        'thing { x = 832; y = 320; angle = 0; type = 2035; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
+        'thing { x = 210; y = 180; angle = 0; type = 2028; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }',
+    ]
+    textmap = '\n'.join(['namespace = "ZDoom";'] + vertices + linedefs + sidedefs + sectors + things).encode()
+    lumps = [(b'MAP01', b''), (b'TEXTMAP', textmap), (b'ENDMAP', b'')]
+    data = bytearray(b'PWAD' + struct.pack('<II', len(lumps), 0))
+    directory = bytearray()
+    for name, content in lumps:
+        directory += struct.pack('<II8s', len(data), len(content), name.ljust(8, b'\0'))
+        data += content
+    struct.pack_into('<I', data, 8, len(data))
+    return bytes(data + directory)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + '\n')
+
+
+def capture(root):
+    root = Path(root)
+    map_data = wad_bytes()
+    scenario = root / 'diagnostics' / 'indoor.wad'
+    scenario.parent.mkdir(parents=True, exist_ok=True)
+    scenario.write_bytes(map_data)
+    pkg = Path(vzd.__file__).parent
+    game = vzd.DoomGame()
+    game.set_doom_game_path(str(pkg / 'freedoom2.wad'))
+    game.set_doom_scenario_path(str(scenario))
+    game.set_doom_map('map01')
+    game.set_screen_resolution(vzd.ScreenResolution.RES_320X240)
+    game.set_screen_format(vzd.ScreenFormat.RGB24)
+    game.set_window_visible(False)
+    game.set_sound_enabled(False)
+    game.set_depth_buffer_enabled(True)
+    game.set_objects_info_enabled(True)
+    game.set_episode_timeout(5000)
+    game.add_game_args('+sv_allowjump 1')
+    game.set_render_weapon(False)
+    for button in BUTTONS:
+        game.add_available_button(button)
+    previous_cwd = Path.cwd()
+    os.chdir(scenario.parent)  # ViZDoom writes _vizdoom.ini in its working directory.
+    game.init()
+    diagnostics = {'scene_sha256': digest(map_data), 'seed': SEED, 'routes': {}, 'engine': 'ViZDoom', 'version': vzd.__version__}
+    try:
+        for route_name, script in ROUTES.items():
+            game.set_seed(SEED)
+            game.new_episode()
+            observations = []
+            action_log = []
+            # Capture initial view and every step; source frame selection is deterministic.
+            expanded = [button for button, tics in script for _ in range(tics)]
+            for step in range(len(expanded) + 1):
+                if step:
+                    button = expanded[step - 1]
+                    game.make_action([int(i == button) for i in range(len(BUTTONS))], 1)
+                    action_log.append({'button': BUTTONS[button].name, 'tics': 1})
+                state = game.get_state()
+                if state is None:
+                    raise RuntimeError(f'episode ended on {route_name} step {step}')
+                rgb = state.screen_buffer.copy()  # RGB24 is HWC in ViZDoom 1.3.x.
+                observations.append((int(game.get_episode_time()), rgb.tobytes()))
+                diagnostics['routes'].setdefault(route_name, []).append({
+                    'tic': int(game.get_episode_time()),
+                    'x': game.get_game_variable(vzd.GameVariable.POSITION_X),
+                    'y': game.get_game_variable(vzd.GameVariable.POSITION_Y),
+                    'z': game.get_game_variable(vzd.GameVariable.POSITION_Z),
+                    'angle': game.get_game_variable(vzd.GameVariable.ANGLE),
+                    'depth_sha256': digest(state.depth_buffer.tobytes()),
+                    'objects': [{'name': o.name, 'x': o.position_x, 'y': o.position_y} for o in state.objects],
+                })
+            selections = {'single': [0], 'multi': [0, 35, 60, 110, 150, len(observations)-1], 'video': list(range(len(observations)))} if route_name == 'survey' else {'held_out': list(range(len(observations)))}
+            for name, indices in selections.items():
+                folder = root / 'observations' / name
+                folder.mkdir(parents=True, exist_ok=True)
+                frames = []
+                for i in indices:
+                    tic, pixels = observations[i]
+                    ppm = b'P6\n320 240\n255\n' + pixels
+                    filename = f'{i:04d}.ppm'
+                    (folder / filename).write_bytes(ppm)
+                    frames.append({'file': filename, 'sha256': digest(ppm), 'tic': tic, 'time_seconds': tic / 35})
+                write_json(folder / 'manifest.json', {
+                    'schema': 'pwm.rgb-observation.v1', 'scene_version': digest(map_data),
+                    'route': route_name, 'seed': SEED, 'camera': {'width': 320, 'height': 240, 'format': 'RGB24', 'fov_degrees': 90, 'pose': 'unknown'},
+                    'actions': action_log[:max(indices)] if indices else [], 'frames': frames,
+                    'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35} if name == 'video' else None,
+                })
+                if name == 'video':
+                    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+                                    '-framerate', '35', '-i', str(folder / '%04d.ppm'),
+                                    '-c:v', 'ffv1', '-level', '3', str(folder / 'rgb.mkv')], check=True)
+    finally:
+        game.close()
+        os.chdir(previous_cwd)
+    write_json(root / 'diagnostics' / 'engine.json', diagnostics)
+
+
+def check(root):
+    root = Path(root)
+    for name in ('single', 'multi', 'video', 'held_out'):
+        folder = root / 'observations' / name
+        manifest = json.loads((folder / 'manifest.json').read_text())
+        assert manifest['schema'] == 'pwm.rgb-observation.v1'
+        assert not ({'depth', 'map', 'engine_state', 'position', 'objects'} & manifest.keys())
+        for frame in manifest['frames']:
+            assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
+        assert all(p.suffix in ('.ppm', '.json', '.mkv') for p in folder.iterdir())
+        if name == 'video':
+            assert (folder / manifest['video']['file']).stat().st_size > 0
+    assert (root / 'diagnostics' / 'engine.json').exists()
+    print('capture check OK')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('capture', 'check'):
+        raise SystemExit('usage: capture.py {capture|check} OUTPUT_DIR')
+    (capture if sys.argv[1] == 'capture' else check)(sys.argv[2])

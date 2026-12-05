@@ -1,0 +1,36 @@
+# Indoor ViZDoom RGB capture (issue #31)
+
+Run with the existing ViZDoom environment and system ffmpeg/ffprobe:
+
+```sh
+/Users/m1zu/ws/vizdoom/.venv/bin/python experiments/doom_indoor/capture.py capture /tmp/pwm31-run
+/Users/m1zu/ws/vizdoom/.venv/bin/python experiments/doom_indoor/capture.py check /tmp/pwm31-run
+/Users/m1zu/ws/vizdoom/.venv/bin/python -m unittest discover -s experiments/doom_indoor -p 'test_*.py'
+```
+
+`capture.py` creates the UDMF scenario from checked-in geometry and uses the
+bundled Freedoom IWAD. The map has two connected rooms, a one-cell doorway,
+a turning corridor, a fixed column and a separate barrel. The survey route
+walks through the doorway and bend, jumps, and faces the barrel. The held-out
+route uses a different action sequence and is never part of `single`, `multi`,
+or `video`. Both start with seed 31030 and the same player start.
+
+The only inference inputs are the directories under `observations/`. Each has
+a manifest with scene SHA-256 version, camera image dimensions and format,
+nominal 90 degree FOV, explicit unknown pose, one-tic actions, frame tic/time,
+and RGB PPM files. `single` has the first frame; `multi` has sparse survey
+frames; `video` has every successive 35 Hz survey frame and a lossless FFV1
+`rgb.mkv` in frame order. A consumer may read `rgb.mkv` at 35 fps or the
+manifest's PPM list in order. `held_out` contains its own continuous frames
+for evaluation only. The video manifest's tic and action list is authoritative
+for aligning decoded frames. ViZDoom's weapon overlay is disabled through
+`set_render_weapon(False)` before engine initialization.
+
+`diagnostics/` contains the generated WAD and `engine.json` with player
+coordinates, angle, object locations and depth hashes. Never pass that
+directory to a reconstruction process. The scene hash in each input manifest
+identifies the version, but cannot recover the map. Engine pose and depth are
+diagnostic truth; the RGB camera pose remains unknown to inference. This
+scenario uses Doom geometry and props, so it does not establish independent
+movable-body physics truth. The local run validates capture and navigation;
+no A800 deployment is performed here.

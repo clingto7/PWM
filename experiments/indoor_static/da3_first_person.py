@@ -3,8 +3,8 @@
 This adapter deliberately treats every missing floor cell as unknown. It never
 fills gaps or converts a bounding box into walkable space. The caller must run
 ``da3_scene_builder.check(scene_path.parent)`` before replaying a production
-scene: this module authenticates the scene file against a replay, but does not
-certify that scene's DA3 observation lineage itself.
+scene. The production run/check entrypoints enforce that check and retain its
+run-manifest hash; :func:`replay` remains a low-level geometry helper.
 """
 
 from __future__ import annotations
@@ -29,6 +29,25 @@ EPS = 1e-8
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _verified_scene_run(scene_path):
+    scene_path = Path(scene_path).resolve()
+    if scene_path.name != 'scene.json':
+        raise ValueError('verified DA3 replay requires a builder scene.json')
+    try:
+        from . import da3_scene_builder
+    except ImportError:
+        import da3_scene_builder
+    run_record = da3_scene_builder.check(scene_path.parent)
+    run_path = scene_path.parent / 'run.json'
+    outputs = run_record.get('outputs') if isinstance(run_record, dict) else None
+    if (not isinstance(run_record, dict) or
+            run_record.get('schema') != 'pwm.da3-indoor-static-scene-run.v1' or
+            run_record.get('status') != 'complete' or
+            not isinstance(outputs, dict) or outputs.get('scene.json') != sha(scene_path)):
+        raise ValueError('DA3 scene builder checker returned invalid lineage')
+    return run_path.resolve(), sha(run_path), run_record
 
 
 def _dot(a, b):
@@ -280,13 +299,16 @@ def run(scene_path, actions_path, output):
                                            (scene_path, actions_path, output))
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
+    scene_run_path, scene_run_hash, scene_run = _verified_scene_run(scene_path)
     scene = json.loads(scene_path.read_text())
     actions = json.loads(actions_path.read_text())
     artifact = replay(scene, actions)
     output.mkdir(parents=True, exist_ok=True)
     artifact.update(scene_path=str(scene_path), scene_sha256=sha(scene_path),
                     actions_path=str(actions_path), actions_sha256=sha(actions_path),
-                    scene_provenance='caller_must_verify_with_da3_scene_builder_check')
+                    scene_builder_run_path=str(scene_run_path),
+                    scene_builder_run_sha256=scene_run_hash,
+                    scene_builder_schema=scene_run['schema'])
     (output / 'replay.json').write_text(json.dumps(artifact, sort_keys=True, indent=2) + '\n')
     (output / 'manifest.json').write_text(json.dumps({'schema': SCHEMA,
         'outputs_sha256': {'replay.json': sha(output / 'replay.json')}},
@@ -309,12 +331,23 @@ def check(output):
                               {'replay.json': sha(output / 'replay.json')}),
               'scene_hash': scene_path.is_file() and sha(scene_path) == record.get('scene_sha256'),
               'actions_hash': actions_path.is_file() and sha(actions_path) == record.get('actions_sha256'),
+              'scene_builder_lineage': False,
               'deterministic_replay': False}
+    try:
+        run_path, run_hash, scene_run = _verified_scene_run(scene_path)
+        checks['scene_builder_lineage'] = (
+            str(run_path) == record.get('scene_builder_run_path') and
+            run_hash == record.get('scene_builder_run_sha256') and
+            scene_run.get('schema') == record.get('scene_builder_schema'))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        checks['scene_builder_lineage'] = False
     if checks['scene_hash'] and checks['actions_hash']:
         expected = replay(json.loads(scene_path.read_text()), json.loads(actions_path.read_text()))
         expected.update(scene_path=str(scene_path), scene_sha256=sha(scene_path),
                         actions_path=str(actions_path), actions_sha256=sha(actions_path),
-                        scene_provenance='caller_must_verify_with_da3_scene_builder_check')
+                        scene_builder_run_path=record.get('scene_builder_run_path'),
+                        scene_builder_run_sha256=record.get('scene_builder_run_sha256'),
+                        scene_builder_schema=record.get('scene_builder_schema'))
         checks['deterministic_replay'] = record == expected
     return {'schema': CHECK_SCHEMA, 'passed': all(checks.values()), 'checks': checks}
 

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Unattended local DA3 route runner and evidence manifest for issue #40."""
+"""Unattended local DA3 route runner and evidence manifest for issue #40.
+
+Optional multiview object replay/frames are externally prepared development
+evidence. This runner does not generate them; they must bind to the exact scene
+produced by this run, which generally requires preparing them against that
+scene separately. They do not form an unattended object-generation route.
+"""
 from __future__ import annotations
 
 import argparse
@@ -76,6 +82,7 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
     }
     manifest_path = output / "manifest.json"
     _write(manifest_path, manifest)
+    current_stage = "da3_chain"
     try:
         chain_dir = output / "chain"
         tick = time.perf_counter()
@@ -100,6 +107,19 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         if result.get("status") != "complete":
             raise RuntimeError(f"{route} DA3 chain failed: {result.get('failure', result.get('status'))}")
 
+        current_stage = "chain_check"
+        tick = time.perf_counter()
+        chain_check = ROUTES[route].check(chain_dir)
+        manifest["stages"]["chain_check"] = {
+            "status": "complete" if chain_check.get("passed") is True else "failed",
+            "elapsed_s": round(time.perf_counter() - tick, 6),
+            "passed": chain_check.get("passed") is True,
+            "result": chain_check,
+        }
+        if chain_check.get("passed") is not True:
+            raise RuntimeError(f"{route} DA3 route checker rejected output: {chain_check}")
+
+        current_stage = "acceptance"
         if route == "video":
             scene_run, replay_run, proxy_run = chain_dir / "da3_chain" / "scene", chain_dir / "da3_chain" / "replay", chain_dir / "da3_chain" / "proxy"
         else:
@@ -119,7 +139,7 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         manifest["status"] = "complete"
     except Exception as exc:
         manifest["status"] = "failed"
-        manifest["failure"] = {"stage": "acceptance" if "acceptance" in manifest["stages"] or (output / "acceptance.json").exists() else "da3_chain",
+        manifest["failure"] = {"stage": current_stage,
                                 "type": type(exc).__name__, "reason": str(exc)}
         if "da3_chain" not in manifest["stages"]:
             manifest["stages"]["da3_chain"] = {"status": "failed"}
@@ -147,8 +167,10 @@ def main() -> None:
     parser.add_argument("weights", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-    parser.add_argument("--multiview-object-replay", type=Path)
-    parser.add_argument("--multiview-object-frames", type=Path)
+    parser.add_argument("--multiview-object-replay", type=Path,
+                        help="external development replay bound to this run's multiview scene (not generated here)")
+    parser.add_argument("--multiview-object-frames", type=Path,
+                        help="external development frames bound to the supplied replay and this run's scene")
     args = parser.parse_args()
     result = run(args.route, args.rgb, args.actions, args.weights, args.output, args.device,
                  object_replay=args.multiview_object_replay,

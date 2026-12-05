@@ -36,12 +36,15 @@ class RouteRunnerTests(unittest.TestCase):
             return {"status": "complete"}
 
         with patch.object(run_da3.da3_single_chain, "run", fake_chain), \
+             patch.object(run_da3.da3_single_chain, "check", return_value={"passed": True, "checks": {"lineage": True}}) as check, \
              patch.object(run_da3.da3, "evaluate", return_value={"valid": True, "observations": {}}) as accept:
             result = run_da3.run("single", self.rgb, self.actions, self.weights, output, "cpu")
 
         self.assertEqual("complete", result["status"])
         self.assertEqual("complete", result["stages"]["da3_chain"]["status"])
         self.assertEqual(1, len(calls))
+        check.assert_called_once()
+        self.assertEqual("complete", result["stages"]["chain_check"]["status"])
         accept.assert_called_once()
         self.assertTrue(result["outputs"])
         self.assertEqual(json.loads((output / "manifest.json").read_text()), result)
@@ -53,6 +56,28 @@ class RouteRunnerTests(unittest.TestCase):
             result = run_da3.run("single", self.rgb, self.actions, self.weights, output)
         self.assertEqual("failed", result["status"])
         self.assertEqual("da3_chain", result["failure"]["stage"])
+        accept.assert_not_called()
+
+    def test_route_checker_rejection_skips_acceptance(self):
+        output = self.root / "out"
+
+        def fake_chain(rgb, actions, weights, dest, device, **kwargs):
+            for name in ("scene", "replay", "proxy"):
+                folder = dest / name
+                folder.mkdir(parents=True)
+                (folder / "artifact.json").write_text("{}")
+            (dest / "chain.json").write_text('{"status":"complete"}')
+            return {"status": "complete"}
+
+        rejected = {"passed": False, "checks": {"video_lineage": False}}
+        with patch.object(run_da3.da3_single_chain, "run", fake_chain), \
+             patch.object(run_da3.da3_single_chain, "check", return_value=rejected), \
+             patch.object(run_da3.da3, "evaluate") as accept:
+            result = run_da3.run("single", self.rgb, self.actions, self.weights, output)
+        self.assertEqual("failed", result["status"])
+        self.assertEqual("chain_check", result["failure"]["stage"])
+        self.assertEqual("failed", result["stages"]["chain_check"]["status"])
+        self.assertEqual(rejected, result["stages"]["chain_check"]["result"])
         accept.assert_not_called()
 
     def test_object_evidence_requires_pair_and_multiview_route(self):

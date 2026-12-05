@@ -112,7 +112,12 @@ through the same two spatial resizes with nearest-neighbor sampling. Missing
 processed pixels, a different frame, unsupported dimensions, or any mismatch
 causes abstention. The proxy uses only backprojected DA3 depth and the
 authenticated scene floor/static voxel data. Mobility is conservative; if
-ground support or clearance is uncertain, it remains static.
+ground support or clearance is uncertain, it remains static. It only marks a
+proxy movable when the scene explicitly records that the selected object mask
+was excluded from static occupancy; otherwise it records a static proxy because
+the depth reconstruction may already contain the object as static voxels. Depth
+points are transformed with DA3's first-camera shared-world adapter and the
+scene's `source.eye_height_calibration.depth_to_scene_scale` when declared.
 
 ```sh
 python3 experiments/indoor_objects/da3_mask_proxy.py run \

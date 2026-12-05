@@ -72,13 +72,37 @@ class DA3MaskProxyTests(unittest.TestCase):
         depth = np.broadcast_to(1.7 + 0.01 * cols, (height, width)).copy()
         k = np.array([[40., 0, 20.], [0, 40., 20.], [0, 0, 1.]])
         extrinsics = np.concatenate((np.eye(3), np.zeros((3, 1))), axis=1)
-        proxy = _proxy(mask, depth, k, extrinsics, np.array([0., 1., 0., 0.]), set(), .1)
+        proxy = _proxy(mask, depth, k, extrinsics, np.array([0., 1., 0., 0.]), set(), .1,
+                       static_excludes_mask=True)
         self.assertTrue(proxy['movable'])
         self.assertGreater(proxy['dimensions_m'][1], .1)
         self.assertGreater(proxy['floor_support_fraction'], .12)
         blocked = _proxy(mask, depth, k, extrinsics, np.array([0., 1., 0., 0.]),
-                         {(0, 20, 0)}, .1)
+                         {(0, 20, 0)}, .1, static_excludes_mask=True)
         self.assertFalse(blocked['movable'])
+
+    def test_nonidentity_extrinsics_use_first_camera_and_scene_scale(self):
+        h = w = 40
+        mask = np.zeros((h, w), dtype=bool)
+        mask[5:35, 5:35] = True
+        cols = np.arange(w, dtype=np.float64)[None, :]
+        depth = np.broadcast_to(1.7 + 0.01 * cols, (h, w)).copy()
+        k = np.array([[40., 0, 20.], [0, 40., 20.], [0, 0, 1.]])
+        identity = np.concatenate((np.eye(3), np.zeros((3, 1))), axis=1)
+        angle = np.deg2rad(31)
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0.],
+                             [np.sin(angle), np.cos(angle), 0.], [0., 0., 1.]])
+        transformed = np.concatenate((rotation, np.array([[2.], [-3.], [4.]])), axis=1)
+        base = _proxy(mask, depth, k, identity, np.array([0., 1., 0., 0.]), set(), .1)
+        calibrated = _proxy(mask, depth, k, transformed, np.array([0., 1., 0., 0.]),
+                            set(), .1, depth_to_scene_scale=2.5)
+        np.testing.assert_allclose(calibrated['dimensions_m'],
+                                   np.asarray(base['dimensions_m']) * 2.5, atol=1e-4)
+        np.testing.assert_allclose(calibrated['center_world_m'],
+                                   np.asarray(base['center_world_m']) * 2.5, atol=1e-4)
+        self.assertFalse(calibrated['movable'])
+        self.assertEqual(calibrated['mobility_reason'],
+                         'scene_does_not_prove_object_voxels_excluded')
 
     def test_static_floor_mask_does_not_become_object_proxy(self):
         h = w = 48
@@ -95,8 +119,15 @@ class DA3MaskProxyTests(unittest.TestCase):
         path = self.root / 'proxy.json'
         artifact = {'schema': 'pwm.da3-sam-object-proxy.v1', 'evidence': 'fixture'}
         path.write_text(json.dumps(artifact))
-        with mock.patch('da3_mask_proxy.build', return_value=artifact):
+        scratch_parents = []
+
+        def fake_build(_object, _da3, _scene, output):
+            scratch_parents.append(Path(output).parent.parent)
+            return artifact
+
+        with mock.patch('da3_mask_proxy.build', side_effect=fake_build):
             self.assertTrue(check(path, 'object-run', 'da3-run', 'scene.json')['checks']['recomputed'])
+        self.assertEqual(scratch_parents, [path.parent.resolve()])
         artifact['evidence'] = 'tampered'
         path.write_text(json.dumps(artifact))
         with mock.patch('da3_mask_proxy.build', return_value={

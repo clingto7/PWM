@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -168,7 +169,8 @@ def _processed_rgb(da3_run: Path, frame_name: str, process_res: int) -> tuple[np
 
 def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
            extrinsics: np.ndarray, floor_plane: np.ndarray, static_voxels: set,
-           voxel_size: float) -> dict:
+           voxel_size: float, depth_to_scene_scale: float = 1.0,
+           static_excludes_mask: bool = False) -> dict:
     """Backproject object pixels and infer floor-relative box bounds."""
     if mask.shape != depth.shape:
         raise ValueError('aligned SAM mask and DA3 depth dimensions differ')
@@ -192,9 +194,8 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
     pixels = np.stack((xs, ys, np.ones_like(xs)), axis=1).astype(np.float64)
     camera = (pixels @ np.linalg.inv(intrinsics).T) * values[:, None]
     # DA3 shared-world transform uses OpenCV camera points and frame-0 w2c.
-    rotation, translation = extrinsics[:, :3], extrinsics[:, 3]
-    anchor_cv = (camera - translation) @ rotation
-    world = anchor_cv * np.array([1.0, -1.0, 1.0])
+    world = da3_geometry.camera_to_shared_world(camera[None], extrinsics[None])[0]
+    world *= depth_to_scene_scale
     plane = np.asarray(floor_plane, dtype=np.float64)
     normal = plane[:3] / np.linalg.norm(plane[:3])
     signed = world @ normal + plane[3] / np.linalg.norm(plane[:3])
@@ -230,7 +231,16 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
                           for x in range(footprint_x[0], footprint_x[1] + 1)
                           for z in range(footprint_z[0], footprint_z[1] + 1)
                           for h in range(0, int(math.ceil(dims[1] / voxel_size)) + 1))
-    movable = support_fraction >= 0.12 and not overlaps_static and len(values) >= 24
+    movable = (static_excludes_mask and support_fraction >= 0.12 and
+               not overlaps_static and len(values) >= 24)
+    if overlaps_static:
+        mobility_reason = 'object_voxels_may_be_included_in_static_scene'
+    elif not static_excludes_mask:
+        mobility_reason = 'scene_does_not_prove_object_voxels_excluded'
+    elif movable:
+        mobility_reason = 'supported_clearance_and_explicit_static_exclusion'
+    else:
+        mobility_reason = 'uncertain_support_or_static_geometry_overlap'
     return {
         'shape': 'axis_aligned_box_proxy',
         'dimensions_m': [round(float(v), 5) for v in dims],
@@ -239,8 +249,7 @@ def _proxy(mask: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
         'depth_samples': int(len(values)),
         'depth_median': round(median, 6),
         'movable': bool(movable),
-        'mobility_reason': ('supported_clearance_no_static_voxel_overlap'
-                            if movable else 'uncertain_or_intersects_static_geometry'),
+        'mobility_reason': mobility_reason,
     }
 
 
@@ -273,12 +282,29 @@ def build(object_run: str | Path, da3_run: str | Path, scene_path: str | Path,
     if floor.shape != (4,) or not np.isfinite(floor).all():
         raise ValueError('DA3 scene has no valid floor plane')
     static = scene.get('static_geometry', {})
+    source_metadata = scene.get('source', {})
+    if not isinstance(static, dict) or not isinstance(source_metadata, dict):
+        raise ValueError('DA3 scene source and static_geometry must be objects')
     voxel_size = float(static.get('voxel_size_m', 0))
     if voxel_size <= 0:
         raise ValueError('DA3 scene has no valid static voxel scale')
     static_voxels = {tuple(map(int, row)) for row in static.get('voxels_xzh', [])}
+    calibration = source_metadata.get('eye_height_calibration')
+    if calibration is None:
+        # This DA3 scene builder writes depth and its floor plane in validated
+        # metric units directly; older scene contracts have no extra scale.
+        depth_to_scene_scale = 1.0
+    else:
+        if not isinstance(calibration, dict):
+            raise ValueError('scene eye_height_calibration must be an object')
+        depth_to_scene_scale = float(calibration.get('depth_to_scene_scale', 0))
+        if not np.isfinite(depth_to_scene_scale) or depth_to_scene_scale <= 0:
+            raise ValueError('scene eye-height depth_to_scene_scale must be positive and finite')
+    excluded_mask_hash = static.get('excluded_object_mask_sha256')
+    static_excludes_mask = excluded_mask_hash == inference.get('selected_mask_pixels_sha256')
     proxy = _proxy(aligned, depth, prediction.intrinsics[0], prediction.extrinsics[0],
-                   floor, static_voxels, voxel_size)
+                   floor, static_voxels, voxel_size, depth_to_scene_scale,
+                   static_excludes_mask)
     result = {
         'schema': SCHEMA,
         'inputs': {'object_replay_sha256': sha(object_run / 'replay.json'),
@@ -294,6 +320,8 @@ def build(object_run: str | Path, da3_run: str | Path, scene_path: str | Path,
                       'first_resize_wh': list(first_size), 'depth_size_wh': list(final_size),
                       'processed_rgb_match': 'exact_uint8',
                       'selected_mask_pixels_sha256': inference['selected_mask_pixels_sha256'],
+                      'depth_to_scene_scale': depth_to_scene_scale,
+                      'static_scene_excludes_object_mask': static_excludes_mask,
                       'aligned_mask_pixels': int(aligned.sum())},
         'proxy': proxy,
     }
@@ -306,7 +334,8 @@ def check(artifact_path: str | Path, object_run: str | Path, da3_run: str | Path
           scene_path: str | Path) -> dict:
     artifact_path = Path(artifact_path)
     recorded = json.loads(artifact_path.read_text())
-    with __import__('tempfile').TemporaryDirectory() as temp:
+    with tempfile.TemporaryDirectory(
+            prefix='.da3-mask-proxy-check-', dir=artifact_path.resolve().parent) as temp:
         expected = build(object_run, da3_run, scene_path, Path(temp) / 'proxy.json')
     checks = {'schema': recorded.get('schema') == SCHEMA and expected['schema'] == SCHEMA,
               'recomputed': recorded == expected}

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from PIL import Image
@@ -39,6 +40,59 @@ class VideoAdapterTest(unittest.TestCase):
             'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35}}
         (observations / 'manifest.json').write_text(json.dumps(manifest))
         return observations
+
+    def failed_run(self, root, fail_stage):
+        observations = self.package(root)
+        actions = root / 'actions.json'
+        actions.write_text(json.dumps({'actions': [{'dt_s': 0.1, 'forward': 0.0}]}))
+        output = root / 'failed'
+        with patch.object(video, 'load_module', side_effect=lambda name, path:
+                type('Indoor', (), {'image_inputs': staticmethod(lambda folder: ({}, [], {})),
+                    'VERSION': 'fixture',
+                    'infer_scene': staticmethod(lambda *args: (_ for _ in ()).throw(ValueError('genuine scene failure'))),
+                    'save_json': staticmethod(lambda *args: None), 'write_obj': staticmethod(lambda scene: '')})()
+                if fail_stage == 'scene' else
+                type('Modules', (), {'image_inputs': staticmethod(lambda folder: ({'camera': {'fixture': True}}, [], {})),
+                    'VERSION': 'fixture',
+                    'infer_scene': staticmethod(lambda *args: {'scene': True}),
+                    'save_json': staticmethod(lambda path, data: Path(path).write_text(json.dumps(data))),
+                    'write_obj': staticmethod(lambda scene: 'mesh')})() if 'indoor' in name else
+                type('Controller', (), {'run': staticmethod(lambda *args: (_ for _ in ()).throw(ValueError('genuine controller failure')))})()):
+            with self.assertRaisesRegex(ValueError, 'genuine'):
+                video.run(observations, actions, output)
+        return observations, actions, output
+
+    def test_scene_failure_has_authenticated_read_only_failure_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observations, actions, output = self.failed_run(root, 'scene')
+            before = {path: path.read_bytes() for path in output.rglob('*') if path.is_file()}
+            report = video.check(output)
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['stage'], 'scene_inference')
+            self.assertEqual(report['error']['message'], 'genuine scene failure')
+            self.assertTrue(all(report['checks'].values()))
+            self.assertEqual(before, {path: path.read_bytes() for path in output.rglob('*') if path.is_file()})
+            self.assertEqual(json.loads((output / 'failure.json').read_text())['actions']['sha256'],
+                             hashlib.sha256(actions.read_bytes()).hexdigest())
+            self.assertTrue((output / 'decoded_observations' / 'manifest.json').is_file())
+            (output / 'decoded_observations' / '00000.ppm').write_bytes(b'tampered')
+            self.assertFalse(video.check(output)['checks']['partial_output_hashes'])
+
+    def test_controller_failure_has_authenticated_scene_partial(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _, _, output = self.failed_run(root, 'controller')
+            report = video.check(output)
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['stage'], 'controller_replay')
+            self.assertEqual(report['error']['message'], 'genuine controller failure')
+            self.assertTrue(all(report['checks'].values()))
+            self.assertTrue((output / 'reconstruction' / 'scene' / 'scene.json').is_file())
+            self.assertTrue((output / 'actions.json').is_file())
+            (output / 'actions.json').write_text('{}')
+            tampered = video.check(output)
+            self.assertFalse(tampered['checks']['action_hash'])
 
     def test_decodes_all_frames_in_chronological_order(self):
         with tempfile.TemporaryDirectory() as temporary:

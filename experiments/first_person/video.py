@@ -22,6 +22,7 @@ INDOOR = REPO / 'experiments' / 'indoor_static' / 'run.py'
 CONTROLLER = HERE / 'controller.py'
 SCHEMA = 'pwm.first-person-video.v1'
 CHECK_SCHEMA = 'pwm.first-person-video-check.v1'
+FAILURE_SCHEMA = 'pwm.first-person-video-failure.v1'
 MAX_RECONSTRUCTION_FRAMES = 12
 TIME_TOLERANCE_S = 1e-6
 
@@ -166,6 +167,28 @@ def output_inventory_matches(output, actual_files, actual_directories, hashes, r
                     for name, digest in hashes.items()))
 
 
+def write_failure(output, stage, error, source_path, actions_path):
+    """Persist authenticated provenance as each stage begins and fails."""
+    excluded = {'failure.json', 'manifest.json', 'actions.json'}
+    files = {str(path.relative_to(output)): sha(path) for path in sorted(output.rglob('*'))
+             if path.is_file() and path.name not in excluded}
+    ledger = {'schema': FAILURE_SCHEMA, 'status': 'failed', 'stage': stage,
+              'error': {'type': type(error).__name__, 'message': str(error)},
+              'source': {'observation_directory': str(source_path),
+                         'manifest_sha256': sha(source_path / 'manifest.json'),
+                         'video_sha256': sha(source_path / 'rgb.mkv') if (source_path / 'rgb.mkv').is_file() else None},
+              'actions': {'file': str(actions_path), 'sha256': sha(actions_path)},
+              'partial_actions_sha256': (sha(output / 'actions.json')
+                                         if (output / 'actions.json').is_file() else None),
+              'partial_outputs_sha256': files}
+    (output / 'failure.json').write_text(json.dumps(ledger, sort_keys=True, indent=2) + '\n')
+    manifest_files = dict(files)
+    manifest_files.pop('actions.json', None)
+    manifest_files['failure.json'] = sha(output / 'failure.json')
+    (output / 'manifest.json').write_text(json.dumps({'schema': SCHEMA, 'status': 'failed',
+        'outputs_sha256': manifest_files}, sort_keys=True, indent=2) + '\n')
+
+
 def select_frames(images, source_frames, limit=MAX_RECONSTRUCTION_FRAMES):
     """Select nearby overlap pairs distributed over the complete chronology."""
     count = len(images)
@@ -189,20 +212,29 @@ def select_frames(images, source_frames, limit=MAX_RECONSTRUCTION_FRAMES):
 
 
 def run(observations, actions_path, output):
+    observations = Path(observations).resolve()
+    actions_path, output = Path(actions_path).resolve(), Path(output).resolve()
     observations, manifest, video_path, all_images, all_source_frames = read_source(observations)
     selected_indices, images, source_frames = select_frames(all_images, all_source_frames)
-    actions_path, output = Path(actions_path).resolve(), Path(output).resolve()
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
     action_doc = json.loads(actions_path.read_text())
     if not isinstance(action_doc.get('actions'), list) or not action_doc['actions']:
         raise ValueError('semantic action script must contain a nonempty #33 actions list')
     output.mkdir(parents=True, exist_ok=True)
+    stage = 'adapted_input'
+    write_failure(output, stage, RuntimeError('run in progress'), observations, actions_path)
     adapted = output / 'decoded_observations'
-    write_observation(manifest, images, source_frames, adapted)
-    indoor = load_module('pwm35_indoor_static', INDOOR)
-    adapted_manifest, decoded_images, input_hashes = indoor.image_inputs(adapted)
-    scene = indoor.infer_scene(adapted_manifest, decoded_images, input_hashes)
+    try:
+        write_observation(manifest, images, source_frames, adapted)
+        stage = 'scene_inference'
+        write_failure(output, stage, RuntimeError('run in progress'), observations, actions_path)
+        indoor = load_module('pwm35_indoor_static', INDOOR)
+        adapted_manifest, decoded_images, input_hashes = indoor.image_inputs(adapted)
+        scene = indoor.infer_scene(adapted_manifest, decoded_images, input_hashes)
+    except Exception as error:
+        write_failure(output, stage, error, observations, actions_path)
+        raise
     reconstruction = output / 'reconstruction'
     (reconstruction / 'scene').mkdir(parents=True)
     indoor.save_json(reconstruction / 'scene' / 'scene.json', scene)
@@ -218,8 +250,14 @@ def run(observations, actions_path, output):
     # The controller receives exactly the reconstructed #32 scene contract.
     action_file = output / 'actions.json'
     action_file.write_text(json.dumps(action_doc, sort_keys=True, indent=2) + '\n')
-    controller = load_module('pwm35_controller', CONTROLLER)
-    controller.run(output / 'reconstruction' / 'scene' / 'scene.json', action_file, output / 'semantic_replay')
+    stage = 'controller_replay'
+    try:
+        write_failure(output, stage, RuntimeError('run in progress'), observations, actions_path)
+        controller = load_module('pwm35_controller', CONTROLLER)
+        controller.run(output / 'reconstruction' / 'scene' / 'scene.json', action_file, output / 'semantic_replay')
+    except Exception as error:
+        write_failure(output, stage, error, observations, actions_path)
+        raise
     artifact = {'schema': SCHEMA, 'source': {'observation_directory': str(observations),
         'manifest_sha256': sha(observations / 'manifest.json'), 'video_file': video_path.name,
         'video_sha256': sha(video_path), 'codec': 'ffv1', 'fps': 35,
@@ -243,12 +281,42 @@ def run(observations, actions_path, output):
              if path.is_file() and path != output / 'manifest.json'}
     (output / 'manifest.json').write_text(json.dumps({'schema': SCHEMA, 'outputs_sha256': files},
                                                      sort_keys=True, indent=2) + '\n')
+    (output / 'failure.json').unlink(missing_ok=True)
     return artifact
 
 
 def check(output):
     output = Path(output).resolve()
     manifest = json.loads((output / 'manifest.json').read_text())
+    if manifest.get('status') == 'failed' or (output / 'failure.json').exists():
+        failure_path = output / 'failure.json'
+        try:
+            failure = json.loads(failure_path.read_text())
+            hashes = manifest.get('outputs_sha256', {})
+            actual = {str(path.relative_to(output)): sha(path) for path in output.rglob('*')
+                      if path.is_file() and path.name not in {'failure.json', 'manifest.json', 'actions.json'}}
+            source = failure.get('source', {})
+            actions = failure.get('actions', {})
+            source_dir = Path(source.get('observation_directory', '/missing'))
+            source_ok = (sha(source_dir / 'manifest.json') == source.get('manifest_sha256')
+                         and (source.get('video_sha256') is None or
+                              sha(source_dir / 'rgb.mkv') == source.get('video_sha256')))
+            actions_ok = (sha(Path(actions.get('file', '/missing'))) == actions.get('sha256')
+                          and (failure.get('partial_actions_sha256') is None or
+                               sha(output / 'actions.json') == failure.get('partial_actions_sha256')))
+            checks = {'failure_schema': failure.get('schema') == FAILURE_SCHEMA,
+                      'failure_status': failure.get('status') == 'failed',
+                      'failure_manifest_hash': hashes.get('failure.json') == sha(failure_path),
+                      'partial_output_hashes': failure.get('partial_outputs_sha256') == actual
+                          and all(hashes.get(name) == digest for name, digest in actual.items())
+                          and (failure.get('partial_actions_sha256') is None or
+                               failure.get('partial_actions_sha256') == sha(output / 'actions.json')),
+                      'source_hashes': source_ok, 'action_hash': actions_ok}
+            return {'schema': CHECK_SCHEMA, 'passed': False, 'status': 'failed',
+                    'stage': failure.get('stage'), 'error': failure.get('error'), 'checks': checks}
+        except (OSError, ValueError, TypeError):
+            return {'schema': CHECK_SCHEMA, 'passed': False, 'status': 'failed',
+                    'checks': {'failure_ledger': False}}
     artifact = json.loads((output / 'source.json').read_text())
     files = {str(path.relative_to(output)) for path in output.rglob('*') if path.is_file()}
     directories = {str(path.relative_to(output)) for path in output.rglob('*') if path.is_dir()}

@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import tempfile
 from pathlib import Path
 
@@ -12,11 +11,12 @@ import numpy as np
 
 try:
     from ..indoor_static import da3_geometry, da3_observation, da3_scene_builder
+    from . import da3_mask_proxy, object_physics
 except ImportError:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'indoor_static'))
-    from da3_geometry import backproject_depth, camera_to_shared_world, load_prediction
     import da3_geometry, da3_observation, da3_scene_builder
+    import da3_mask_proxy, object_physics
 
 SCHEMA = 'pwm.da3-multiview-object-proxy.v1'
 CHECK_SCHEMA = 'pwm.da3-multiview-object-proxy-check.v1'
@@ -31,11 +31,7 @@ def sha(path: Path) -> str:
 
 
 def _positive_cells(low: float, high: float, size: float) -> tuple[int, ...]:
-    if high <= low:
-        return ()
-    first = math.floor(low / size)
-    last = math.ceil(high / size) - 1
-    return tuple(range(first, last + 1))
+    return da3_mask_proxy._positive_volume_cells(low, high, size)
 
 
 def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels: set,
@@ -45,26 +41,24 @@ def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels:
     points_by_frame = []
     total_kept = 0
     frame_counts = []
-    frame_floor_support = []
     for i, (frame_mask, depth, intrinsics) in enumerate(zip(mask, prediction.depth, prediction.intrinsics)):
         ys, xs = np.nonzero(frame_mask)
         vals = depth[ys, xs]
         valid = np.isfinite(vals) & (vals > 0)
         ys, xs, vals = ys[valid], xs[valid], vals[valid]
         if len(vals) < 12:
-            frame_counts.append(0); frame_floor_support.append(0.0); points_by_frame.append(np.empty((0,3))); continue
+            frame_counts.append(0); points_by_frame.append(np.empty((0,3))); continue
         med = float(np.median(vals)); mad = float(np.median(np.abs(vals-med)))
         keep = np.abs(vals-med) <= max(0.08, 3.5 * 1.4826 * mad)
         ys, xs, vals = ys[keep], xs[keep], vals[keep]
         if len(vals) < 12:
-            frame_counts.append(0); frame_floor_support.append(0.0); points_by_frame.append(np.empty((0,3))); continue
+            frame_counts.append(0); points_by_frame.append(np.empty((0,3))); continue
         inv = np.linalg.inv(intrinsics)
         rays = np.stack((xs * inv[0, 0] + ys * inv[0, 1] + inv[0, 2],
                          xs * inv[1, 0] + ys * inv[1, 1] + inv[1, 2],
                          xs * inv[2, 0] + ys * inv[2, 1] + inv[2, 2]), axis=1).astype(float)
         points_by_frame.append(rays * vals[:, None])
         frame_counts.append(len(vals)); total_kept += len(vals)
-        frame_floor_support.append(float(np.mean(vals <= 0)))
     if sum(c >= 12 for c in frame_counts) < 2 or total_kept < 24:
         return {'shape':'axis_aligned_box_proxy','status':'immovable','movable':False,
                 'mobility_reason':'insufficient_multiview_depth_support','depth_samples':total_kept}
@@ -72,7 +66,7 @@ def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels:
     counts = [len(p) for p in points_by_frame]; width = max(counts)
     padded = np.zeros((len(counts), width, 3), dtype=np.float64)
     for i, p in enumerate(points_by_frame): padded[i,:len(p)] = p
-    world_padded = camera_to_shared_world(padded, prediction.extrinsics)
+    world_padded = da3_geometry.camera_to_shared_world(padded, prediction.extrinsics)
     world = np.concatenate([world_padded[i,:n] for i,n in enumerate(counts) if n], axis=0) * scale
     plane = np.asarray(floor_plane, dtype=float); normal = plane[:3] / np.linalg.norm(plane[:3]); offset = plane[3] / np.linalg.norm(plane[:3])
     heights = world[:,0]*normal[0] + world[:,1]*normal[1] + world[:,2]*normal[2] + offset
@@ -109,7 +103,8 @@ def _infer(mask: np.ndarray, prediction, floor_plane: np.ndarray, static_voxels:
         'footprint_floor_cells':len(footprint),'depth_samples':total_kept,
         'supporting_frames':sum(c>=12 for c in frame_counts),'per_frame_depth_samples':frame_counts,
         'movable':movable,'mobility_reason':reason,
-        'mass_kg':8.0 if movable else None,'friction':0.6 if movable else None,
+        'mass_kg':round(float(np.prod(dims)) * object_physics.MASS_DENSITY, 5) if movable else None,
+        'friction':object_physics.FRICTION if movable else None,
         'visual_mesh':{'type':'box','dimensions_m':np.round(dims,5).tolist(),'center_world_m':np.round(center_world,5).tolist()},
         'collision_mesh':{'type':'box','dimensions_m':np.round(dims,5).tolist(),'center_world_m':np.round(center_world,5).tolist()}}
 

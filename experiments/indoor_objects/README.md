@@ -60,6 +60,22 @@ The checker recomputes the association from authenticated inputs. An
 object can move; movement still requires a supported collision proxy and
 contact replay. An `abstained` result is retained as a pipeline failure.
 
+`da3_multiview_object_proxy.py` builds one floor-relative box from the checked
+associated masks and a checked scene that excluded them in every frame. It
+backprojects the selected depths in the shared DA3 frame, applies the scene
+scale once, and checks static voxel clearance and complete observed floor
+support. Uncertain geometry is recorded as `immovable` rather than forced into
+a dynamic body. Its `check` command recomputes the proxy from the same inputs.
+
+```sh
+python3 -m experiments.indoor_objects.da3_multiview_object_proxy run \
+  path/to/association path/to/framewise-proposals path/to/sparse-rgb \
+  path/to/da3-observation path/to/excluded-scene path/to/object-proxy.json
+python3 -m experiments.indoor_objects.da3_multiview_object_proxy check \
+  path/to/object-proxy.json path/to/association path/to/framewise-proposals \
+  path/to/sparse-rgb path/to/da3-observation path/to/excluded-scene
+```
+
 `object_physics.py` consumes a saved #32 `scene.json`, its anchor RGB image, a
 semantic action script, and optionally class-agnostic mask proposals. It does
 not read Doom/source-engine state, depth, or per-scene object labels. The

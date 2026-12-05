@@ -1,13 +1,10 @@
 import unittest
 from types import SimpleNamespace
-from pathlib import Path
-import sys
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'indoor_static'))
-from da3_geometry import _validate_prediction
-from da3_multiview_object_proxy import _infer, _positive_cells
+from experiments.indoor_static.da3_geometry import _validate_prediction
+from experiments.indoor_objects.da3_multiview_object_proxy import _infer, _positive_cells
 
 
 class MultiviewObjectProxyTests(unittest.TestCase):

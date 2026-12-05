@@ -113,8 +113,8 @@ def image_inputs(folder):
     if not isinstance(fov, (int, float)) or not min_fov <= fov <= max_fov:
         raise ValueError('invalid horizontal camera FOV')
     frames = manifest.get('frames')
-    if not isinstance(frames, list) or len(frames) < MIN_REGISTERED_VIEWS:
-        raise ValueError('multi-view input needs at least two RGB frames')
+    if not isinstance(frames, list) or len(frames) < 1:
+        raise ValueError('input needs at least one RGB frame')
     pixels = []
     hashes = {'manifest.json': sha256(manifest_path)}
     for frame in frames:
@@ -310,51 +310,65 @@ def infer_scene(manifest, images, hashes):
     choices = [index for index, (_, metrics, _) in enumerate(per_view) if metrics['credible']]
     if not choices:
         raise ValueError('no RGB view has a credible visible floor/wall seam')
+    if len(images) == 1:
+        anchor_index = choices[0]
+        anchor_edge, anchor_metrics, anchor_valid = per_view[anchor_index]
+        anchor = images[anchor_index]
+        mode = 'single_rgb_floor_seam'
+        agreement = ((np.arange(height)[:, None] >= anchor_edge[None, :]) & anchor_valid[None, :]).astype(np.uint8)
+        contributors = [manifest['frames'][anchor_index]['file']]
+        view_records = [{'frame': contributors[0], 'role': 'anchor', **anchor_metrics}]
+    else:
+        mode = 'registered_multiview_floor_seam'
     registrations = {}
-    for candidate in choices:
-        candidate_matches = {}
-        for index in choices:
-            if index == candidate:
+    if len(images) > 1:
+        for candidate in choices:
+            candidate_matches = {}
+            for index in choices:
+                if index == candidate:
+                    continue
+                registered = (translation_register(images[candidate], images[index])
+                              or feature_register(images[candidate], images[index]))
+                if registered is not None:
+                    candidate_matches[index] = registered
+            registrations[candidate] = candidate_matches
+        anchor_index = max(choices, key=lambda index: (len(registrations[index]),
+                                                         per_view[index][1]['floor_fraction'],
+                                                         per_view[index][1]['median_seam_contrast']))
+        anchor_edge, anchor_metrics, anchor_valid = per_view[anchor_index]
+        anchor = images[anchor_index]
+        anchor_mask = (np.arange(height)[:, None] >= anchor_edge[None, :]) & anchor_valid[None, :]
+        agreement = np.zeros((height, width), dtype=np.uint8)
+        view_records = []
+        contributors = [manifest['frames'][anchor_index]['file']]
+        for index, image in enumerate(images):
+            name = manifest['frames'][index]['file']
+            metrics = per_view[index][1]
+            if index == anchor_index:
+                view_records.append({'frame': name, 'role': 'anchor', **metrics})
                 continue
-            registered = (translation_register(images[candidate], images[index])
-                          or feature_register(images[candidate], images[index]))
-            if registered is not None:
-                candidate_matches[index] = registered
-        registrations[candidate] = candidate_matches
-    anchor_index = max(choices, key=lambda index: (len(registrations[index]),
-                                                     per_view[index][1]['floor_fraction'],
-                                                     per_view[index][1]['median_seam_contrast']))
-    anchor_edge, anchor_metrics, anchor_valid = per_view[anchor_index]
-    anchor = images[anchor_index]
-    anchor_mask = (np.arange(height)[:, None] >= anchor_edge[None, :]) & anchor_valid[None, :]
-    agreement = np.zeros((height, width), dtype=np.uint8)
-    view_records = []
-    contributors = [manifest['frames'][anchor_index]['file']]
-    for index, image in enumerate(images):
-        name = manifest['frames'][index]['file']
-        metrics = per_view[index][1]
-        if index == anchor_index:
-            view_records.append({'frame': name, 'role': 'anchor', **metrics})
-            continue
-        if not metrics['credible']:
-            view_records.append({'frame': name, 'role': 'rejected', 'reason': 'floor_seam_not_credible', **metrics})
-            continue
-        registration = registrations[anchor_index].get(index)
-        if registration is None:
-            view_records.append({'frame': name, 'role': 'rejected', 'reason': 'no_verified_rgb_overlap', **metrics})
-            continue
-        aligned, valid = aligned_floor_mask(per_view[index][0], per_view[index][2],
-                                            registration, height, width)
-        agreement += (anchor_mask & aligned & valid).astype(np.uint8)
-        contributors.append(name)
-        view_records.append({'frame': name, 'role': 'contributor', 'registration': registration, **metrics})
-    if len(contributors) < MIN_REGISTERED_VIEWS:
-        raise ValueError('fewer than two credible RGB views registered; metric fusion unavailable')
-    # Only image rays where another view agrees are accepted. Adjacent columns
-    # are used to make a bounded local floor patch, not an unseen full room.
-    supported = np.asarray([
-        bool(np.any(agreement[row:min(height, row + SEAM_SUPPORT_ROWS), column]))
-        for column, row in enumerate(anchor_edge)], dtype=bool)
+            if not metrics['credible']:
+                view_records.append({'frame': name, 'role': 'rejected', 'reason': 'floor_seam_not_credible', **metrics})
+                continue
+            registration = registrations[anchor_index].get(index)
+            if registration is None:
+                view_records.append({'frame': name, 'role': 'rejected', 'reason': 'no_verified_rgb_overlap', **metrics})
+                continue
+            aligned, valid = aligned_floor_mask(per_view[index][0], per_view[index][2],
+                                                registration, height, width)
+            agreement += (anchor_mask & aligned & valid).astype(np.uint8)
+            contributors.append(name)
+            view_records.append({'frame': name, 'role': 'contributor', 'registration': registration, **metrics})
+        if len(contributors) < MIN_REGISTERED_VIEWS:
+            raise ValueError('fewer than two credible RGB views registered; metric fusion unavailable')
+    # Only image rays where another view agrees (or the sole view supports a
+    # credible seam) are accepted. The single-view patch is deliberately local.
+    if len(images) > 1:
+        supported = np.asarray([
+            bool(np.any(agreement[row:min(height, row + SEAM_SUPPORT_ROWS), column]))
+            for column, row in enumerate(anchor_edge)], dtype=bool)
+    else:
+        supported = anchor_valid
     groups = np.split(np.flatnonzero(supported), np.flatnonzero(np.diff(np.flatnonzero(supported)) > 1) + 1)
     valid_columns = max(groups, key=len) if groups else np.array([], dtype=int)
     if len(valid_columns) < width * MIN_COLUMN_SUPPORT_FRACTION:
@@ -381,6 +395,14 @@ def infer_scene(manifest, images, hashes):
                      'range_clipped': range_m >= MAX_RANGE_M - PARAMETERS['range_clip_epsilon_m']})
     if len(rays) < PARAMETERS['min_boundary_ray_count']:
         raise ValueError('insufficient supported floor rays')
+    # Shrink single-image support to account for unknown pose and uncorroborated
+    # seam/range estimates. The resulting footprint is a conservative proxy.
+    if len(images) == 1:
+        shrink = PLAYER_RADIUS_M * 2
+        rays = [{'column': ray['column'], 'edge_row': ray['edge_row'],
+                 'x_m': round(ray['x_m'] * max(0.0, 1 - shrink / max(abs(ray['x_m']), ray['z_m'])), 5),
+                 'z_m': round(max(0.0, ray['z_m'] - shrink), 5),
+                 'range_clipped': ray['range_clipped']} for ray in rays]
     polygon = [[0.0, 0.0]] + [[ray['x_m'], ray['z_m']] for ray in rays]
     area = abs(sum(polygon[i][0] * polygon[(i + 1) % len(polygon)][1] -
                    polygon[(i + 1) % len(polygon)][0] * polygon[i][1]
@@ -396,7 +418,10 @@ def infer_scene(manifest, images, hashes):
                        [rays[i + 1]['x_m'], rays[i + 1]['z_m']]]
                       for i in range(len(rays) - 1)
                       if not rays[i]['range_clipped'] and not rays[i + 1]['range_clipped']]
-    if not measured_walls:
+    visual_walls = [[[rays[i]['x_m'], rays[i]['z_m']],
+                     [rays[i + 1]['x_m'], rays[i + 1]['z_m']]]
+                    for i in range(len(rays) - 1)]
+    if not measured_walls and len(images) > 1:
         raise ValueError('no measured wall within the configured RGB range')
     return {'schema': SCHEMA, 'implementation': VERSION,
             'coordinate_frame': 'anchor_camera_ground_m; +z forward, +x right, +y up',
@@ -410,20 +435,23 @@ def infer_scene(manifest, images, hashes):
             'player_prior': {'radius_m': PLAYER_RADIUS_M, 'gravity_m_s2': GRAVITY_M_S2,
                              'move_dt_s': MOVE_DT_S, 'shape': 'upright_capsule_proxy'},
             'visual_geometry': {'type': 'floor_fan_and_wall_strip', 'mesh': 'visual.obj',
-                                'floor_rgb': floor, 'wall_rgb': wall, 'wall_height_m': WALL_HEIGHT_M},
+                                'floor_rgb': floor, 'wall_rgb': wall, 'wall_height_m': WALL_HEIGHT_M,
+                                'wall_segments_m': visual_walls},
             'static_collision': {'type': 'floor_plane_and_radial_wall_segments',
                                  'floor_y_m': PARAMETERS['floor_y_m'],
                                  'floor_polygon_xz_m': polygon,
-                                 'wall_segments_m': measured_walls,
+                                 'wall_segments_m': [] if len(images) == 1 else measured_walls,
                                  'dynamic_mass': None},
             'trusted_extent': {'polygon_xz_m': polygon, 'area_m2': round(area, 5),
-                               'source': 'two_or_more_registered_RGB_floor_masks',
+                               'source': mode,
                                'unobserved_outside': True},
             'evidence': {'anchor_view': name, 'contributing_views': contributors,
                          'view_decisions': view_records, 'boundary_rays': rays,
                          'limitations': ['camera translation and absolute depth are unobserved',
                                          'registered overlap supports only an anchor-local floor patch',
-                                         'clipped rays are interaction boundaries, not measured walls']}}
+                                         'clipped rays are interaction boundaries, not measured walls',
+                                         'single RGB scale and pose use fixed priors; extent is shrunk by two player radii',
+                                         'single-view walls are not collision-certified']}}
 
 
 def write_obj(scene, path=None):
@@ -536,6 +564,16 @@ def replay(scene):
     after, contact = move(scene, initial, forward_step)
     if contact is not None:
         raise ValueError('trusted scene cannot support one forward movement step')
+    if scene['trusted_extent']['source'] == 'single_rgb_floor_seam':
+        return {'schema': 'pwm.indoor-static-replay.v1', 'player_shape': 'upright_capsule_proxy',
+                'outcome': 'finite_success', 'player_radius_m': scene['player_prior']['radius_m'],
+                'actions': [{'move_local_m': [0, forward_step],
+                             'dt_s': scene['player_prior']['move_dt_s']}],
+                'initial': initial, 'after': after, 'wall_probe_final_z_m': None,
+                'wall_blocked': None, 'block_reason': None,
+                'floor_supported': initial['grounded'] and after['grounded'],
+                'contacts': [{'type': 'floor', 'stage': 'initial'},
+                             {'type': 'floor', 'stage': 'after'}]}
     probe = after
     block_reason = None
     for _ in range(PARAMETERS['wall_probe_max_steps']):
@@ -546,6 +584,7 @@ def replay(scene):
     if block_reason != 'measured_wall':
         raise ValueError(f'no measured wall blocked the forward probe ({block_reason})')
     return {'schema': 'pwm.indoor-static-replay.v1', 'player_shape': 'upright_capsule_proxy',
+            'outcome': 'finite_success',
             'player_radius_m': scene['player_prior']['radius_m'],
             'actions': [{'move_local_m': [0, forward_step], 'dt_s': scene['player_prior']['move_dt_s']}],
             'initial': initial, 'after': after, 'wall_probe_final_z_m': probe['position_m'][2],
@@ -573,7 +612,8 @@ def render(scene, player):
     floor_color = tuple(scene['visual_geometry']['floor_rgb'])
     wall_color = tuple(scene['visual_geometry']['wall_rgb'])
     draw.rectangle((0, height // 2, width, height), fill=floor_color)
-    segments = scene['static_collision']['wall_segments_m']
+    segments = scene['visual_geometry'].get('wall_segments_m',
+                                            scene['static_collision']['wall_segments_m'])
     camera_z = player['position_m'][2]
     for index, (first, second) in enumerate(reversed(segments)):
         floor_y = scene['static_collision']['floor_y_m']
@@ -688,10 +728,11 @@ def check(output):
     if checks['complete'] and checks['output_hashes']:
         scene = json.loads((output / 'scene' / 'scene.json').read_text())
         replay_data = json.loads((output / 'replay.json').read_text())
+        single_view = scene.get('trusted_extent', {}).get('source') == 'single_rgb_floor_seam'
         checks['scene_contract'] = (scene.get('schema') == SCHEMA and
-                                    len(scene['evidence']['contributing_views']) >= 2 and
+                                    len(scene['evidence']['contributing_views']) >= (1 if single_view else 2) and
                                     scene['trusted_extent']['area_m2'] > 0 and
-                                    bool(scene['static_collision']['wall_segments_m']) and
+                                    (single_view or bool(scene['static_collision']['wall_segments_m'])) and
                                     scene['scale_prior'] == chain.get('scale_prior'))
         if checks['input_hashes']:
             try:
@@ -715,10 +756,14 @@ def check(output):
             checks['player_move'] = (replay_data['after']['position_m'] != replay_data['initial']['position_m']
                                      and allowed(scene, *replay_data['after']['position_m'][::2]))
             forward_step = PARAMETERS['script_forward_step_m']
-            checks['wall_and_floor'] = (replay_data['wall_blocked'] and replay_data['floor_supported']
-                                        and replay_data['block_reason'] == 'measured_wall'
-                                        and floor_contact(scene, *replay_data['after']['position_m'])
-                                        and wall_contact(scene, 0, replay_data['wall_probe_final_z_m'] + forward_step))
+            floor_ok = (replay_data['floor_supported'] and
+                        floor_contact(scene, *replay_data['after']['position_m']))
+            if single_view:
+                checks['wall_and_floor'] = floor_ok and replay_data.get('outcome') == 'finite_success'
+            else:
+                checks['wall_and_floor'] = (replay_data['wall_blocked'] and floor_ok
+                                            and replay_data['block_reason'] == 'measured_wall'
+                                            and wall_contact(scene, 0, replay_data['wall_probe_final_z_m'] + forward_step))
             proxy_matches = []
             rgb_valid = []
             for name in ('initial', 'after'):
@@ -731,7 +776,15 @@ def check(output):
             checks['proxy_lineage'] = all(proxy_matches)
         except Exception as exc:
             reasons['replay_or_proxy'] = f'saved scene cannot be replayed or rendered: {type(exc).__name__}: {exc}'
-    report = {'passed': bool(checks) and all(checks.values()), 'checks': checks,
+    passed = bool(checks) and all(checks.values())
+    failure = chain.get('failure')
+    failure = failure if isinstance(failure, dict) else {}
+    outcome = ('finite_success' if passed else
+               'collision_failure' if failure.get('stage') == 'replay' else
+               'scene_failure' if failure.get('stage') == 'scene' else
+               'collision_failure' if not checks.get('player_move', True) or
+               not checks.get('wall_and_floor', True) else 'scene_failure')
+    report = {'passed': passed, 'outcome': outcome, 'checks': checks,
               'failure': chain.get('failure'), 'reasons': reasons}
     return report
 

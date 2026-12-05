@@ -15,6 +15,63 @@ SCRIPT = Path(__file__).with_name('run.py')
 
 
 class IndoorStaticChainTest(unittest.TestCase):
+    def test_single_rgb_builds_conservative_scene_and_checker_reports_finite_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            observations = root / 'observations'
+            observations.mkdir()
+            height, width = 120, 160
+            pixels = np.zeros((height, width, 3), dtype=np.uint8)
+            pixels[:78] = (142, 76, 52)
+            pixels[78:] = (83, 91, 73)
+            pixels += np.random.default_rng(42).integers(0, 12, pixels.shape, dtype=np.uint8)
+            frame = observations / 'single.ppm'
+            Image.fromarray(pixels).save(frame)
+            import hashlib
+            (observations / 'manifest.json').write_text(json.dumps({
+                'schema': 'pwm.rgb-observation.v1', 'scene_version': 'single-view',
+                'camera': {'format': 'RGB24', 'width': width, 'height': height,
+                           'fov_degrees': 90, 'pose': 'unknown'},
+                'frames': [{'file': frame.name, 'sha256': hashlib.sha256(frame.read_bytes()).hexdigest(),
+                            'tic': 1, 'time_seconds': 0}],
+                'actions': [], 'route': 'single', 'video': None,
+            }))
+            output = root / 'single-run'
+            result = subprocess.run([sys.executable, SCRIPT, 'run', observations, output],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            scene = json.loads((output / 'scene' / 'scene.json').read_text())
+            self.assertEqual(scene['trusted_extent']['source'], 'single_rgb_floor_seam')
+            self.assertEqual(len(scene['evidence']['contributing_views']), 1)
+            self.assertIn('single-view walls are not collision-certified', scene['evidence']['limitations'])
+            self.assertEqual(scene['static_collision']['wall_segments_m'], [])
+            replay = json.loads((output / 'replay.json').read_text())
+            self.assertEqual(replay['outcome'], 'finite_success')
+            report = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                    capture_output=True, text=True)
+            self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+            checked = json.loads(report.stdout)
+            self.assertTrue(checked['passed'])
+            self.assertEqual(checked['outcome'], 'finite_success')
+            chain_path = output / 'chain.json'
+            chain = json.loads(chain_path.read_text())
+            chain.update(status='failed', stage='replay',
+                         failure={'stage': 'replay', 'error_type': 'ValueError',
+                                  'reason': 'finite action contacted trusted extent'})
+            chain_path.write_text(json.dumps(chain))
+            failed = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                    capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(json.loads(failed.stdout)['outcome'], 'collision_failure')
+            chain.update(status='failed', stage='scene',
+                         failure={'stage': 'scene', 'error_type': 'ValueError',
+                                  'reason': 'no supported seam'})
+            chain_path.write_text(json.dumps(chain))
+            failed_scene = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                          capture_output=True, text=True)
+            self.assertEqual(failed_scene.returncode, 1)
+            self.assertEqual(json.loads(failed_scene.stdout)['outcome'], 'scene_failure')
+
     def test_registered_rgb_views_build_reloadable_bounded_scene(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

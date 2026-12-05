@@ -1,7 +1,7 @@
 # RGB indoor static scene baseline (issue #32)
 
-This is the first bounded indoor scene tracer bullet. It consumes only a
-`pwm.rgb-observation.v1` directory, including its RGB files and camera FOV.
+This is the bounded indoor scene tracer bullet for issues #32–#34. It consumes
+only a `pwm.rgb-observation.v1` directory, including its RGB files and camera FOV.
 It does not read the sibling `diagnostics` directory, source WAD, source
 depth, player engine state, or Doom action calibrations.
 
@@ -31,7 +31,7 @@ Local contract test:
 python3 -m unittest discover -s experiments/indoor_static -p 'test_*.py' -v
 ```
 
-The baseline detects a floor/wall seam in each image, chooses an anchor with
+With two or more frames, the baseline detects a floor/wall seam in each image, chooses an anchor with
 visible floor, registers another view using RGB translation or feature
 homography, and accepts only mutually supported floor rays. Identical and
 near-identical registered frames do not count as separate evidence. Unsupported
@@ -49,3 +49,16 @@ contact, and a forward measured-wall probe. `proxy/initial.png` and
 `proxy/after.png` are simple RGB
 renders from the saved scene. This ticket establishes only fixed geometry;
 the later player-controller, object and V2V tickets extend the same direction.
+
+A package with one RGB frame enters the same scene, action-replay, and RGB-proxy
+stages. Its floor/wall seam is a single-view hypothesis: the camera pose is set
+to level and the 1.6 m eye-height prior sets metric scale. The trusted polygon
+is shrunk by two player radii and is explicitly limited to the visible floor
+fan. Every scene records its inference mode, pose/scale source, boundary rays,
+and limitations. Source WADs, diagnostics, engine pose, and depth stay outside
+the inference input. Single-view proxy wall appearance is not collision truth;
+the finite action check verifies that the scripted move completes on the
+reconstructed floor. The external checker returns `outcome: finite_success`,
+`scene_failure`, or `collision_failure` so a bounded successful run is distinct
+from an inference or contact failure. A lack of visible floor/seam evidence
+remains an explicit failed run.

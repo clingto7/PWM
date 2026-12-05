@@ -19,7 +19,8 @@ cd /KAIROS_vepfs-2/KAIROS_vepfs/liwenhao/agent/666777/PWM
 Replace `CAPTURE_NAME` with the transferred observation directory name. `run`
 requires an empty output directory and writes `chain.json`
 even on a failed stage. `check` is read only and verifies output hashes,
-reloadable scene, bounded movement, wall/floor contact and RGB proxy frames.
+reloadable scene, input and output hashes, lineage, bounded movement,
+recomputed wall/floor contact and RGB proxy frames.
 Local contract test:
 
 ```sh
@@ -28,7 +29,9 @@ python3 -m unittest discover -s experiments/indoor_static -p 'test_*.py' -v
 
 The baseline detects a floor/wall seam in each image, chooses an anchor with
 visible floor, registers another view using RGB translation or feature
-homography, and accepts only mutually supported floor rays. A scene stores an
+homography, and accepts only mutually supported floor rays. Identical and
+near-identical registered frames do not count as separate evidence. Unsupported
+image-column gaps are not bridged into a larger floor polygon. A scene stores an
 RGB-colored floor/wall OBJ separately from its static collision segments and
 trusted 2D extent. A level camera and scene-independent 1.6 m eye-height prior
 set the scale. The pipeline does not claim recovered absolute depth, unseen
@@ -37,7 +40,8 @@ missing measured wall is a failed run, not a manually patched scene. The
 `evidence.view_decisions` and `evidence.boundary_rays` fields explain which
 frames support the local patch and which rays are merely range clipped.
 
-`replay.json` records one upright player's movement, floor support, and a
-forward wall probe. `proxy/initial.png` and `proxy/after.png` are simple RGB
+`replay.json` records one upright player's gravity-constrained movement, floor
+contact, and a forward measured-wall probe. `proxy/initial.png` and
+`proxy/after.png` are simple RGB
 renders from the saved scene. This ticket establishes only fixed geometry;
 the later player-controller, object and V2V tickets extend the same direction.

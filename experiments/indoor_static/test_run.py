@@ -30,6 +30,7 @@ class IndoorStaticChainTest(unittest.TestCase):
             shifted = np.empty_like(pixels)
             shifted[:, :7] = pixels[:, :1]
             shifted[:, 7:] = pixels[:, :-7]
+            shifted[20:50, 70:100] = (20, 170, 140)
             Image.fromarray(shifted).save(observations / 'b.ppm')
             import hashlib
             frames = []
@@ -63,6 +64,43 @@ class IndoorStaticChainTest(unittest.TestCase):
             self.assertTrue(replay['floor_supported'])
             self.assertNotEqual(replay['initial']['position_m'], replay['after']['position_m'])
             self.assertEqual(json.loads((output / 'chain.json').read_text())['status'], 'complete')
+            original = (observations / 'a.ppm').read_bytes()
+            (observations / 'a.ppm').write_bytes(original + b'altered')
+            changed_input = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                           capture_output=True, text=True)
+            self.assertNotEqual(changed_input.returncode, 0)
+            self.assertFalse(json.loads(changed_input.stdout)['checks']['input_hashes'])
+            (observations / 'a.ppm').write_bytes(original)
+
+            replay_path = output / 'replay.json'
+            original_replay = replay_path.read_text()
+            forged = json.loads(original_replay)
+            forged['after']['grounded'] = False
+            replay_path.write_text(json.dumps(forged))
+            chain = json.loads((output / 'chain.json').read_text())
+            chain['outputs']['replay.json'] = hashlib.sha256(replay_path.read_bytes()).hexdigest()
+            (output / 'chain.json').write_text(json.dumps(chain))
+            forged_report = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                           capture_output=True, text=True)
+            self.assertNotEqual(forged_report.returncode, 0)
+            self.assertFalse(json.loads(forged_report.stdout)['checks']['replay_consistency'])
+            replay_path.write_text(original_replay)
+            chain['outputs']['replay.json'] = hashlib.sha256(replay_path.read_bytes()).hexdigest()
+            (output / 'chain.json').write_text(json.dumps(chain))
+            chain['parameters']['eye_height_m'] = 999
+            (output / 'chain.json').write_text(json.dumps(chain))
+            changed_prior = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                           capture_output=True, text=True)
+            self.assertNotEqual(changed_prior.returncode, 0)
+            self.assertFalse(json.loads(changed_prior.stdout)['checks']['lineage'])
+            chain['parameters']['eye_height_m'] = 1.6
+            (output / 'chain.json').write_text(json.dumps(chain))
+            (output / 'unexpected.txt').write_text('extra')
+            extra = subprocess.run([sys.executable, SCRIPT, 'check', output],
+                                   capture_output=True, text=True)
+            self.assertNotEqual(extra.returncode, 0)
+            self.assertFalse(json.loads(extra.stdout)['checks']['output_hashes'])
+            (output / 'unexpected.txt').unlink()
             (output / 'scene' / 'visual.obj').write_text('tampered\n')
             damaged = subprocess.run([sys.executable, SCRIPT, 'check', output],
                                      capture_output=True, text=True)
@@ -86,6 +124,53 @@ class IndoorStaticChainTest(unittest.TestCase):
             failure = json.loads((failed_output / 'chain.json').read_text())
             self.assertEqual(failure['status'], 'failed')
             self.assertEqual(failure['failure']['stage'], 'scene')
+
+            clone = np.empty_like(pixels)
+            clone[:, :7] = pixels[:, :1]
+            clone[:, 7:] = pixels[:, :-7]
+            Image.fromarray(clone).save(observations / 'b.ppm')
+            manifest['frames'][1]['sha256'] = hashlib.sha256((observations / 'b.ppm').read_bytes()).hexdigest()
+            (observations / 'manifest.json').write_text(json.dumps(manifest))
+            clone_output = root / 'duplicated_views'
+            duplicate = subprocess.run([sys.executable, SCRIPT, 'run', observations, clone_output],
+                                       capture_output=True, text=True)
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertIn('fewer than two', json.loads((clone_output / 'chain.json').read_text())['failure']['reason'])
+
+            near_clone = np.clip(clone.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+            Image.fromarray(near_clone).save(observations / 'b.ppm')
+            manifest['frames'][1]['sha256'] = hashlib.sha256((observations / 'b.ppm').read_bytes()).hexdigest()
+            (observations / 'manifest.json').write_text(json.dumps(manifest))
+            near_output = root / 'near_duplicate_views'
+            near = subprocess.run([sys.executable, SCRIPT, 'run', observations, near_output],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(near.returncode, 0)
+            self.assertEqual(json.loads((near_output / 'chain.json').read_text())['failure']['stage'], 'scene')
+
+            gap = clone.copy()
+            gap[20:50, 70:100] = (20, 170, 140)
+            gap[:, 15:35] = (25, 25, 25)
+            Image.fromarray(gap).save(observations / 'b.ppm')
+            manifest['frames'][1]['sha256'] = hashlib.sha256((observations / 'b.ppm').read_bytes()).hexdigest()
+            (observations / 'manifest.json').write_text(json.dumps(manifest))
+            gap_output = root / 'gap_views'
+            gap_run = subprocess.run([sys.executable, SCRIPT, 'run', observations, gap_output],
+                                     capture_output=True, text=True)
+            self.assertEqual(gap_run.returncode, 0, gap_run.stderr)
+            gap_scene = json.loads((gap_output / 'scene' / 'scene.json').read_text())
+            columns = [ray['column'] for ray in gap_scene['evidence']['boundary_rays']]
+            self.assertGreater(min(columns), 25)
+            self.assertLess(max(columns) - min(columns), width - 25)
+
+            manifest['camera']['fov_degrees'] = 'unknown'
+            (observations / 'manifest.json').write_text(json.dumps(manifest))
+            malformed_output = root / 'malformed'
+            malformed = subprocess.run([sys.executable, SCRIPT, 'run', observations, malformed_output],
+                                       capture_output=True, text=True)
+            self.assertNotEqual(malformed.returncode, 0)
+            malformed_chain = json.loads((malformed_output / 'chain.json').read_text())
+            self.assertEqual(malformed_chain['failure']['stage'], 'input')
+            self.assertIn('FOV', malformed_chain['failure']['reason'])
 
 
 if __name__ == '__main__':

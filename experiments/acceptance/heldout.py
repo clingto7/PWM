@@ -52,7 +52,99 @@ def _inside(poly, x, z):
     return inside
 
 
-def evaluate(scene_path, source_manifest_path, capture_root):
+def _anchor_frame(scene, source, source_manifest_path, source_manifest, video_pipeline_root=None):
+    """Resolve a #32 selected video frame to its hash-verified source record."""
+    anchor = scene.get('evidence', {}).get('anchor_view')
+    if not isinstance(anchor, str) or Path(anchor).name != anchor or not anchor:
+        raise ValueError('scene anchor_view must be a frame name')
+    source_frames = source_manifest.get('frames')
+    if not isinstance(source_frames, list):
+        raise ValueError('source manifest frames are missing')
+    direct = [f for f in source_frames if isinstance(f, dict) and f.get('file') == anchor]
+    if len(direct) == 1:
+        return direct[0]
+    if direct:
+        raise ValueError('scene anchor_view is ambiguous in source manifest')
+
+    if source.get('schema') != 'pwm.first-person-video.v1':
+        raise ValueError('scene anchor_view is not a source manifest frame')
+    selection = source.get('source', {}).get('frame_selection')
+    selected = selection.get('selected_frames') if isinstance(selection, dict) else None
+    source_indices = selection.get('selected_source_indices') if isinstance(selection, dict) else None
+    if video_pipeline_root is None:
+        raise ValueError('video pipeline root is required for selected-frame anchor mapping')
+    video_pipeline_root = Path(video_pipeline_root)
+    output_manifest_path = video_pipeline_root / 'manifest.json'
+    output_manifest = _read(output_manifest_path)
+    artifact_hashes = output_manifest.get('outputs_sha256')
+    if (source.get('schema') != 'pwm.first-person-video.v1' or
+            not isinstance(artifact_hashes, dict) or
+            artifact_hashes.get('source.json') != sha(video_pipeline_root / 'source.json')):
+        raise ValueError('video source artifact is not bound to its output manifest')
+    decoded_manifest_path = video_pipeline_root / 'decoded_observations' / 'manifest.json'
+    decoded_dir = decoded_manifest_path.parent
+    try:
+        decoded_manifest = _read(decoded_manifest_path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError('video decoded-observation manifest is missing or invalid') from exc
+    decoded_frames = decoded_manifest.get('frames')
+    if (not isinstance(selected, list) or not isinstance(decoded_frames, list) or
+            not isinstance(source_indices, list) or len(selected) != len(source_indices) or
+            len(selected) != len(decoded_frames)):
+        raise ValueError('video selected-frame lineage is missing')
+    if artifact_hashes.get('decoded_observations/manifest.json') != sha(decoded_manifest_path):
+        raise ValueError('decoded-observation manifest is not bound to video output manifest')
+    try:
+        slot = int(anchor[:-4])
+    except ValueError as exc:
+        raise ValueError('scene anchor_view is not a numbered selected video frame') from exc
+    if slot < 0 or slot >= len(selected):
+        raise ValueError('scene anchor_view selection slot is out of range')
+    decoded = decoded_frames[slot]
+    if not isinstance(decoded, dict) or decoded.get('file') != anchor:
+        raise ValueError('decoded video manifest slot does not match scene anchor')
+    decoded_path = decoded_dir / anchor
+    if (artifact_hashes.get(f'decoded_observations/{anchor}') != sha(decoded_path) or
+            decoded_path.is_symlink() or not decoded_path.is_file() or
+            not isinstance(decoded.get('sha256'), str) or sha(decoded_path) != decoded['sha256']):
+        raise ValueError('selected video anchor RGB hash mismatch')
+    source_record = selected[slot]
+    if not isinstance(source_record, dict):
+        raise ValueError('selected video anchor lineage is invalid')
+    if source_indices[slot] != source_record.get('index'):
+        raise ValueError('selected source index does not match video lineage')
+    if source_record.get('file') != next((f.get('file') for f in source_frames
+                                          if isinstance(f, dict) and f.get('tic') == source_record.get('tic')), None):
+        raise ValueError('selected video anchor source filename does not match source manifest')
+    if decoded.get('tic') != source_record.get('tic'):
+        raise ValueError('selected video anchor tic does not match lineage')
+    raw_hash = source_record.get('rgb_sha256')
+    original_name = source_record.get('file')
+    originals = [f for f in source_frames if isinstance(f, dict) and f.get('file') == original_name
+                 and f.get('tic') == source_record.get('tic')]
+    if len(originals) != 1 or not isinstance(raw_hash, str):
+        raise ValueError('selected video anchor has no unique original source frame')
+    original = originals[0]
+    original_path = source_manifest_path.parent / original_name
+    if (Path(original_name).name != original_name or original_path.is_symlink() or
+            not original_path.is_file() or not isinstance(original.get('sha256'), str) or
+            sha(original_path) != original['sha256']):
+        raise ValueError('original video source RGB hash mismatch')
+    # PPM payload hash differs from RGB raster hash; verify the raster bytes.
+    import re
+    data = original_path.read_bytes()
+    match = re.match(rb'P6\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s', data, re.S)
+    selected_data = decoded_path.read_bytes()
+    selected_match = re.match(rb'P6\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s+(?:#.*?\s+)?(\d+)\s', selected_data, re.S)
+    if (not match or not selected_match or int(match.group(3)) != 255 or
+            int(selected_match.group(3)) != 255 or
+            hashlib.sha256(data[match.end():]).hexdigest() != raw_hash or
+            hashlib.sha256(selected_data[selected_match.end():]).hexdigest() != raw_hash):
+        raise ValueError('original video source RGB hash does not match selected-frame lineage')
+    return original
+
+
+def evaluate(scene_path, source_manifest_path, capture_root, video_pipeline_root=None):
     scene_path, source_manifest_path, capture_root = map(Path, (scene_path, source_manifest_path, capture_root))
     errors = []
     hashes = {}
@@ -60,7 +152,11 @@ def evaluate(scene_path, source_manifest_path, capture_root):
     evidence = {}
     calibration = {}
     try:
-        scene, source = _read(scene_path), _read(source_manifest_path)
+        scene, source_manifest = _read(scene_path), _read(source_manifest_path)
+        source = {}
+        video_source_path = Path(video_pipeline_root) / 'source.json' if video_pipeline_root else None
+        if video_source_path and video_source_path.is_file():
+            source = _read(video_source_path)
         held_path = capture_root / 'observations' / 'held_out' / 'manifest.json'
         engine_path = capture_root / 'diagnostics' / 'engine.json'
         wad_path = capture_root / 'diagnostics' / 'indoor.wad'
@@ -86,22 +182,22 @@ def evaluate(scene_path, source_manifest_path, capture_root):
             return checked
 
         held_image_count = verify_frames(held, held_path.parent)
-        source_image_count = verify_frames(source, source_manifest_path.parent)
+        source_image_count = verify_frames(source_manifest, source_manifest_path.parent)
         evidence['held_out_rgb_frames_hash_verified'] = held_image_count
         evidence['source_rgb_frames_hash_verified'] = source_image_count
 
         version = engine.get('scene_sha256')
         if not version or sha(wad_path) != version:
             raise ValueError('diagnostics scene hash does not match indoor.wad')
-        if source.get('scene_version') != version or held.get('scene_version') != version:
+        if source_manifest.get('scene_version') != version or held.get('scene_version') != version:
             raise ValueError('source/held-out manifest scene_version mismatch')
-        if source.get('route') not in ('survey', 'decoded-video') or held.get('route') != 'held_out':
+        if source_manifest.get('route') not in ('survey', 'decoded-video') or held.get('route') != 'held_out':
             raise ValueError('manifest route names are invalid')
 
         routes = engine.get('routes', {})
         survey = _tic_map(routes.get('survey'), 'survey')
         held_route = _tic_map(routes.get('held_out'), 'held_out')
-        source_frames = source.get('frames')
+        source_frames = source_manifest.get('frames')
         held_frames = held.get('frames')
         if not isinstance(source_frames, list) or not source_frames or not isinstance(held_frames, list) or not held_frames:
             raise ValueError('source and held-out manifests require frames')
@@ -112,10 +208,8 @@ def evaluate(scene_path, source_manifest_path, capture_root):
         if len(held_route) != len(held_frames):
             raise ValueError('held-out manifest must cover the complete held-out engine route')
 
-        anchor = Path(str(scene.get('evidence', {}).get('anchor_view', ''))).name
-        anchor_frame = next((f for f in source_frames if Path(str(f.get('file', ''))).name == anchor), None)
-        if not anchor or anchor_frame is None:
-            raise ValueError('scene anchor_view is not a source manifest frame')
+        anchor_frame = _anchor_frame(scene, source, source_manifest_path, source_manifest,
+                                     video_pipeline_root)
         anchor_row = survey[anchor_frame['tic']]
         calibration_tic = min(survey)
         calibration_row = survey[calibration_tic]
@@ -194,8 +288,10 @@ def main():
     parser.add_argument('scene_json', type=Path)
     parser.add_argument('source_manifest_json', type=Path)
     parser.add_argument('capture_root', type=Path)
+    parser.add_argument('--video-pipeline-root', type=Path)
     args = parser.parse_args()
-    report = evaluate(args.scene_json, args.source_manifest_json, args.capture_root)
+    report = evaluate(args.scene_json, args.source_manifest_json, args.capture_root,
+                      video_pipeline_root=args.video_pipeline_root)
     print(json.dumps(report, sort_keys=True, indent=2))
     raise SystemExit(0 if report['valid'] else 1)
 

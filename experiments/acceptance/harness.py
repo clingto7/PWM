@@ -131,9 +131,11 @@ def _first_frame_matches(v2v, ledger, source_anchor):
         return False
 
 
-def run_heldout(scene_path, source_manifest, capture_root):
+def run_heldout(scene_path, source_manifest, capture_root, video_pipeline_root=None):
     command = [sys.executable, str(Path(__file__).with_name('heldout.py')),
                str(scene_path), str(source_manifest), str(capture_root)]
+    if video_pipeline_root is not None:
+        command.extend(('--video-pipeline-root', str(video_pipeline_root)))
     try:
         process = subprocess.run(command, capture_output=True, text=True, timeout=600)
         report = json.loads(process.stdout)
@@ -220,7 +222,8 @@ def _check_input(name, entry, base, max_elapsed, capture_root=None, geometry_thr
     if results['pipeline']['passed'] and capture_root and scene_path and scene_path.is_file():
         manifest = _source_manifest(name, pipeline)
         if manifest:
-            heldout = run_heldout(scene_path, manifest, capture_root)
+            heldout = run_heldout(scene_path, manifest, capture_root,
+                                  video_pipeline_root=pipeline if name == 'video' else None)
         else:
             heldout['errors'] = ['source manifest missing from pipeline stage chain']
     if name == 'multi':

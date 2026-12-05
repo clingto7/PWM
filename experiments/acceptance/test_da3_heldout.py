@@ -49,33 +49,37 @@ class DA3HeldoutGeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unsupported'):
             _capture_directory_for_source_route('held_out')
 
-    def test_video_selected_sparse_frames_bind_package_and_capture_tics(self):
+    def test_video_capture_packages_bind_survey_route_and_selected_tics(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             obs = root / 'selected_rgb'
-            cap = root / 'capture' / 'observations' / 'video'
             obs.mkdir(parents=True)
-            cap.mkdir(parents=True)
             payload = b'P6\n1 1\n255\nabc'
             rgb_digest = hashlib.sha256(payload[11:]).hexdigest()
             (obs / '00000.ppm').write_bytes(payload)
-            capture_payload = payload
-            (cap / '0003.ppm').write_bytes(capture_payload)
             selected = {'frames': [{'tic': 3, 'file': '00000.ppm',
                 'sha256': hashlib.sha256(payload).hexdigest(), 'source_index': 1,
                 'source_file': '0003.ppm', 'source_package_sha256': hashlib.sha256(payload).hexdigest(),
                 'source_rgb_sha256': rgb_digest}], 'video_lineage': {'file': 'rgb.mkv',
                     'codec': 'ffv1', 'sha256': 'v', 'source_manifest_sha256': 'm'}}
-            capture_manifest = {'route': 'video', 'frames': [{'tic': 3,
-                'file': '0003.ppm', 'sha256': hashlib.sha256(capture_payload).hexdigest()}]}
-            (cap / 'manifest.json').write_text(__import__('json').dumps(capture_manifest))
             lineage = {'source': {'frames': [None, {'tic': 3, 'file': '0003.ppm',
                 'packaged_frame_sha256': hashlib.sha256(payload).hexdigest(), 'rgb_sha256': rgb_digest}],
                 'video_file': 'rgb.mkv', 'video_sha256': 'v', 'manifest_sha256': 'm'}}
-            _validate_video_frames(selected, obs / 'manifest.json', lineage, root / 'capture')
-            selected['frames'][0]['source_package_sha256'] = 'tampered'
-            with self.assertRaisesRegex(ValueError, 'lineage mismatch'):
-                _validate_video_frames(selected, obs / 'manifest.json', lineage, root / 'capture')
+            for package in ('video', 'room_video'):
+                cap = root / 'capture' / 'observations' / package
+                cap.mkdir(parents=True)
+                (cap / '0003.ppm').write_bytes(payload)
+                capture_manifest = {'route': 'survey', 'frames': [{'tic': 3,
+                    'file': '0003.ppm', 'sha256': hashlib.sha256(payload).hexdigest()}]}
+                (cap / 'manifest.json').write_text(__import__('json').dumps(capture_manifest))
+                _validate_video_frames(selected, obs / 'manifest.json', lineage,
+                                       root / 'capture', package)
+                if package == 'video':
+                    selected['frames'][0]['source_package_sha256'] = 'tampered'
+                    with self.assertRaisesRegex(ValueError, 'lineage mismatch'):
+                        _validate_video_frames(selected, obs / 'manifest.json', lineage,
+                                               root / 'capture', package)
+                    selected['frames'][0]['source_package_sha256'] = hashlib.sha256(payload).hexdigest()
 
     def test_video_sparse_manifest_tampering_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,7 +92,7 @@ class DA3HeldoutGeometryTests(unittest.TestCase):
             rgb_digest = 'r'
             (obs / '00000.ppm').write_bytes(payload)
             (cap / '0003.ppm').write_bytes(payload)
-            (cap / 'manifest.json').write_text(__import__('json').dumps({'route': 'video', 'frames': [
+            (cap / 'manifest.json').write_text(__import__('json').dumps({'route': 'survey', 'frames': [
                 {'tic': 3, 'file': '0003.ppm', 'sha256': hashlib.sha256(payload).hexdigest()}]}))
             selected = {'frames': [{'tic': 3, 'file': '00000.ppm',
                 'sha256': hashlib.sha256(payload).hexdigest(), 'source_index': 0,
@@ -97,7 +101,8 @@ class DA3HeldoutGeometryTests(unittest.TestCase):
                     'source_manifest_sha256': 'm', 'codec': 'ffv1'}}
             lineage = {'source': {'frames': [{'tic': 3, 'file': '0003.ppm',
                 'packaged_frame_sha256': 'wrong', 'rgb_sha256': 'r'}], 'video_file': 'rgb.mkv',
-                'video_sha256': 'v', 'manifest_sha256': 'm'}}
+                'video_sha256': 'v', 'manifest_sha256': 'm',
+                'observation_directory': str(root / 'capture' / 'observations' / 'video')}}
             with self.assertRaisesRegex(ValueError, 'lineage mismatch'):
                 _validate_video_frames(selected, obs / 'manifest.json', lineage, root / 'capture')
 

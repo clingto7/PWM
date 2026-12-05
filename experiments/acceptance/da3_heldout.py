@@ -107,15 +107,15 @@ def _video_source_lineage(adapter_root: Path, source_manifest: dict, capture_roo
     lineage = _json(adapter_root / 'lineage.json')
     if source_manifest.get('route') != 'decoded-video-sparse-multiview':
         raise ValueError('video adapter selected manifest route is invalid')
-    capture_route = lineage.get('source', {}).get('observation_directory')
-    source_observations = Path(capture_route).resolve()
-    expected_source = (capture_root / 'observations' / 'video').resolve()
-    if source_observations != expected_source:
+    source_observations = Path(lineage.get('source', {}).get('observation_directory', '')).resolve()
+    observations_root = (capture_root / 'observations').resolve()
+    if source_observations.parent != observations_root or source_observations.name not in {'video', 'room_video'}:
         raise ValueError('video lineage source observations differ from Doom capture')
     return lineage, source_observations
 
 
-def _validate_video_frames(source_manifest, source_manifest_path, lineage, capture_root):
+def _validate_video_frames(source_manifest, source_manifest_path, lineage, capture_root,
+                           capture_package=None, engine=None):
     """Tie selected decoded frames through video package to captured RGB/tics."""
     video_lineage = source_manifest.get('video_lineage')
     if not isinstance(video_lineage, dict):
@@ -126,8 +126,17 @@ def _validate_video_frames(source_manifest, source_manifest_path, lineage, captu
             or video_lineage.get('source_manifest_sha256') != src.get('manifest_sha256')
             or video_lineage.get('codec') != 'ffv1'):
         raise ValueError('selected video manifest does not bind original FFV1 package')
-    capture_manifest_path = capture_root / 'observations' / 'video' / 'manifest.json'
+    if capture_package is None:
+        source_dir = Path(lineage.get('source', {}).get('observation_directory', '')).resolve()
+        capture_package = source_dir.name
+    if capture_package not in {'video', 'room_video'}:
+        raise ValueError('unsupported Doom video observation package')
+    capture_manifest_path = capture_root / 'observations' / capture_package / 'manifest.json'
     capture_manifest = _json(capture_manifest_path)
+    if capture_manifest.get('route') != 'survey':
+        raise ValueError('Doom video capture manifest route must be survey')
+    if engine is not None and capture_manifest.get('scene_version') != engine.get('scene_sha256'):
+        raise ValueError('video capture manifest scene version mismatch')
     capture_rows = _frames(capture_manifest, capture_manifest_path.parent, 'video capture')
     source_frames = src.get('frames')
     selected = source_manifest.get('frames')
@@ -208,9 +217,10 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
         if video_mode:
             adapter_root = source_dir.parent
             lineage, _ = _video_source_lineage(adapter_root, source_manifest, capture_root)
+            capture_package = Path(lineage['source']['observation_directory']).name
             capture_manifest_path, capture_manifest = _validate_video_frames(
-                source_manifest, source_manifest_path, lineage, capture_root)
-            capture_route = 'video'
+                source_manifest, source_manifest_path, lineage, capture_root, capture_package)
+            capture_route = 'survey'
         else:
             capture_route = _capture_directory_for_source_route(source_route)
             capture_manifest_path = capture_root / 'observations' / capture_route / 'manifest.json'
@@ -223,11 +233,13 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
             raise ValueError('capture WAD hash does not match engine diagnostics')
         capture_manifest = _json(capture_manifest_path)
         held_manifest = _json(held_manifest_path)
-        expected_capture_manifest_route = 'video' if video_mode else source_route
+        expected_capture_manifest_route = 'survey' if video_mode else source_route
         if capture_manifest.get('route') != expected_capture_manifest_route or held_manifest.get('route') != 'held_out':
             raise ValueError('capture route manifest names are invalid')
         if source_manifest.get('scene_version') != engine['scene_sha256'] or held_manifest.get('scene_version') != engine['scene_sha256']:
             raise ValueError('RGB manifest scene version mismatch')
+        if capture_manifest.get('scene_version') != engine['scene_sha256']:
+            raise ValueError('capture manifest scene version mismatch')
         source_rows = _frames(source_manifest, source_manifest_path.parent, 'source')
         capture_rows = _frames(capture_manifest, capture_manifest_path.parent, f'capture {source_route}')
         held_rows = _frames(held_manifest, held_manifest_path.parent, 'held-out')

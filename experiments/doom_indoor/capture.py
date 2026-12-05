@@ -165,7 +165,8 @@ def capture(root):
             if route_name == 'survey':
                 selections = {'single': [SINGLE_SURVEY_WAYPOINT],
                               'multi': [*MULTI_SURVEY_WAYPOINTS, len(observations)-1],
-                              'video': list(range(VIDEO_SURVEY_START, len(observations)))}
+                              'video': list(range(VIDEO_SURVEY_START, len(observations))),
+                              'room_video': list(range(len(observations)))}
             elif route_name == 'object_survey':
                 last = len(observations) - 1
                 selections = {
@@ -190,9 +191,11 @@ def capture(root):
                     'route': route_name, 'seed': SEED, 'camera': {'width': 320, 'height': 240, 'format': 'RGB24', 'fov_degrees': 90, 'pose': 'unknown'},
                     **({'mode': 'sparse-multiview'} if name == 'object_multi' else {}),
                     'actions': action_log[:max(indices)] if indices else [], 'frames': frames,
-                    'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35} if name in ('video', 'object_video') else None,
+                    'video': ({'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35,
+                               **({'frame_count': len(frames)} if name == 'room_video' else {})}
+                              if name in ('video', 'object_video', 'room_video') else None),
                 })
-                if name in ('video', 'object_video'):
+                if name in ('video', 'object_video', 'room_video'):
                     subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
                                     '-framerate', '35', '-start_number', str(indices[0]),
                                     '-i', str(folder / '%04d.ppm'),
@@ -207,7 +210,10 @@ def capture(root):
 
 def check(root):
     root = Path(root)
-    for name in ('single', 'multi', 'video', 'held_out', 'object_multi', 'object_video'):
+    package_names = ['single', 'multi', 'video', 'held_out', 'object_multi', 'object_video']
+    if (root / 'observations' / 'room_video').exists():
+        package_names.append('room_video')
+    for name in package_names:
         folder = root / 'observations' / name
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['schema'] == 'pwm.rgb-observation.v1'
@@ -215,8 +221,18 @@ def check(root):
         for frame in manifest['frames']:
             assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
         assert all(p.suffix in ('.ppm', '.json', '.mkv') for p in folder.iterdir())
-        if name in ('video', 'object_video'):
-            assert (folder / manifest['video']['file']).stat().st_size > 0
+        if name in ('video', 'object_video', 'room_video'):
+            video = folder / manifest['video']['file']
+            assert video.stat().st_size > 0
+            probe = subprocess.run(
+                ['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                 '-show_entries', 'stream=nb_read_frames',
+                 '-of', 'default=nokey=1:noprint_wrappers=1', str(video)],
+                check=True, capture_output=True, text=True)
+            decoded_frames = int(probe.stdout.strip())
+            assert decoded_frames == len(manifest['frames'])
+            if name == 'room_video':
+                assert manifest['video']['frame_count'] == decoded_frames
     assert (root / 'diagnostics' / 'engine.json').exists()
     print('capture check OK')
 

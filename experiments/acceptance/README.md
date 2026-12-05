@@ -23,10 +23,21 @@ python3 experiments/acceptance/run_e2e.py check OUTPUT
 
 The output root must be absent or empty. A run writes `manifest.json` even
 when routes fail, preserving completed stage outputs and recording each
-failure so later routes still run. The read-only `check` command verifies
-input, source, and stage output hashes, then reruns the recorded stage
-checkers. Successful stage artifacts are evidence of checker validity, not
-claims that uninspected model behavior is acceptable.
+failure so later routes still run. The manifest records the source revision
+and hashes the configured SAM2 weights directory, EdenLive configuration,
+inputs, and source files with their resolved paths. It also stores read-only
+A800 resource snapshots before and after each SAM2/EdenLive stage, and at each
+route failure. Snapshots include GPU count, per-GPU total/used memory and
+utilization, compute jobs, shared filesystem capacity/free bytes, and the
+assigned directory size. Probe commands use argument arrays, have a 10-second
+timeout, and do not select or reserve GPUs. Missing `nvidia-smi` or any other
+required resource probe is recorded as `unavailable`; the read-only `check`
+command then reports `passed: false` for acceptance evidence.
+
+The read-only `check` command verifies input, source, and stage output hashes,
+then reruns the recorded stage checkers. Successful stage artifacts are
+evidence of checker validity, not claims that uninspected model behavior is
+acceptable.
 
 `harness.py` checks the existing single-image (#34), multi-image (#32 with
 separate #33 controller), and video (#35) routes independently. Each row

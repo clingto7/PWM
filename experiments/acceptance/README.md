@@ -23,10 +23,21 @@ python3 experiments/acceptance/run_e2e.py check OUTPUT
 
 The output root must be absent or empty. A run writes `manifest.json` even
 when routes fail, preserving completed stage outputs and recording each
-failure so later routes still run. The read-only `check` command verifies
-input, source, and stage output hashes, then reruns the recorded stage
-checkers. Successful stage artifacts are evidence of checker validity, not
-claims that uninspected model behavior is acceptable.
+failure so later routes still run. The manifest records the source revision
+and hashes the configured SAM2 weights directory, EdenLive configuration,
+inputs, and source files with their resolved paths. It also stores read-only
+A800 resource snapshots before and after each SAM2/EdenLive stage, and at each
+route failure. Snapshots include GPU count, per-GPU total/used memory and
+utilization, compute jobs, shared filesystem capacity/free bytes, and the
+assigned directory size. Probe commands use argument arrays, have a 10-second
+timeout, and do not select or reserve GPUs. Missing `nvidia-smi` or any other
+required resource probe is recorded as `unavailable`; the read-only `check`
+command then reports `passed: false` for acceptance evidence.
+
+The read-only `check` command verifies input, source, and stage output hashes,
+then reruns the recorded stage checkers. Successful stage artifacts are
+evidence of checker validity, not claims that uninspected model behavior is
+acceptable.
 
 `harness.py` checks the existing single-image (#34), multi-image (#32 with
 separate #33 controller), and video (#35) routes independently. Each row
@@ -53,17 +64,30 @@ evaluation. **Held-out truth and diagnostics are never passed to inference.**
 Per-input metrics and the scorer's input/evidence SHA-256 values appear under
 `held_out_evaluation`, separately from the pipeline stage results.
 The scorer verifies every held-out RGB frame and source RGB frame, aligns the
-engine route to the inferred scene at the recorded anchor camera pose, and
-uses the captured initial camera height to express Doom units in the scene's
-eye-height scale. This is a Doom-specific geometry diagnostic; it does not
-measure general world reconstruction or movable-body physics.
+engine route to the inferred scene at the recorded anchor camera pose, and uses
+the captured initial camera height to express Doom units in the scene's
+eye-height scale. It measures supported-route fraction, doorway sample
+passability, and fixed-column containment/collision for every route. This is a
+Doom-specific geometry diagnostic; it does not measure general world
+reconstruction or movable-body physics.
 
-`held_out_doorway_and_column` requires a valid score, full doorway sample
-passability, and the fixed column inside trusted extent and blocked by a wall.
-`held_out_geometry_thresholds` additionally requires both geometry thresholds
-to be numeric values in `[0, 1]`, frozen against the configured development
-sample, and met by the scorer metrics. The example thresholds remain null; no
-acceptance value is assumed.
+Landmark applicability is a frozen, explicit per-route policy in
+`thresholds.json` (`values.landmark_applicability`). Set each of `single`,
+`multi`, and `video` to `true` when doorway and column checks apply, or `false`
+when that route's trusted extent does not claim those landmarks. All three
+values must be booleans. A non-applicable route is still scored and must meet its own minimum supported-route
+fraction from `values.minimum_supported_route_fraction` (an exact map for all
+three routes, each value in `[0, 1]`); its landmark measurements remain in the
+report, but do not gate it. Every applicable route must meet the doorway
+passability minimum and pass full doorway and column checks. Set
+`minimum_landmark_routes` to an integer from 1 to 3; at least that many routes
+must be declared applicable, and every declared route must pass. This keeps
+landmark checks in aggregate while allowing a single-image route to have a
+smaller trusted extent. Missing or malformed policy, per-route thresholds, or frozen
+development-sample hash fails closed. The row reports landmark applicability,
+observed pass/fail, and policy satisfaction separately, so a satisfied waiver
+is not presented as an observed landmark pass. The example leaves values null and makes
+no acceptance claim.
 
 ```sh
 python3 experiments/acceptance/harness.py evaluate --config CONFIG.json
@@ -96,3 +120,5 @@ are frozen against the configured development sample, development RGB frame
 hashes are disjoint from every held-out RGB frame hash, and the complete
 unattended manifest and hash-bound human review are valid. Missing real model runs, resource evidence, fresh
 held-out evidence, or review remain fail-closed as `status: incomplete`.
+The development sample must be a JSON object with a `frames` array of unique
+`sha256` entries; opaque sample files cannot establish held-out independence.

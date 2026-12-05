@@ -3,7 +3,17 @@
   "frozen_from_sha256": null,
   "values": {
     "maximum_elapsed_time_s": null,
-    "minimum_supported_route_fraction": null,
-    "minimum_doorway_sample_passability_fraction": null
+    "minimum_supported_route_fraction": {
+      "single": null,
+      "multi": null,
+      "video": null
+    },
+    "minimum_doorway_sample_passability_fraction": null,
+    "landmark_applicability": {
+      "single": null,
+      "multi": null,
+      "video": null
+    },
+    "minimum_landmark_routes": null
   }
 }

@@ -232,22 +232,75 @@ class PreflightTests(unittest.TestCase):
             ledger.update(first_frame_path=str(frame.resolve()), first_frame_sha256='0' * 64)
             self.assertFalse(harness._first_frame_matches(root / 'v2v', ledger, anchor))
 
-    def test_missing_truth_and_invalid_or_below_threshold_metrics_fail_closed(self):
-        missing = {'valid': False, 'metrics': {}}
-        self.assertEqual(harness._heldout_checks(missing, {
-            'minimum_supported_route_fraction': .8,
-            'minimum_doorway_sample_passability_fraction': 1}), (False, False))
+    def test_nonapplicable_route_still_meets_geometry_and_counts_for_coverage(self):
+        thresholds = {'minimum_doorway_sample_passability_fraction': 1}
         report = {'valid': True, 'metrics': {
+            'supported_route_fraction': .9,
+            'doorway_sample_passability_fraction': .2,
+            'fixed_column_in_trusted_extent': False,
+            'fixed_column_blocked_by_wall': None}}
+        self.assertEqual(harness._heldout_checks(report, thresholds, False, .8),
+                         (True, True, False))
+        matrix = {name: {'checks': {'held_out_doorway_and_column': name == 'single',
+                                   'held_out_geometry_thresholds': True}}
+                  for name in harness.INPUTS}
+        policy = {'landmark_applicability': {'single': True, 'multi': False, 'video': False},
+                  'minimum_landmark_routes': 1}
+        passed, detail = harness._landmark_coverage(matrix, policy)
+        self.assertTrue(passed)
+        self.assertEqual(detail['declared_routes'], ['single'])
+
+    def test_missing_policy_and_required_route_miss_fail_closed(self):
+        matrix = {name: {'checks': {'held_out_doorway_and_column': True,
+                                   'held_out_geometry_thresholds': True}}
+                  for name in harness.INPUTS}
+        self.assertFalse(harness._landmark_coverage(matrix, {})[0])
+        policy = {'landmark_applicability': {'single': True, 'multi': False, 'video': False},
+                  'minimum_landmark_routes': 1}
+        matrix['single']['checks']['held_out_doorway_and_column'] = False
+        self.assertFalse(harness._landmark_coverage(matrix, policy)[0])
+        self.assertEqual(harness._heldout_checks({'valid': False, 'metrics': {}}, {
+            'minimum_doorway_sample_passability_fraction': 1}, False, .8),
+            (False, False, None))
+
+    def test_required_landmarks_and_geometry_thresholds_fail_when_missed(self):
+        thresholds = {'minimum_doorway_sample_passability_fraction': 1}
+        missed = {'valid': True, 'metrics': {
             'supported_route_fraction': .79,
             'doorway_sample_passability_fraction': 1,
             'fixed_column_in_trusted_extent': True,
             'fixed_column_blocked_by_wall': True}}
-        self.assertEqual(harness._heldout_checks(report, {
-            'minimum_supported_route_fraction': .8,
-            'minimum_doorway_sample_passability_fraction': 1}), (True, False))
-        self.assertEqual(harness._heldout_checks(report, {
-            'minimum_supported_route_fraction': None,
-            'minimum_doorway_sample_passability_fraction': 1}), (True, False))
+        self.assertEqual(harness._heldout_checks(missed, thresholds, True, .8),
+                         (True, False, True))
+        missed['metrics']['supported_route_fraction'] = .9
+        missed['metrics']['fixed_column_in_trusted_extent'] = False
+        self.assertEqual(harness._heldout_checks(missed, thresholds, True, .8),
+                         (False, True, False))
+        self.assertEqual(harness._heldout_checks(missed, thresholds, True, None),
+                         (False, False, False))
+
+    def test_supported_route_thresholds_require_exact_finite_per_route_values(self):
+        valid = {'minimum_supported_route_fraction': {
+            'single': .5, 'multi': .8, 'video': .9}}
+        self.assertTrue(harness._route_support_thresholds_valid(valid))
+        for invalid in (
+            {'minimum_supported_route_fraction': {'single': 0, 'multi': .8}},
+            {'minimum_supported_route_fraction': {'single': 0, 'multi': .8,
+                                                   'video': None}},
+            {'minimum_supported_route_fraction': {'single': True, 'multi': .8,
+                                                   'video': .9}},
+        ):
+            self.assertFalse(harness._route_support_thresholds_valid(invalid))
+
+    def test_development_sample_hash_freezes_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / 'development.json'
+            sample.write_text('{"sample":"frozen"}')
+            thresholds = {'schema': 'pwm.acceptance-thresholds.v1',
+                          'frozen_from_sha256': harness.sha(sample)}
+            self.assertTrue(harness._thresholds_frozen(thresholds, sample))
+            thresholds['frozen_from_sha256'] = '0' * 64
+            self.assertFalse(harness._thresholds_frozen(thresholds, sample))
 
 
 if __name__ == '__main__':

@@ -160,6 +160,14 @@ def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
                                 "reason": str(exc)}
             chain["outputs"] = {}
         _json(output / "chain.json", chain)
+    if chain["status"] == "complete":
+        report = check(output)
+        if not report["passed"]:
+            failed_checks = [name for name, passed in report["checks"].items() if not passed]
+            chain["status"], chain["stage"] = "failed", "chain_check"
+            chain["failure"] = {"stage": "chain_check", "type": "ValueError",
+                                "reason": "final chain check failed: " + ", ".join(failed_checks)}
+            _json(output / "chain.json", chain)
     return chain
 
 

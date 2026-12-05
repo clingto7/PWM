@@ -3,12 +3,17 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
-from . import da3_observation
-from . import da3_single_chain as chain
+try:
+    from . import da3_observation
+    from . import da3_single_chain as chain
+except ImportError:  # unittest discovery with -s experiments/indoor_static
+    import da3_observation
+    import da3_single_chain as chain
 
 
 class Prediction:
@@ -84,6 +89,16 @@ class DASingleImageChainTest(unittest.TestCase):
         self.assertEqual(result["stages"]["observation"]["status"], "failed")
         self.assertNotEqual(result["stage"], "complete")
         self.assertTrue(chain.check(output)["passed"], chain.check(output))
+
+    def test_final_chain_checker_failure_cannot_be_marked_complete(self):
+        output = self.root / "failed-final-check"
+        with patch.object(chain, "check", return_value={"passed": False,
+                                                         "checks": {"chain_linkage": False}}):
+            result = chain.run(self.rgb, self.actions, self.weights, output, "cpu",
+                               observation_provider=Provider())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failure"]["stage"], "chain_check")
+        self.assertEqual(json.loads((output / "chain.json").read_text())["status"], "failed")
 
     def test_rejects_multiframe_input_as_input_failure(self):
         frame = self.rgb / "second.png"

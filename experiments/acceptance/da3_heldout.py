@@ -97,6 +97,62 @@ def _capture_directory_for_source_route(route):
     return mapping[route]
 
 
+def _video_source_lineage(adapter_root: Path, source_manifest: dict, capture_root: Path):
+    """Authenticate the FFV1 adapter package and bind decoded frames to Doom RGB."""
+    sys.path.insert(0, str(ROOT / 'experiments' / 'first_person'))
+    import video_da3_chain
+    report = video_da3_chain.check(adapter_root)
+    if report.get('passed') is not True:
+        raise ValueError(f'video DA3 adapter check failed: {report.get("checks")}')
+    lineage = _json(adapter_root / 'lineage.json')
+    if source_manifest.get('route') != 'decoded-video-sparse-multiview':
+        raise ValueError('video adapter selected manifest route is invalid')
+    capture_route = lineage.get('source', {}).get('observation_directory')
+    source_observations = Path(capture_route).resolve()
+    expected_source = (capture_root / 'observations' / 'video').resolve()
+    if source_observations != expected_source:
+        raise ValueError('video lineage source observations differ from Doom capture')
+    return lineage, source_observations
+
+
+def _validate_video_frames(source_manifest, source_manifest_path, lineage, capture_root):
+    """Tie selected decoded frames through video package to captured RGB/tics."""
+    video_lineage = source_manifest.get('video_lineage')
+    if not isinstance(video_lineage, dict):
+        raise ValueError('selected video manifest is missing video lineage')
+    src = lineage['source']
+    if (video_lineage.get('file') != src.get('video_file')
+            or video_lineage.get('sha256') != src.get('video_sha256')
+            or video_lineage.get('source_manifest_sha256') != src.get('manifest_sha256')
+            or video_lineage.get('codec') != 'ffv1'):
+        raise ValueError('selected video manifest does not bind original FFV1 package')
+    capture_manifest_path = capture_root / 'observations' / 'video' / 'manifest.json'
+    capture_manifest = _json(capture_manifest_path)
+    capture_rows = _frames(capture_manifest, capture_manifest_path.parent, 'video capture')
+    source_frames = src.get('frames')
+    selected = source_manifest.get('frames')
+    if not isinstance(source_frames, list) or not isinstance(selected, list) or not selected:
+        raise ValueError('video lineage has no selected source frames')
+    for row in selected:
+        idx = row.get('source_index')
+        if not isinstance(idx, int) or idx < 0 or idx >= len(source_frames):
+            raise ValueError('selected video frame has invalid source index')
+        original = source_frames[idx]
+        captured = capture_rows.get(row.get('tic'))
+        if (row.get('source_file') != original.get('file')
+                or row.get('source_package_sha256') != original.get('packaged_frame_sha256')
+                or row.get('source_rgb_sha256') != original.get('rgb_sha256')
+                or row.get('tic') != original.get('tic')
+                or not captured or row.get('tic') != captured.get('tic')
+                or row.get('sha256') != _sha(source_manifest_path.parent / row.get('file', ''))):
+            raise ValueError(f'video selected frame lineage mismatch at tic {row.get("tic")}')
+        # Capture manifests hash the PPM package; adapter lineage separately
+        # binds that package to the decoded FFV1 RGB raster.
+        if captured.get('sha256') != original.get('packaged_frame_sha256'):
+            raise ValueError(f'video packaged frame differs from Doom capture at tic {row["tic"]}')
+    return capture_manifest_path, capture_manifest
+
+
 def _calibration_quality(fit, cell_size_m):
     if not isinstance(cell_size_m, (int, float)) or not math.isfinite(cell_size_m) or cell_size_m <= 0:
         raise ValueError('invalid scene floor cell size for calibration quality')
@@ -143,15 +199,23 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
             raise ValueError('source manifest path differs from checked observation lineage')
         source_manifest = _json(source_manifest_path)
         source_route = source_manifest.get('route')
-        capture_dir = _capture_directory_for_source_route(source_route)
         if source_manifest != obs_manifest or source_manifest.get('mode') != 'sparse-multiview':
             raise ValueError('source must be a checked sparse multiview manifest')
-        if source_manifest.get('scene_version') != _json(capture_root / 'diagnostics' / 'engine.json').get('scene_sha256'):
-            raise ValueError('source RGB scene version differs from Doom capture')
         if sr.get('observation_manifest_sha256') != _sha(source_manifest_path):
             raise ValueError('scene run source manifest hash mismatch')
 
-        capture_manifest_path = capture_root / 'observations' / capture_dir / 'manifest.json'
+        video_mode = source_route == 'decoded-video-sparse-multiview'
+        if video_mode:
+            adapter_root = source_dir.parent
+            lineage, _ = _video_source_lineage(adapter_root, source_manifest, capture_root)
+            capture_manifest_path, capture_manifest = _validate_video_frames(
+                source_manifest, source_manifest_path, lineage, capture_root)
+            capture_route = 'video'
+        else:
+            capture_route = _capture_directory_for_source_route(source_route)
+            capture_manifest_path = capture_root / 'observations' / capture_route / 'manifest.json'
+            capture_manifest = _json(capture_manifest_path)
+
         held_manifest_path = capture_root / 'observations' / 'held_out' / 'manifest.json'
         engine_path, wad_path = capture_root / 'diagnostics' / 'engine.json', capture_root / 'diagnostics' / 'indoor.wad'
         engine = _json(engine_path)
@@ -159,17 +223,19 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
             raise ValueError('capture WAD hash does not match engine diagnostics')
         capture_manifest = _json(capture_manifest_path)
         held_manifest = _json(held_manifest_path)
-        if capture_manifest.get('route') != source_route or held_manifest.get('route') != 'held_out':
+        expected_capture_manifest_route = 'video' if video_mode else source_route
+        if capture_manifest.get('route') != expected_capture_manifest_route or held_manifest.get('route') != 'held_out':
             raise ValueError('capture route manifest names are invalid')
         if source_manifest.get('scene_version') != engine['scene_sha256'] or held_manifest.get('scene_version') != engine['scene_sha256']:
             raise ValueError('RGB manifest scene version mismatch')
         source_rows = _frames(source_manifest, source_manifest_path.parent, 'source')
         capture_rows = _frames(capture_manifest, capture_manifest_path.parent, f'capture {source_route}')
         held_rows = _frames(held_manifest, held_manifest_path.parent, 'held-out')
-        for tic, row in source_rows.items():
-            full = capture_rows.get(tic)
-            if not full or (row['file'], row['sha256']) != (full['file'], full['sha256']):
-                raise ValueError(f'source selected RGB does not match full route at tic {tic}')
+        if not video_mode:
+            for tic, row in source_rows.items():
+                full = capture_rows.get(tic)
+                if not full or (row['file'], row['sha256']) != (full['file'], full['sha256']):
+                    raise ValueError(f'source selected RGB does not match full route at tic {tic}')
         routes = engine.get('routes', {})
         def route_map(name):
             route = routes.get(name)
@@ -181,7 +247,7 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
                     raise ValueError(f'engine route {name} has malformed or duplicate tics')
                 result[row['tic']] = row
             return result
-        survey, held = route_map(source_route), route_map('held_out')
+        survey, held = route_map('survey' if video_mode else source_route), route_map('held_out')
         if set(held_rows) != set(held):
             raise ValueError('held-out RGB manifest does not cover the complete engine route')
         if not set(source_rows) <= set(survey):
@@ -189,6 +255,9 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
         for tic, row in held_rows.items():
             if not isinstance(held[tic].get('depth_sha256'), str):
                 raise ValueError('held-out engine route is missing depth evidence')
+        hashes = {'scene_run_sha256': _sha(scene_run / 'run.json'), 'observation_run_sha256': _sha(observation_run / 'run.json'),
+                  'source_manifest_sha256': _sha(source_manifest_path), 'capture_manifest_sha256': _sha(capture_manifest_path),
+                  'heldout_manifest_sha256': _sha(held_manifest_path), 'engine_diagnostics_sha256': _sha(engine_path), 'wad_sha256': _sha(wad_path)}
         # DA3 predicted camera centers are in shared-world coordinates. Apply
         # the same recorded metric scale and floor basis used by scene build.
         from da3_geometry import load_prediction, camera_centers_shared_world
@@ -235,9 +304,6 @@ def evaluate(scene_run, observation_run, source_manifest_path, capture_root):
         evidence['doorway_samples'] = len(door_status)
         evidence['doorway_observed_samples'] = len(observed_door)
         evidence['column_samples'] = 1
-        hashes = {'scene_run_sha256': _sha(scene_run / 'run.json'), 'observation_run_sha256': _sha(observation_run / 'run.json'),
-                  'source_manifest_sha256': _sha(source_manifest_path), 'capture_manifest_sha256': _sha(capture_manifest_path),
-                  'heldout_manifest_sha256': _sha(held_manifest_path), 'engine_diagnostics_sha256': _sha(engine_path), 'wad_sha256': _sha(wad_path)}
         # Validity means evidence is complete and calibration is sound. Metric
         # pass is an independent policy result and does not change validity.
         return {'schema': SCHEMA, 'valid': True, 'metric_pass': None,

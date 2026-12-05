@@ -71,6 +71,34 @@ reruns #32 and #33 checks, and verifies chronology, hashes, RGB lineage, and
 deterministic semantic replay. It does not consult the sibling Doom diagnostics
 or treat source-engine actions as replay commands.
 
+## FFV1 video to DA3 sparse multiview (issues #30/#35/#40)
+
+`video_da3_chain.py` is an opt-in alternative that validates the same #31 FFV1
+package and frame correspondence, selects at most 12 decoded frames, writes a
+`pwm.rgb-observation.v1` package in `sparse-multiview` mode, and invokes the
+shared `da3_multiview_chain.py` stages for DA3 observation, scene, semantic
+replay, and neutral RGB proxy rendering.
+
+For at most 12 source frames, every frame is selected. For longer videos, the
+selector computes six anchors as `round(i * (N - 2) / 5)` for `i = 0..5` and
+selects each anchor and its immediate successor. This yields at most 12
+chronologically ordered frames, spreads them from the start to the end of the
+video, and preserves local overlap pairs. The selected manifest records each
+frame's source index, filename, tic, timestamp, and decoded RGB hash, plus the
+source FFV1 video's hash and source manifest hash. The adapter checker
+re-decodes the source and verifies these correspondences end to end.
+
+```sh
+python3 experiments/first_person/video_da3_chain.py run \
+  path/to/observations/video path/to/actions.json path/to/local-da3-weights \
+  path/to/video-da3-chain --device cpu
+python3 experiments/first_person/video_da3_chain.py check path/to/video-da3-chain
+```
+
+Video chronology remains independent from the semantic action script passed to
+replay. A completed chain supports a sparse-multiview DA3 scene/replay/proxy
+claim only; it does not claim video-to-video model acceptance.
+
 ## Online EdenLive V2V (issue #37)
 
 `edenlive_online.py` advances the #33 action script lazily as the existing

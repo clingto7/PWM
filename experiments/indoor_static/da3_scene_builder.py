@@ -12,6 +12,7 @@ import json
 import shutil
 import tempfile
 from pathlib import Path
+from PIL import Image
 
 import numpy as np
 
@@ -51,7 +52,9 @@ def _write_obj(path: Path, vertices: list[list[float]], faces: list[list[int]]) 
             stream.write("f " + " ".join(str(i + 1) for i in face) + "\n")
 
 
-def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float = CELL_M) -> dict:
+def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float = CELL_M,
+          exclude_aligned_mask: np.ndarray | None = None,
+          exclusion_provenance: dict | None = None) -> dict:
     """Write scene artifacts from validated DA3 arrays.
 
     Use :func:`run` for the public artifact workflow; it authenticates the DA3
@@ -65,7 +68,14 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
         raise ValueError("output directory must be empty")
 
     prediction = load_prediction(prediction_npz)
-    support = fit_floor_support(prediction.depth, prediction.intrinsics, prediction.extrinsics)
+    if exclude_aligned_mask is not None:
+        if len(prediction.depth) != 1 or exclude_aligned_mask.shape != prediction.depth[0].shape or exclude_aligned_mask.dtype != bool:
+            raise ValueError("aligned object mask must match a single DA3 processed image")
+        if not isinstance(exclusion_provenance, dict) or not exclusion_provenance.get("selected_mask_pixels_sha256"):
+            raise ValueError("object mask exclusion requires authenticated provenance")
+    support = fit_floor_support(
+        prediction.depth, prediction.intrinsics, prediction.extrinsics,
+        exclude_masks=(exclude_aligned_mask[None, ...] if exclude_aligned_mask is not None else None))
     # DA3 declares metric depth, but its estimated eye-to-floor distance can
     # differ from the scene-independent 1.6 m player prior. Apply the recorded
     # calibration to geometry and collision so the proxy camera agrees with
@@ -78,9 +88,16 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
 
     camera_clouds = []
     floor_flags = []
+    exclusion_flags = []
     for frame_index, (depth, intrinsics) in enumerate(zip(prediction.depth, prediction.intrinsics)):
         camera, valid = backproject_depth(depth, intrinsics)
         camera_clouds.append(camera)
+        if exclude_aligned_mask is not None:
+            if frame_index != 0:
+                raise ValueError("object-mask exclusion requires single-frame DA3 prediction")
+            exclusion_flags.append(exclude_aligned_mask.ravel()[valid.ravel()])
+        else:
+            exclusion_flags.append(np.zeros(len(camera), dtype=bool))
         supported = np.zeros(len(camera), dtype=bool)
         pixels = np.asarray(support.frames[frame_index]["observed_pixel_xy"], dtype=np.int64)
         if pixels.size:
@@ -105,8 +122,11 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
         for index, count in enumerate(counts_by_frame)
     ], axis=0) * support.scale
     floor_evidence = np.concatenate(floor_flags, axis=0)
+    excluded = np.concatenate(exclusion_flags)
+    if len(excluded) != len(points):
+        raise ValueError("aligned mask and DA3 point count differ")
     signed_height = _dot_points(points, normal) + plane[3]
-    floor = floor_evidence & (np.abs(signed_height) <= FLOOR_TOLERANCE_M)
+    floor = floor_evidence & ~excluded & (np.abs(signed_height) <= FLOOR_TOLERANCE_M)
     if int(floor.sum()) < 30:
         raise ValueError("no trustworthy metric floor points")
     relative = points - origin
@@ -122,7 +142,9 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     voxel_h = cell_m
     height_bin = np.floor(np.maximum(signed_height, 0.0) / voxel_h).astype(np.int64)
     counts: dict[tuple[int, int, int], int] = {}
-    for x, z, h, distance in zip(gx, gz, height_bin, signed_height):
+    for x, z, h, distance, is_excluded in zip(gx, gz, height_bin, signed_height, excluded):
+        if is_excluded:
+            continue
         if FLOOR_TOLERANCE_M < distance <= MAX_OBSTACLE_HEIGHT_M:
             key = (int(x), int(z), int(h))
             counts[key] = counts.get(key, 0) + 1
@@ -194,6 +216,8 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
                         "no unseen walls, doors, columns, or ceiling are inferred",
                         "voxel surfaces are a conservative discretization of observed depth"],
     }
+    if exclusion_provenance is not None:
+        scene["object_mask_exclusion"] = dict(exclusion_provenance)
     (output / "scene.json").write_text(json.dumps(scene, indent=2, sort_keys=True) + "\n")
     return scene
 
@@ -206,7 +230,67 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = CELL_M) -> dict:
+def _object_mask_binding(object_run: Path, source: Path, observation: dict) -> tuple[np.ndarray, dict]:
+    """Authenticate #36 SAM2 pixels and align them to exact DA3 processed RGB."""
+    try:
+        from ..indoor_objects import object_physics, da3_mask_proxy
+        from . import da3_observation
+    except ImportError:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "indoor_objects"))
+        import object_physics, da3_mask_proxy, da3_observation
+    audit = object_physics.check(object_run)
+    if not audit.get("passed"):
+        raise ValueError("#36 object run did not pass its checker")
+    artifact = json.loads((object_run / "replay.json").read_text())
+    inference = artifact.get("object", {}).get("inference", {})
+    if artifact.get("schema") != object_physics.SCHEMA or inference.get("mask_backend") != "sam2_uniform_points":
+        raise ValueError("a verified #36 SAM2 proposal mask is required")
+    frames = observation.get("input", {}).get("frames", [])
+    if len(frames) != 1:
+        raise ValueError("object-mask exclusion requires single-frame DA3 observation")
+    frame = frames[0]
+    rgb_path = Path(artifact["rgb_path"]).resolve()
+    mask_path = Path(artifact["mask_path"]).resolve()
+    rgb_hash, mask_hash = artifact.get("rgb_sha256"), artifact.get("mask_sha256")
+    if rgb_hash != frame.get("sha256") or _sha256(rgb_path) != rgb_hash or _sha256(mask_path) != mask_hash:
+        raise ValueError("#36 object RGB/mask hashes do not match DA3 frame")
+    stored_rgb = source / "inputs" / frame["file"]
+    if not stored_rgb.is_file() or _sha256(stored_rgb) != rgb_hash:
+        raise ValueError("DA3 checked source RGB is missing or changed")
+    camera = observation.get("input", {}).get("camera", {})
+    proposals, _, _ = object_physics.load_mask_proposals(mask_path, (int(camera["height"]), int(camera["width"])))
+    index = inference.get("mask_proposal_index")
+    if type(index) is not int or not 0 <= index < len(proposals):
+        raise ValueError("authenticated #36 selected mask proposal index is invalid")
+    selected = proposals[index]
+    selected_hash = hashlib.sha256(np.packbits(selected).tobytes()).hexdigest()
+    if selected_hash != inference.get("selected_mask_pixels_sha256"):
+        raise ValueError("#36 selected proposal pixels differ from checked inference")
+    process_res = da3_observation.check(source)["parameters"]["process_res"]
+    with Image.open(stored_rgb) as image:
+        source_pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    expected_rgb, first, final = da3_mask_proxy.preprocess_rgb(source_pixels, process_res)
+    with np.load(source / "prediction.npz", allow_pickle=False) as archive:
+        processed = archive["processed_images"]
+    if processed.shape != (1, *expected_rgb.shape) or processed.dtype != np.uint8 or not np.array_equal(processed[0], expected_rgb):
+        raise ValueError("DA3 processed RGB differs from reproduced source preprocessing")
+    aligned = da3_mask_proxy.align_mask(selected, first, final)
+    provenance = {"selected_mask_pixels_sha256": selected_hash,
+        "source_run_hashes": {"object_replay_sha256": _sha256(object_run / "replay.json"),
+            "object_manifest_sha256": _sha256(object_run / "manifest.json"),
+            "da3_run_sha256": _sha256(source / "run.json"),
+            "da3_prediction_sha256": _sha256(source / "prediction.npz"),
+            "rgb_sha256": rgb_hash, "mask_sha256": mask_hash},
+        "alignment": {"method": "exact_da3_preprocess_rgb_then_nearest_mask",
+            "process_res": process_res, "source_size_wh": [source_pixels.shape[1], source_pixels.shape[0]],
+            "first_resize_wh": list(first), "depth_size_wh": list(final),
+            "processed_rgb_match": "exact_uint8", "aligned_mask_pixels": int(aligned.sum())}}
+    return aligned, provenance
+
+
+def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = CELL_M,
+        object_run: str | Path | None = None) -> dict:
     """Authenticate a DA3 observation, build a scene, and record its lineage."""
     try:
         from . import da3_observation
@@ -220,7 +304,10 @@ def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = 
     try:
         observation = da3_observation.check(source)
         prediction = source / "prediction.npz"
-        scene = build(prediction, output, cell_m=cell_m)
+        binding = _object_mask_binding(Path(object_run).resolve(), source, observation) if object_run else None
+        scene = build(prediction, output, cell_m=cell_m,
+                      exclude_aligned_mask=binding[0] if binding else None,
+                      exclusion_provenance=binding[1] if binding else None)
         artifacts = {name: _sha256(output / name)
                      for name in ("scene.json", "visual.obj", "collision.obj")}
         record = {
@@ -229,6 +316,8 @@ def run(observation_dir: str | Path, output_dir: str | Path, *, cell_m: float = 
             "observation_run_sha256": _sha256(source / "run.json"),
             "observation_manifest_sha256": observation["input"]["manifest_sha256"],
             "prediction_sha256": _sha256(prediction),
+            "object_run": str(Path(object_run).resolve()) if object_run else None,
+            "object_replay_sha256": _sha256(Path(object_run).resolve() / "replay.json") if object_run else None,
             "scene_schema": scene["schema"], "cell_size_m": cell_m,
             "outputs": artifacts,
         }
@@ -260,6 +349,14 @@ def check(output_dir: str | Path) -> dict:
             observation["input"]["manifest_sha256"] != record.get("observation_manifest_sha256") or
             _sha256(source / "prediction.npz") != record.get("prediction_sha256")):
         raise ValueError("DA3 observation lineage hash mismatch")
+    object_run = record.get("object_run")
+    if object_run:
+        object_path = Path(object_run)
+        if _sha256(object_path / "replay.json") != record.get("object_replay_sha256"):
+            raise ValueError("#36 object replay lineage hash mismatch")
+        binding = _object_mask_binding(object_path, source, observation)
+    else:
+        binding = None
     expected_names = {"run.json", "scene.json", "visual.obj", "collision.obj"}
     actual_names = {p.name for p in output.iterdir() if p.is_file()}
     if (actual_names != expected_names or any(p.is_dir() or p.is_symlink()
@@ -275,7 +372,9 @@ def check(output_dir: str | Path) -> dict:
     with tempfile.TemporaryDirectory(prefix="pwm-da3-scene-check-", dir=output.parent) as temp:
         rebuilt = Path(temp) / "rebuilt"
         rebuilt.mkdir()
-        scene = build(source / "prediction.npz", rebuilt, cell_m=float(record["cell_size_m"]))
+        scene = build(source / "prediction.npz", rebuilt, cell_m=float(record["cell_size_m"]),
+                      exclude_aligned_mask=binding[0] if binding else None,
+                      exclusion_provenance=binding[1] if binding else None)
         if scene["schema"] != record.get("scene_schema"):
             raise ValueError("rebuilt DA3 scene schema mismatch")
         for name, digest in record["outputs"].items():
@@ -292,11 +391,13 @@ def main() -> None:
     run_parser.add_argument("da3_observation_dir", type=Path)
     run_parser.add_argument("output_dir", type=Path)
     run_parser.add_argument("--cell-m", type=float, default=CELL_M)
+    run_parser.add_argument("--object-run", type=Path, help="checked #36 SAM2 object run to exclude")
     check_parser = sub.add_parser("check")
     check_parser.add_argument("output_dir", type=Path)
     args = parser.parse_args()
     try:
-        result = run(args.da3_observation_dir, args.output_dir, cell_m=args.cell_m) if args.command == "run" else check(args.output_dir)
+        result = run(args.da3_observation_dir, args.output_dir, cell_m=args.cell_m,
+                     object_run=args.object_run) if args.command == "run" else check(args.output_dir)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, KeyError, json.JSONDecodeError, ImportError) as exc:
         parser.exit(2, f"{exc}\n")

@@ -38,6 +38,7 @@ def fit_floor_support(
     *,
     grid_size: float = 0.5,
     seed: int = 0,
+    exclude_masks: np.ndarray | None = None,
 ) -> FloorSupport:
     """Fit visible floor from DA3 arrays; evidence includes only observed pixels.
 
@@ -52,6 +53,8 @@ def fit_floor_support(
         raise ValueError("depth and intrinsics must have matching non-empty frame dimensions")
     if grid_size <= 0 or not np.isfinite(grid_size):
         raise ValueError("grid_size must be finite and positive")
+    if exclude_masks is not None and (exclude_masks.shape != depth.shape or exclude_masks.dtype != bool):
+        raise ValueError("excluded pixels must be a boolean mask matching DA3 depth")
 
     camera_points_by_frame, masks, counts = [], [], []
     height, width = depth.shape[1:]
@@ -75,7 +78,9 @@ def fit_floor_support(
         rows, cols = np.nonzero(valid)
         lower = rows >= int(height * 0.55)
         near = image[rows, cols] <= 12.0
-        keep = lower & near & np.isfinite(shared).all(axis=1)
+        excluded = (exclude_masks[frame, rows, cols] if exclude_masks is not None
+                    else np.zeros(len(rows), dtype=bool))
+        keep = lower & near & ~excluded & np.isfinite(shared).all(axis=1)
         candidate_points.append(shared[keep])
         candidate_pixels.append(np.stack((cols[keep], rows[keep]), axis=1))
     camera_centers = camera_centers_shared_world(extrinsics)

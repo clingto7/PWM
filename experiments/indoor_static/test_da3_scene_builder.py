@@ -83,6 +83,36 @@ class DA3SceneBuilderTest(unittest.TestCase):
         finally:
             context.close()
 
+    def test_aligned_mask_pixels_are_removed_from_floor_and_static_voxels(self):
+        context = _prediction()
+        path, temp = next(context)
+        try:
+            mask = np.zeros((64, 80), dtype=bool)
+            mask[17:31, 32:47] = True  # observed synthetic vertical panel
+            provenance = {"selected_mask_pixels_sha256": "a" * 64,
+                          "source_run_hashes": {"object_replay_sha256": "b" * 64}}
+            scene = build(path, Path(temp) / "excluded", exclude_aligned_mask=mask,
+                          exclusion_provenance=provenance)
+            baseline = build(path, Path(temp) / "baseline")
+            self.assertGreater(baseline["static_geometry"]["observed_occupancy_voxel_count"], 0)
+            self.assertEqual(scene["static_geometry"]["observed_occupancy_voxel_count"], 0)
+            self.assertEqual(scene["object_mask_exclusion"], provenance)
+        finally:
+            context.close()
+
+    def test_mask_removing_floor_support_fails_closed(self):
+        context = _prediction()
+        path, temp = next(context)
+        try:
+            mask = np.zeros((64, 80), dtype=bool)
+            mask[35:, :] = True
+            provenance = {"selected_mask_pixels_sha256": "a" * 64}
+            with self.assertRaisesRegex(ValueError, "trustworthy floor"):
+                build(path, Path(temp) / "insufficient", exclude_aligned_mask=mask,
+                      exclusion_provenance=provenance)
+        finally:
+            context.close()
+
     def test_nonempty_output_rejected(self):
         context = _prediction()
         path, temp = next(context)

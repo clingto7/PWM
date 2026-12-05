@@ -112,36 +112,31 @@ class HeldoutEvaluatorTests(unittest.TestCase):
             'schema': 'pwm.rgb-observation.v1', 'scene_version': self.version,
             'route': 'decoded-video', 'frames': [{'file': '0229.ppm', 'tic': 49,
                 'sha256': original_hash}]}))
-        selected_dir = self.root / 'run' / 'decoded_observations'
+        pipeline_root = self.root / 'runs' / 'spec30-30f85be-video'
+        selected_dir = pipeline_root / 'decoded_observations'
         selected_dir.mkdir(parents=True)
         selected = selected_dir / '00005.ppm'
         selected.write_bytes(original.read_bytes())
         selected_hash = digest(selected)
         (selected_dir / 'manifest.json').write_text(json.dumps({
             'frames': [{'file': '00005.ppm', 'tic': 49, 'sha256': selected_hash}]}))
-        (observations / 'source.json').write_text(json.dumps({
+        (pipeline_root / 'source.json').write_text(json.dumps({
             'schema': 'pwm.first-person-video.v1', 'source': {'frame_selection': {
                 'selected_frames': [{'index': 5, 'file': '0229.ppm', 'tic': 49,
                                      'rgb_sha256': digest_bytes(bytes((1, 2, 3)))}]}}}))
-        # Evaluator is given the original source observations manifest.
+        # Source observations and the separate #35 pipeline output mirror the
+        # real A800 layout; evaluator receives both roots independently.
         self.source = observations / 'manifest.json'
         self.scene = self.root / 'scene.json'
         scene = json.loads(self.scene.read_text())
         scene['evidence']['anchor_view'] = '00005.ppm'
         self.write(self.scene, scene)
-        # The evaluator expects run/source.json adjacent to the source manifest's
-        # decoded directory, as produced by video.py; mirror that layout here.
-        (observations / 'decoded_observations').mkdir()
-        (observations / 'decoded_observations' / '00005.ppm').write_bytes(selected.read_bytes())
-        decoded_manifest = observations / 'decoded_observations' / 'manifest.json'
-        decoded_manifest.write_text((selected_dir / 'manifest.json').read_text())
-        outputs = {'source.json': digest(observations / 'source.json'),
+        decoded_manifest = selected_dir / 'manifest.json'
+        outputs = {'source.json': digest(pipeline_root / 'source.json'),
                    'decoded_observations/manifest.json': digest(decoded_manifest),
-                   'decoded_observations/00005.ppm': digest(observations / 'decoded_observations' / '00005.ppm')}
-        (observations / 'manifest.json').write_text(json.dumps({'schema': 'pwm.rgb-observation.v1',
-            'scene_version': self.version, 'route': 'decoded-video', 'frames': [{'file': '0229.ppm',
-                'tic': 49, 'sha256': original_hash}], 'outputs_sha256': outputs}))
-        result = evaluate(self.scene, self.source, self.capture)
+                   'decoded_observations/00005.ppm': digest(selected)}
+        (pipeline_root / 'manifest.json').write_text(json.dumps({'outputs_sha256': outputs}))
+        result = evaluate(self.scene, self.source, self.capture, video_pipeline_root=pipeline_root)
         self.assertTrue(result['valid'], result['errors'])
         self.assertEqual(result['calibration']['anchor_tic'], 49)
 
@@ -150,11 +145,10 @@ class HeldoutEvaluatorTests(unittest.TestCase):
         observations_manifest = json.loads(self.source.read_text())
         observations_manifest['frames'][0]['sha256'] = digest(original)
         self.write(self.source, observations_manifest)
-        outputs['source.json'] = digest(observations / 'source.json')
-        (observations / 'manifest.json').write_text(json.dumps({'schema': 'pwm.rgb-observation.v1',
-            'scene_version': self.version, 'route': 'decoded-video', 'frames': [{'file': '0229.ppm',
-                'tic': 49, 'sha256': digest(original)}], 'outputs_sha256': outputs}))
-        result = evaluate(self.scene, self.source, self.capture)
+        observations_manifest = json.loads(self.source.read_text())
+        observations_manifest['frames'][0]['sha256'] = digest(original)
+        self.write(self.source, observations_manifest)
+        result = evaluate(self.scene, self.source, self.capture, video_pipeline_root=pipeline_root)
         self.assertFalse(result['valid'])
         self.assertIn('does not match selected-frame lineage', result['errors'][0])
 

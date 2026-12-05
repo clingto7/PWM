@@ -22,6 +22,26 @@ def write(path, data):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_video_heldout_call_passes_separate_pipeline_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / 'observations' / 'manifest.json'
+            pipeline = root / 'runs' / 'video'
+            (pipeline / 'reconstruction' / 'scene').mkdir(parents=True)
+            scene = pipeline / 'reconstruction' / 'scene' / 'scene.json'
+            scene.write_text('{}')
+            capture = root / 'capture'
+            with patch.object(harness, 'run_checker', return_value={'passed': True}), \
+                 patch.object(harness, '_source_manifest', return_value=manifest), \
+                 patch.object(harness, 'run_heldout', return_value={'valid': True}) as scorer, \
+                 patch.object(harness, '_source_anchor', return_value=None), \
+                 patch.object(harness, '_object_run_binding_matches', return_value=False), \
+                 patch.object(harness, '_replay_behavior', return_value={}):
+                harness._check_input('video', {'pipeline': str(pipeline)}, root, 1,
+                                     capture_root=capture,
+                                     geometry_thresholds={'minimum_supported_route_fraction': {'video': 0}})
+            self.assertEqual(scorer.call_args.kwargs['video_pipeline_root'], pipeline)
+
     def test_full_gate_manifest_evidence_accepts_complete_rgb_model_and_resource_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

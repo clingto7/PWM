@@ -52,7 +52,7 @@ def _inside(poly, x, z):
     return inside
 
 
-def _anchor_frame(scene, source, source_manifest_path, source_manifest):
+def _anchor_frame(scene, source, source_manifest_path, source_manifest, video_pipeline_root=None):
     """Resolve a #32 selected video frame to its hash-verified source record."""
     anchor = scene.get('evidence', {}).get('anchor_view')
     if not isinstance(anchor, str) or Path(anchor).name != anchor or not anchor:
@@ -70,14 +70,17 @@ def _anchor_frame(scene, source, source_manifest_path, source_manifest):
         raise ValueError('scene anchor_view is not a source manifest frame')
     selection = source.get('source', {}).get('frame_selection')
     selected = selection.get('selected_frames') if isinstance(selection, dict) else None
-    output_manifest_path = source_manifest_path.parent / 'manifest.json'
+    if video_pipeline_root is None:
+        raise ValueError('video pipeline root is required for selected-frame anchor mapping')
+    video_pipeline_root = Path(video_pipeline_root)
+    output_manifest_path = video_pipeline_root / 'manifest.json'
     output_manifest = _read(output_manifest_path)
     artifact_hashes = output_manifest.get('outputs_sha256')
     if (source.get('schema') != 'pwm.first-person-video.v1' or
             not isinstance(artifact_hashes, dict) or
-            artifact_hashes.get('source.json') != sha(source_manifest_path.parent / 'source.json')):
+            artifact_hashes.get('source.json') != sha(video_pipeline_root / 'source.json')):
         raise ValueError('video source artifact is not bound to its output manifest')
-    decoded_manifest_path = source_manifest_path.parent / 'decoded_observations' / 'manifest.json'
+    decoded_manifest_path = video_pipeline_root / 'decoded_observations' / 'manifest.json'
     decoded_dir = decoded_manifest_path.parent
     try:
         decoded_manifest = _read(decoded_manifest_path)
@@ -127,7 +130,7 @@ def _anchor_frame(scene, source, source_manifest_path, source_manifest):
     return original
 
 
-def evaluate(scene_path, source_manifest_path, capture_root):
+def evaluate(scene_path, source_manifest_path, capture_root, video_pipeline_root=None):
     scene_path, source_manifest_path, capture_root = map(Path, (scene_path, source_manifest_path, capture_root))
     errors = []
     hashes = {}
@@ -137,8 +140,8 @@ def evaluate(scene_path, source_manifest_path, capture_root):
     try:
         scene, source_manifest = _read(scene_path), _read(source_manifest_path)
         source = {}
-        video_source_path = source_manifest_path.parent / 'source.json'
-        if video_source_path.is_file():
+        video_source_path = Path(video_pipeline_root) / 'source.json' if video_pipeline_root else None
+        if video_source_path and video_source_path.is_file():
             source = _read(video_source_path)
         held_path = capture_root / 'observations' / 'held_out' / 'manifest.json'
         engine_path = capture_root / 'diagnostics' / 'engine.json'
@@ -191,7 +194,8 @@ def evaluate(scene_path, source_manifest_path, capture_root):
         if len(held_route) != len(held_frames):
             raise ValueError('held-out manifest must cover the complete held-out engine route')
 
-        anchor_frame = _anchor_frame(scene, source, source_manifest_path, source_manifest)
+        anchor_frame = _anchor_frame(scene, source, source_manifest_path, source_manifest,
+                                     video_pipeline_root)
         anchor_row = survey[anchor_frame['tic']]
         calibration_tic = min(survey)
         calibration_row = survey[calibration_tic]
@@ -270,8 +274,10 @@ def main():
     parser.add_argument('scene_json', type=Path)
     parser.add_argument('source_manifest_json', type=Path)
     parser.add_argument('capture_root', type=Path)
+    parser.add_argument('--video-pipeline-root', type=Path)
     args = parser.parse_args()
-    report = evaluate(args.scene_json, args.source_manifest_json, args.capture_root)
+    report = evaluate(args.scene_json, args.source_manifest_json, args.capture_root,
+                      video_pipeline_root=args.video_pipeline_root)
     print(json.dumps(report, sort_keys=True, indent=2))
     raise SystemExit(0 if report['valid'] else 1)
 

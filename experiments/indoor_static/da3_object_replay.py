@@ -147,11 +147,10 @@ def _static_object_clear(geometry, u, foot, v, obj):
     # holes under the center of a wide proxy.
     if not geometry.footprint_supported(u, v, sx, sz):
         return False
-    i0, i1 = math.floor((u-sx/2)/geometry.cell), math.floor((u+sx/2)/geometry.cell)
-    j0, j1 = math.floor((v-sz/2)/geometry.cell), math.floor((v+sz/2)/geometry.cell)
-    h0, h1 = math.floor(foot/geometry.cell), math.floor((foot+sy)/geometry.cell)
-    return not any((i, j, h) in geometry.obstacles for i in range(i0, i1+1)
-                   for j in range(j0, j1+1) for h in range(h0, h1+1))
+    xs = da3_mask_proxy._positive_volume_cells(u-sx/2, u+sx/2, geometry.cell)
+    zs = da3_mask_proxy._positive_volume_cells(v-sz/2, v+sz/2, geometry.cell)
+    hs = da3_mask_proxy._positive_volume_cells(foot, foot+sy, geometry.cell)
+    return not any((i, j, h) in geometry.obstacles for i in xs for j in zs for h in hs)
 
 
 def replay(scene, object_shape, actions_doc):

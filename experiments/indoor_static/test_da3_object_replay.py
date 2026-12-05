@@ -47,6 +47,15 @@ class DA3ObjectReplayTests(unittest.TestCase):
         u, foot, v = proxy['position_grid_m']
         self.assertFalse(obj._static_object_clear(geometry, u, foot, v, proxy))
 
+    def test_static_voxel_face_touch_is_clear_but_positive_overlap_blocks(self):
+        candidate = {'dimensions_m': [.4, .5, .4]}
+        geometry = obj.fp.DA3GridGeometry(fixture_scene())
+        # A box spanning x=[.5,.9] only touches voxel column 9 at its face.
+        geometry.obstacles.add((9, 7, 0))
+        self.assertTrue(obj._static_object_clear(geometry, .7, 0., .7, candidate))
+        geometry.obstacles.add((8, 7, 0))
+        self.assertFalse(obj._static_object_clear(geometry, .7, 0., .7, candidate))
+
     def test_initial_proxy_with_center_floor_hole_fails_closed(self):
         scene = fixture_scene()
         scene['floor']['cells_xz'].remove([7, 7])

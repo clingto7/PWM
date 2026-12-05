@@ -155,6 +155,17 @@ python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
   --multiview-object-replay-run MULTIVIEW_OBJECT_REPLAY_RUN
 ```
 
+Optionally include checked moving-object RGB frames. This mode requires the
+multiview object replay above; it reruns the frame renderer checker, verifies
+the render's scene, replay, and proxy hashes and proxy path against that replay,
+and reports the checked frame count.
+
+```sh
+python3 -m experiments.acceptance.da3 SCENE_RUN REPLAY_RUN PROXY_RUN \
+  --multiview-object-replay-run MULTIVIEW_OBJECT_REPLAY_RUN \
+  --multiview-object-frames-run MULTIVIEW_OBJECT_FRAMES_RUN
+```
+
 This command reports observations and abstentions. It is not the #40 gate.
 DA3 scenes currently lack independently labeled doorway/column landmarks, and
 no checked transform binds #31 Doom held-out coordinates to the DA3 grid.

@@ -13,6 +13,7 @@ from pathlib import Path
 from experiments.indoor_static import da3_scene_builder, da3_first_person, da3_proxy_renderer
 from experiments.indoor_static import da3_object_replay
 from experiments.indoor_static import da3_multiview_object_replay
+from experiments.indoor_static import da3_multiview_object_proxy_renderer
 
 SCHEMA = 'pwm.da3-acceptance-observations.v1'
 
@@ -94,7 +95,8 @@ def _valid_point(point):
 
 
 def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
-             multiview_object_replay_run=None, heldout_diagnostics=None):
+             multiview_object_replay_run=None, multiview_object_frames_run=None,
+             heldout_diagnostics=None):
     """Re-run the artifact checkers and summarize only directly evidenced facts."""
     scene_run, replay_run, proxy_run = map(Path, (scene_run, replay_run, proxy_run))
     report = {'schema': SCHEMA, 'valid': False, 'checks': {}, 'observations': {},
@@ -152,6 +154,8 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
 
         if object_replay_run is not None and multiview_object_replay_run is not None:
             raise ValueError('choose only one object replay mode')
+        if multiview_object_frames_run is not None and multiview_object_replay_run is None:
+            raise ValueError('multiview object frames require --multiview-object-replay-run')
         if multiview_object_replay_run is not None:
             multiview_object_replay_run = Path(multiview_object_replay_run)
             objcheck = da3_multiview_object_replay.check(multiview_object_replay_run)
@@ -181,6 +185,26 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
                  'stable_within_tolerance': idle_stable if idle_displacements else None})
             report['observations']['blocked_static_object_contacts'] = _observation(
                 'observed' if blocked else 'unobserved', {'contact_steps': blocked})
+            if multiview_object_frames_run is not None:
+                frames_run = Path(multiview_object_frames_run)
+                frames_check = da3_multiview_object_proxy_renderer.check(frames_run)
+                if not frames_check.get('passed'):
+                    raise ValueError('DA3 multiview object frames checker rejected the render')
+                frames = _read(frames_run / 'render.json')
+                if (frames.get('scene_sha256') != scene_digest or
+                        frames.get('replay_sha256') != sha(obj_path) or
+                        frames.get('proxy_sha256') != obj.get('proxy_sha256') or
+                        Path(frames.get('proxy_path', '')).resolve() != Path(obj.get('proxy_path', '')).resolve()):
+                    raise ValueError('DA3 multiview object frames lineage differs from supplied object replay')
+                frame_rows = frames.get('frames')
+                if not isinstance(frame_rows, list) or len(frame_rows) != len(obj.get('steps', [])):
+                    raise ValueError('DA3 multiview object frame count differs from supplied object replay')
+                report['checks']['multiview_object_frames'] = 'passed'
+                report['hashes']['multiview_object_frames_render_sha256'] = sha(frames_run / 'render.json')
+                report['hashes']['multiview_object_frames_inputs'] = {
+                    key: frames[key] for key in ('scene_sha256', 'replay_sha256', 'proxy_sha256')}
+                report['observations']['multiview_object_frame_count'] = _observation(
+                    'observed', {'frame_count': len(frame_rows)})
         elif object_replay_run is not None:
             object_replay_run = Path(object_replay_run)
             objcheck = da3_object_replay.check(object_replay_run)
@@ -223,11 +247,13 @@ def main():
     p.add_argument('proxy_run', type=Path)
     p.add_argument('--object-replay-run', type=Path)
     p.add_argument('--multiview-object-replay-run', type=Path)
+    p.add_argument('--multiview-object-frames-run', type=Path)
     p.add_argument('--heldout-diagnostics', type=Path)
     args = p.parse_args()
     result = evaluate(args.scene_run, args.replay_run, args.proxy_run,
                       object_replay_run=args.object_replay_run,
                       multiview_object_replay_run=args.multiview_object_replay_run,
+                      multiview_object_frames_run=args.multiview_object_frames_run,
                       heldout_diagnostics=args.heldout_diagnostics)
     print(json.dumps(result, sort_keys=True, indent=2))
     raise SystemExit(0 if result['valid'] else 1)

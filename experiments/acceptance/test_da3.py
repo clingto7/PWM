@@ -10,6 +10,7 @@ from experiments.acceptance import da3
 from experiments.indoor_static import da3_first_person as fp, da3_scene_builder, da3_proxy_renderer
 from experiments.indoor_static import da3_object_replay
 from experiments.indoor_static import da3_multiview_object_replay
+from experiments.indoor_static import da3_multiview_object_proxy_renderer
 
 
 def scene_doc():
@@ -155,9 +156,10 @@ class DA3AcceptanceTest(unittest.TestCase):
             actions = root/'actions.json'
             actions.write_text(json.dumps({'actions': [action()]}))
             object_run.mkdir()
-            (object_run/'replay.json').write_text(json.dumps({
+            object_doc = {
                 'scene_path': str((scene_run/'scene.json').resolve()),
                 'scene_sha256': fp.sha(scene_run/'scene.json'),
+                'proxy_path': str((root/'proxy-artifact.json').resolve()),
                 'actions_sha256': fp.sha(actions), 'proxy_sha256': 'proxy-hash',
                 'association_sha256': 'association-hash',
                 'proposal_manifest_sha256': 'proposal-hash', 'rgb_manifest_sha256': 'rgb-hash',
@@ -169,19 +171,58 @@ class DA3AcceptanceTest(unittest.TestCase):
                      'object': {'position_grid_m': [.2, 0., 0.]},
                      'contacts': [{'type': 'player_object_contact'},
                                   {'type': 'static_scene_contact'}]},
-                ]}))
+                ]}
+            (root/'proxy-artifact.json').write_text('{}')
+            (object_run/'replay.json').write_text(json.dumps(object_doc))
+            frames_run = root/'frames'; frames_run.mkdir()
+            frames_doc = {'scene_sha256': fp.sha(scene_run/'scene.json'),
+                          'replay_sha256': fp.sha(object_run/'replay.json'),
+                          'proxy_path': object_doc['proxy_path'], 'proxy_sha256': 'proxy-hash',
+                          'frames': [{'index': 0}, {'index': 1}]}
+            (frames_run/'render.json').write_text(json.dumps(frames_doc))
             with patch.object(da3_scene_builder, 'check', return_value=record):
                 fp.run(scene_run/'scene.json', actions, replay_run)
                 da3_proxy_renderer.run(scene_run, replay_run, proxy_run, size=(9, 7))
-                with patch.object(da3_multiview_object_replay, 'check', return_value={'passed': True}) as checker:
+                with patch.object(da3_multiview_object_replay, 'check', return_value={'passed': True}) as checker, \
+                     patch.object(da3_multiview_object_proxy_renderer, 'check', return_value={'passed': True}) as frames_checker:
                     result = da3.evaluate(scene_run, replay_run, proxy_run,
-                        multiview_object_replay_run=object_run)
+                        multiview_object_replay_run=object_run,
+                        multiview_object_frames_run=frames_run)
             checker.assert_called_once_with(object_run)
+            frames_checker.assert_called_once_with(frames_run)
             self.assertTrue(result['valid'], result['errors'])
             self.assertEqual(result['hashes']['multiview_object_inputs']['proposal_manifest_sha256'], 'proposal-hash')
             self.assertEqual(result['observations']['object_contact_displacement']['detail']['horizontal_displacement_m'], [.2])
             self.assertEqual(result['observations']['object_idle_stability']['status'], 'observed')
             self.assertEqual(result['observations']['blocked_static_object_contacts']['detail']['contact_steps'], 1)
+            self.assertEqual(result['hashes']['multiview_object_frames_inputs']['replay_sha256'], fp.sha(object_run/'replay.json'))
+            self.assertEqual(result['observations']['multiview_object_frame_count']['detail']['frame_count'], 2)
+
+            frames_doc['replay_sha256'] = 'mismatched-replay'
+            (frames_run/'render.json').write_text(json.dumps(frames_doc))
+            with patch.object(da3_scene_builder, 'check', return_value=record), \
+                 patch.object(da3_multiview_object_replay, 'check', return_value={'passed': True}), \
+                 patch.object(da3_multiview_object_proxy_renderer, 'check', return_value={'passed': True}):
+                result = da3.evaluate(scene_run, replay_run, proxy_run,
+                    multiview_object_replay_run=object_run,
+                    multiview_object_frames_run=frames_run)
+            self.assertFalse(result['valid'])
+            self.assertIn('frames lineage differs', result['errors'][0])
+
+    def test_multiview_frames_require_multiview_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_run, replay_run, proxy_run = [root/name for name in ('scene', 'replay', 'proxy')]
+            record = make_scene_run(scene_run)
+            actions = root/'actions.json'; actions.write_text(json.dumps({'actions': [action()]}))
+            frames_run = root/'frames'; frames_run.mkdir()
+            with patch.object(da3_scene_builder, 'check', return_value=record):
+                fp.run(scene_run/'scene.json', actions, replay_run)
+                da3_proxy_renderer.run(scene_run, replay_run, proxy_run, size=(9, 7))
+                result = da3.evaluate(scene_run, replay_run, proxy_run,
+                                      multiview_object_frames_run=frames_run)
+            self.assertFalse(result['valid'])
+            self.assertIn('require --multiview-object-replay-run', result['errors'][0])
 
     def test_multiview_mode_fails_closed_when_checker_rejects_artifact(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -19,9 +19,10 @@ MAX_FRAMES = shared.MAX_MULTI_FRAMES
 
 
 def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
-        device: str, *, observation_provider=None) -> dict:
+        device: str, *, observation_provider=None, scene_builder_provider=None) -> dict:
     return shared.run(rgb_dir, actions_path, weights, output, device,
-                      observation_provider=observation_provider, multi_image=True)
+                      observation_provider=observation_provider, multi_image=True,
+                      scene_builder_provider=scene_builder_provider)
 
 
 def check(output: Path) -> dict:

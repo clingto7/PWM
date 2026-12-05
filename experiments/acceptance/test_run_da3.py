@@ -161,6 +161,12 @@ class RouteRunnerTests(unittest.TestCase):
             run_da3.run("single", self.rgb, self.actions, self.weights, self.root / "out",
                         object_replay=self.root / "replay")
 
+    def test_multi_object_route_requires_explicit_sam2_weights(self):
+        output = self.root / "multi-out"
+        with self.assertRaisesRegex(ValueError, "--sam2-weights"):
+            run_da3.run("multi", self.rgb, self.actions, self.weights, output, "cpu")
+        self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

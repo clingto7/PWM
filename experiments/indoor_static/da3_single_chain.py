@@ -63,7 +63,8 @@ def _inventory(root: Path) -> dict:
 
 
 def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
-        device: str, *, observation_provider=None, multi_image=False) -> dict:
+        device: str, *, observation_provider=None, multi_image=False,
+        scene_builder_provider=None) -> dict:
     """Run the shared DA3 stages for one image or sparse multi-image input."""
     rgb_dir, actions_path, weights = map(lambda p: Path(p).resolve(),
                                          (rgb_dir, actions_path, weights))
@@ -115,7 +116,9 @@ def run(rgb_dir: Path, actions_path: Path, weights: Path, output: Path,
         calls = {
             "observation": lambda: da3_observation.run(
                 rgb_dir, destinations["observation"], weights, device, observation_provider),
-            "scene": lambda: da3_scene_builder.run(destinations["observation"], destinations["scene"]),
+            "scene": lambda: (scene_builder_provider(destinations["observation"], destinations["scene"])
+                              if scene_builder_provider is not None else
+                              da3_scene_builder.run(destinations["observation"], destinations["scene"])),
             "replay": lambda: da3_first_person.run(
                 destinations["scene"] / "scene.json", actions_path, destinations["replay"]),
             "proxy": lambda: da3_proxy_renderer.run(

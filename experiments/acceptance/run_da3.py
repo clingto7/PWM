@@ -21,6 +21,8 @@ from pathlib import Path
 from experiments.acceptance import da3
 from experiments.indoor_static import da3_single_chain, da3_multiview_chain
 from experiments.first_person import video_da3_chain
+from experiments.indoor_objects import multiview_proposals, da3_multiview_association, da3_multiview_object_proxy
+from experiments.indoor_static import da3_multiview_object_replay, da3_multiview_object_proxy_renderer
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "pwm.da3-unattended-run.v1"
@@ -56,19 +58,27 @@ def _inventory(root: Path) -> dict[str, str]:
 
 def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         device: str = "cuda", *, object_replay: Path | None = None,
-        object_frames: Path | None = None, observation_provider=None) -> dict:
+        object_frames: Path | None = None, sam2_weights: Path | None = None,
+        observation_provider=None) -> dict:
     if route not in ROUTES:
         raise ValueError(f"route must be one of {', '.join(ROUTES)}")
     rgb, actions, weights, output = (Path(p).expanduser().resolve()
                                      for p in (rgb, actions, weights, output))
     object_replay = Path(object_replay).expanduser().resolve() if object_replay else None
     object_frames = Path(object_frames).expanduser().resolve() if object_frames else None
+    sam2_weights = Path(sam2_weights).expanduser().resolve() if sam2_weights else None
     if (object_replay is None) != (object_frames is None):
         raise ValueError("multiview object replay and frames must be supplied together")
     if object_replay is not None and route != "multi":
         raise ValueError("multiview object evidence is supported only for the multi route")
-    if not rgb.is_dir() or not actions.is_file() or not weights.is_dir():
-        raise ValueError("RGB input, actions file, and weights directory must exist")
+    if route == "multi" and sam2_weights is None:
+        raise ValueError("the multi route requires --sam2-weights to generate checked object stages")
+    if object_replay is not None:
+        raise ValueError("external multiview object artifacts are not accepted by the unattended runner")
+    if sam2_weights is not None and route != "multi":
+        raise ValueError("--sam2-weights is supported only for the multi route")
+    if not rgb.is_dir() or not actions.is_file() or not weights.is_dir() or (sam2_weights is not None and not sam2_weights.is_dir()):
+        raise ValueError("RGB input, actions file, and model weights directories must exist")
     if output.exists() and (output.is_symlink() or any(output.iterdir())):
         raise ValueError("output must be an empty directory")
     output.mkdir(parents=True, exist_ok=True)
@@ -86,9 +96,36 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
     current_stage = "da3_chain"
     try:
         chain_dir = output / "chain"
+        scene_builder_provider = None
+        if route == "multi" and sam2_weights is not None:
+            manifest["inputs"]["sam2_weights_directory"] = str(sam2_weights)
+            proposals_dir, association_dir = output / "object_proposals", output / "object_association"
+            def scene_builder_provider(observation_dir, scene_dir):
+                nonlocal current_stage
+                current_stage = "object_proposals"
+                tick_stage = time.perf_counter()
+                proposal_result = multiview_proposals.run(rgb, sam2_weights, proposals_dir, device)
+                proposal_check = multiview_proposals.check(proposals_dir, rgb)
+                manifest["stages"]["object_proposals"] = {"status": "complete", "elapsed_s": round(time.perf_counter()-tick_stage, 6),
+                    "record": "object_proposals/manifest.json", "record_sha256": sha(proposals_dir / "manifest.json"), "checker": proposal_check}
+                current_stage = "object_association"
+                tick_stage = time.perf_counter()
+                association_result = da3_multiview_association.run(proposals_dir, observation_dir, rgb, association_dir)
+                association_check = da3_multiview_association.check(association_dir, proposals_dir, observation_dir, rgb)
+                manifest["stages"]["object_association"] = {"status": "complete", "elapsed_s": round(time.perf_counter()-tick_stage, 6),
+                    "record": "object_association/association.json", "record_sha256": sha(association_dir / "association.json"), "checker": association_check}
+                if association_result.get("status") != "associated" or association_check.get("passed") is not True:
+                    raise RuntimeError("SAM2 proposals did not produce a checked multiview object association")
+                da3_scene_builder.run(observation_dir, scene_dir, association_run=association_dir,
+                    proposal_run=proposals_dir, rgb_source=rgb)
+            from experiments.indoor_static import da3_scene_builder
         tick = time.perf_counter()
-        result = ROUTES[route].run(rgb, actions, weights, chain_dir, device,
-                                   observation_provider=observation_provider)
+        if route == "multi":
+            result = ROUTES[route].run(rgb, actions, weights, chain_dir, device,
+                observation_provider=observation_provider, scene_builder_provider=scene_builder_provider)
+        else:
+            result = ROUTES[route].run(rgb, actions, weights, chain_dir, device,
+                                       observation_provider=observation_provider)
         manifest["stages"]["da3_chain"] = {
             "status": result.get("status", "failed"),
             "elapsed_s": round(time.perf_counter() - tick, 6),
@@ -120,6 +157,42 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         if chain_check.get("passed") is not True:
             raise RuntimeError(f"{route} DA3 route checker rejected output: {chain_check}")
 
+        if route == "multi" and sam2_weights is not None:
+            scene_run, observation_dir = chain_dir / "scene", chain_dir / "observation"
+            proxy_json = output / "object_proxy.json"
+            current_stage = "object_proxy"
+            tick = time.perf_counter()
+            da3_multiview_object_proxy.build(output / "object_association", output / "object_proposals", rgb,
+                observation_dir, scene_run, proxy_json)
+            proxy_check = da3_multiview_object_proxy.check(proxy_json, output / "object_association",
+                output / "object_proposals", rgb, observation_dir, scene_run)
+            manifest["stages"]["object_proxy"] = {"status": "complete" if proxy_check.get("checks", {}).get("recomputed") else "failed",
+                "elapsed_s": round(time.perf_counter()-tick, 6), "record": "object_proxy.json",
+                "record_sha256": sha(proxy_json), "checker": proxy_check}
+            if proxy_check.get("checks", {}).get("recomputed") is not True:
+                raise RuntimeError(f"multiview object proxy check failed: {proxy_check}")
+            object_replay = output / "object_replay"
+            current_stage = "object_replay"
+            tick = time.perf_counter()
+            da3_multiview_object_replay.run(scene_run / "scene.json", actions, observation_dir,
+                                             proxy_json, object_replay)
+            replay_check = da3_multiview_object_replay.check(object_replay)
+            manifest["stages"]["object_replay"] = {"status": "complete" if replay_check.get("passed") else "failed",
+                "elapsed_s": round(time.perf_counter()-tick, 6), "record": "object_replay/replay.json",
+                "record_sha256": sha(object_replay / "replay.json"), "checker": replay_check}
+            if replay_check.get("passed") is not True:
+                raise RuntimeError(f"multiview object replay check failed: {replay_check}")
+            object_frames = output / "object_frames"
+            current_stage = "object_frames"
+            tick = time.perf_counter()
+            da3_multiview_object_proxy_renderer.run(scene_run / "scene.json", object_replay, object_frames)
+            frame_check = da3_multiview_object_proxy_renderer.check(object_frames)
+            manifest["stages"]["object_frames"] = {"status": "complete" if frame_check.get("passed") else "failed",
+                "elapsed_s": round(time.perf_counter()-tick, 6), "record": "object_frames/render.json",
+                "record_sha256": sha(object_frames / "render.json"), "checker": frame_check}
+            if frame_check.get("passed") is not True:
+                raise RuntimeError(f"multiview object frame check failed: {frame_check}")
+
         current_stage = "acceptance"
         if route == "video":
             scene_run, replay_run, proxy_run = chain_dir / "da3_chain" / "scene", chain_dir / "da3_chain" / "replay", chain_dir / "da3_chain" / "proxy"
@@ -149,6 +222,7 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         manifest["status"] = "failed"
         manifest["failure"] = {"stage": current_stage,
                                 "type": type(exc).__name__, "reason": str(exc)}
+        manifest["stages"].setdefault(current_stage, {"status": "failed", "reason": str(exc)})
         if "da3_chain" not in manifest["stages"]:
             manifest["stages"]["da3_chain"] = {"status": "failed"}
     finally:
@@ -202,10 +276,13 @@ def check(output: Path) -> dict:
         if not checks["output_inventory"]:
             errors.append("output inventory differs from recorded hashes")
 
+        route = manifest.get("route")
         actions = Path(manifest.get("inputs", {}).get("actions", {}).get("path", ""))
         rgb_directory = Path(manifest.get("inputs", {}).get("rgb_directory", ""))
         weights_directory = Path(manifest.get("inputs", {}).get("weights_directory", ""))
         checks["input_paths"] = (rgb_directory.is_dir() and weights_directory.is_dir())
+        if route == "multi" and manifest.get("inputs", {}).get("sam2_weights_directory"):
+            checks["input_paths"] = checks["input_paths"] and Path(manifest["inputs"]["sam2_weights_directory"]).is_dir()
         if not checks["input_paths"]:
             errors.append("RGB or weights input directory is missing")
         expected_actions_sha = manifest.get("inputs", {}).get("actions", {}).get("sha256")
@@ -214,7 +291,6 @@ def check(output: Path) -> dict:
         if not checks["input_actions"]:
             errors.append("semantic actions are missing or their hash changed")
 
-        route = manifest.get("route")
         route_module = ROUTES.get(route)
         revision = manifest.get("revision")
         checks["revision"] = isinstance(revision, str) and bool(revision) and revision != "unknown"
@@ -289,6 +365,30 @@ def check(output: Path) -> dict:
                         errors.append(f"acceptance reevaluation raised {type(exc).__name__}: {exc}")
                 if not checks["acceptance_recomputed"]:
                     errors.append("recomputed DA3 acceptance differs from recorded result")
+                if route == "multi" and manifest.get("inputs", {}).get("sam2_weights_directory"):
+                    object_stages = manifest.get("stages", {})
+                    for stage, record_name in (("object_proposals", "object_proposals/manifest.json"),
+                            ("object_association", "object_association/association.json"),
+                            ("object_proxy", "object_proxy.json"), ("object_replay", "object_replay/replay.json"),
+                            ("object_frames", "object_frames/render.json")):
+                        stage_record = object_stages.get(stage, {})
+                        artifact = _inside_output(output, record_name)
+                        if stage_record.get("status") != "complete" or not artifact.is_file() or sha(artifact) != stage_record.get("record_sha256"):
+                            errors.append(f"{stage} stage record is absent or hash-invalid")
+                    try:
+                        proposals = multiview_proposals.check(output / "object_proposals", rgb)
+                        association = da3_multiview_association.check(output / "object_association", output / "object_proposals", chain_dir / "observation", rgb)
+                        proxy = da3_multiview_object_proxy.check(output / "object_proxy.json", output / "object_association", output / "object_proposals", rgb, chain_dir / "observation", chain_dir / "scene")
+                        object_replay_check = da3_multiview_object_replay.check(output / "object_replay")
+                        object_frames_check = da3_multiview_object_proxy_renderer.check(output / "object_frames")
+                        checks["object_route"] = (proposals.get("passed") is True and association.get("passed") is True
+                            and proxy.get("checks", {}).get("recomputed") is True
+                            and object_replay_check.get("passed") is True and object_frames_check.get("passed") is True)
+                    except Exception as exc:
+                        errors.append(f"object-route checker raised {type(exc).__name__}: {exc}")
+                        checks["object_route"] = False
+                    if not checks["object_route"]:
+                        errors.append("multiview object stage lineage or checker failed")
     except Exception as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
     return {"schema": "pwm.da3-unattended-check.v1", "passed": all(checks.values()),
@@ -315,10 +415,13 @@ def main() -> None:
                         help="external development replay bound to this run's multiview scene (not generated here)")
     parser.add_argument("--multiview-object-frames", type=Path,
                         help="external development frames bound to the supplied replay and this run's scene")
+    parser.add_argument("--sam2-weights", type=Path,
+                        help="SAM2.1 Hiera Large weights required to automatically generate multi-route object stages")
     args = parser.parse_args()
     result = run(args.route, args.rgb, args.actions, args.weights, args.output, args.device,
                  object_replay=args.multiview_object_replay,
-                 object_frames=args.multiview_object_frames)
+                 object_frames=args.multiview_object_frames,
+                 sam2_weights=args.sam2_weights)
     print(json.dumps(result, sort_keys=True))
     raise SystemExit(0 if result["status"] == "complete" else 2)
 

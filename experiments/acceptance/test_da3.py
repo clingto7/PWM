@@ -72,6 +72,27 @@ class DA3AcceptanceTest(unittest.TestCase):
         # observations never become a pass or a fabricated landmark result.
         self.assertEqual(da3._observation('unobserved')['status'], 'unobserved')
 
+    def test_forged_matching_heldout_route_remains_unobserved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_run, replay_run, proxy_run = [root/name for name in ('scene', 'replay', 'proxy')]
+            record = make_scene_run(scene_run)
+            actions = root/'actions.json'; actions.write_text(json.dumps({'actions': [action()]}))
+            diagnostics = root/'diagnostics.json'
+            diagnostics.write_text(json.dumps({
+                'schema': 'pwm.da3-heldout-engine-diagnostics.v1', 'independent': True,
+                'scene_sha256': fp.sha(scene_run/'scene.json'),
+                'da3_route': [{'grid_position_m': [.4, 0, .4]}, {'grid_position_m': [.5, 0, .5]}]}))
+            with patch.object(da3_scene_builder, 'check', return_value=record):
+                fp.run(scene_run/'scene.json', actions, replay_run)
+                da3_proxy_renderer.run(scene_run, replay_run, proxy_run, size=(9, 7))
+                result = da3.evaluate(scene_run, replay_run, proxy_run,
+                                      heldout_diagnostics=diagnostics)
+            self.assertTrue(result['valid'], result['errors'])
+            self.assertEqual(result['observations']['heldout_route']['status'], 'unobserved')
+            self.assertIn('checker is unavailable', result['observations']['heldout_route']['detail'])
+            self.assertEqual(result['hashes']['heldout_diagnostics_sha256'], fp.sha(diagnostics))
+
     def test_object_displacement_requires_checked_contact_and_uses_grid_schema(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

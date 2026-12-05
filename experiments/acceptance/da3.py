@@ -127,30 +127,16 @@ def evaluate(scene_run, replay_run, proxy_run, *, object_replay_run=None,
         else:
             report['observations']['object_contact_displacement'] = _observation('unobserved', 'no DA3 object replay supplied')
 
-        # Held-out engine formats in #31 are Doom-specific. Accept only an explicit
-        # DA3 route record; otherwise preserve an abstention instead of applying Doom coordinates.
+        # No checked producer currently authenticates DA3 held-out route transforms
+        # or engine diagnostics, so caller-supplied route claims cannot establish evidence.
         if heldout_diagnostics is None:
             report['observations']['heldout_route'] = _observation('unobserved', 'no independent held-out diagnostics supplied')
         else:
-            diagnostics = _read(heldout_diagnostics)
-            route = diagnostics.get('da3_route') if isinstance(diagnostics, dict) else None
-            if (not isinstance(diagnostics, dict) or
-                    diagnostics.get('schema') != 'pwm.da3-heldout-engine-diagnostics.v1' or
-                    diagnostics.get('independent') is not True or
-                    diagnostics.get('scene_sha256') != scene_digest or
-                    not isinstance(route, list) or not route):
-                report['observations']['heldout_route'] = _observation('unobserved', 'diagnostics do not provide the DA3 route schema')
-            else:
-                pts = [row.get('grid_position_m') for row in route if isinstance(row, dict)]
-                valid = len(pts) == len(route) and all(isinstance(p, list) and len(p) == 3 and
-                    all(isinstance(v, (int, float)) and math.isfinite(v) for v in p) for p in pts)
-                if not valid:
-                    raise ValueError('held-out DA3 route has malformed grid positions')
-                inside = [geom.supported(float(p[0]), float(p[2])) for p in pts]
-                report['observations']['heldout_route'] = _observation('observed', {
-                    'samples': len(pts), 'supported_fraction': sum(inside) / len(inside),
-                    'all_samples_supported': all(inside)})
+            heldout_path = Path(heldout_diagnostics)
+            if heldout_path.is_file():
                 report['hashes']['heldout_diagnostics_sha256'] = sha(heldout_diagnostics)
+            report['observations']['heldout_route'] = _observation(
+                'unobserved', 'DA3 held-out transform/engine diagnostic checker is unavailable')
         report['valid'] = True
     except Exception as exc:
         report['errors'].append(f'{type(exc).__name__}: {exc}')

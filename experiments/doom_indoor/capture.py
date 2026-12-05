@@ -210,7 +210,10 @@ def capture(root):
 
 def check(root):
     root = Path(root)
-    for name in ('single', 'multi', 'video', 'room_video', 'held_out', 'object_multi', 'object_video'):
+    package_names = ['single', 'multi', 'video', 'held_out', 'object_multi', 'object_video']
+    if (root / 'observations' / 'room_video').exists():
+        package_names.append('room_video')
+    for name in package_names:
         folder = root / 'observations' / name
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['schema'] == 'pwm.rgb-observation.v1'

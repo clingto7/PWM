@@ -1,6 +1,7 @@
 """Public capture and verification contract for issue 31."""
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,15 @@ class CaptureContractTest(unittest.TestCase):
             self.assertIn("nonempty", result.stderr)
             self.assertEqual(list(output.iterdir()), [marker])
             self.assertEqual(marker.read_bytes(), b"preserve this file")
+
+    def test_check_accepts_legacy_capture_without_room_video(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "run"
+            subprocess.run([sys.executable, str(SCRIPT), "capture", str(output)], check=True)
+            room_video = output / "observations" / "room_video"
+            self.assertTrue(room_video.is_dir())
+            shutil.rmtree(room_video)
+            subprocess.run([sys.executable, str(SCRIPT), "check", str(output)], check=True)
 
     def test_packages_are_repeatable_and_diagnostics_are_isolated(self):
         with tempfile.TemporaryDirectory() as root:

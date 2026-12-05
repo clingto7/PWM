@@ -244,6 +244,21 @@ class OnlineAdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'lineage'):
                     checker_module.check(output, scene_path, actions)
                 (output/'action_timeline.json').write_bytes(original_timeline)
+                ledger = json.loads(original_timeline)
+                ledger['action_physics_proxy'][0]['physics_wall_s'] = float('nan')
+                (output/'action_timeline.json').write_text(json.dumps(ledger))
+                (output/'steps.jsonl').write_text(''.join(
+                    json.dumps(row) + '\n' for row in ledger['action_physics_proxy']))
+                with self.assertRaisesRegex(ValueError, 'timing'):
+                    checker_module.check(output, scene_path, actions)
+                (output/'action_timeline.json').write_bytes(original_timeline)
+                ledger = json.loads(original_timeline)
+                (output/'steps.jsonl').write_text(''.join(
+                    json.dumps(row) + '\n' for row in ledger['action_physics_proxy']))
+                ledger['spans'][0]['resize_wall_s'] = True
+                (output/'action_timeline.json').write_text(json.dumps(ledger))
+                with self.assertRaisesRegex(ValueError, 'timing'):
+                    checker_module.check(output, scene_path, actions)
 
     def test_real_object_physics_artifact_drives_lazy_online_proxy(self):
         # This is the same small RGB-only indoor scene used by #36's CPU tests.

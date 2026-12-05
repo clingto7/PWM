@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,10 @@ from pathlib import Path
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def nonnegative_time(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
 def video_info(path):
@@ -149,7 +154,7 @@ def check(root, scene_path, actions_path):
                     raise ValueError(f'object proxy pixels differ at step {index}')
         if index and event.get('action_received_wall_s', -1) < events[index - 1].get('action_received_wall_s', -1):
             raise ValueError('step event timing is out of order')
-        if any(not isinstance(event.get(key), (int, float)) or event[key] < 0
+        if any(not nonnegative_time(event.get(key))
                for key in ('action_received_wall_s', 'physics_wall_s', 'proxy_render_wall_s', 'proxy_save_wall_s')):
             raise ValueError(f'step {index} is missing nonnegative online timing measurements')
         if grid_replay is not None:
@@ -180,8 +185,11 @@ def check(root, scene_path, actions_path):
     next_latent = next_decoded = 0
     for chunk_index, (span, event) in enumerate(zip(spans, chunks)):
         start, amount = span.get('latent_start'), span.get('latent_count')
-        if start != next_latent or not isinstance(amount, int) or amount < 1 or amount > 3:
+        if type(start) is not int or type(amount) is not int or start != next_latent or amount < 1 or amount > 3:
             raise ValueError('sample spans are missing or out of chunk order')
+        if any(not nonnegative_time(span.get(key))
+               for key in ('resize_wall_s', 'model_condition_ready_wall_s')):
+            raise ValueError('model condition span has invalid timing measurements')
         samples = [4 * i for i in range(start, start + amount)]
         if (span.get('source_frame_indices') != samples or
                 span.get('physics_frames_through') != samples[-1] or

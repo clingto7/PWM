@@ -32,7 +32,13 @@ class RouteRunnerTests(unittest.TestCase):
                 folder = dest / name
                 folder.mkdir(parents=True)
                 (folder / "artifact.json").write_text("{}")
-            (dest / "chain.json").write_text('{"status":"complete"}')
+            nested = dest / "observation"
+            nested.mkdir()
+            (nested / "manifest.json").write_text('{"nested":true}')
+            chain = {"status": "complete", "revision": run_da3._revision(), "inputs": {
+                "rgb_directory": str(rgb), "actions_path": str(actions),
+                "actions_sha256": run_da3.sha(actions), "weights_path": str(weights)}}
+            (dest / "chain.json").write_text(json.dumps(chain))
             return {"status": "complete"}
 
         with patch.object(run_da3.da3_single_chain, "run", fake_chain), \
@@ -47,7 +53,56 @@ class RouteRunnerTests(unittest.TestCase):
         self.assertEqual("complete", result["stages"]["chain_check"]["status"])
         accept.assert_called_once()
         self.assertTrue(result["outputs"])
+        self.assertIn("chain/observation/manifest.json", result["outputs"])
         self.assertEqual(json.loads((output / "manifest.json").read_text()), result)
+        with patch.object(run_da3.da3_single_chain, "check", return_value={"passed": True, "checks": {"lineage": True}}), \
+             patch.object(run_da3.da3, "evaluate", return_value={"valid": True, "observations": {}}):
+            report = run_da3.check(output)
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["checks"]["input_binding"])
+
+    def test_check_detects_nested_artifact_tampering(self):
+        output = self.root / "out"
+
+        def fake_chain(rgb, actions, weights, dest, device, **kwargs):
+            for name in ("scene", "replay", "proxy"):
+                folder = dest / name
+                folder.mkdir(parents=True)
+                (folder / "artifact.json").write_text("{}")
+            nested = dest / "observation"
+            nested.mkdir()
+            (nested / "manifest.json").write_text('{"nested":true}')
+            (dest / "chain.json").write_text('{"status":"complete"}')
+            return {"status": "complete"}
+
+        with patch.object(run_da3.da3_single_chain, "run", fake_chain), \
+             patch.object(run_da3.da3_single_chain, "check", return_value={"passed": True}), \
+             patch.object(run_da3.da3, "evaluate", return_value={"valid": True}):
+            run_da3.run("single", self.rgb, self.actions, self.weights, output)
+            (output / "chain" / "observation" / "manifest.json").write_text('{"nested":false}')
+            report = run_da3.check(output)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["checks"]["output_inventory"])
+
+    def test_check_detects_actions_hash_change(self):
+        output = self.root / "out"
+
+        def fake_chain(rgb, actions, weights, dest, device, **kwargs):
+            for name in ("scene", "replay", "proxy"):
+                folder = dest / name
+                folder.mkdir(parents=True)
+                (folder / "artifact.json").write_text("{}")
+            (dest / "chain.json").write_text('{"status":"complete"}')
+            return {"status": "complete"}
+
+        with patch.object(run_da3.da3_single_chain, "run", fake_chain), \
+             patch.object(run_da3.da3_single_chain, "check", return_value={"passed": True}), \
+             patch.object(run_da3.da3, "evaluate", return_value={"valid": True}):
+            run_da3.run("single", self.rgb, self.actions, self.weights, output)
+            self.actions.write_text('{"actions": [1]}')
+            report = run_da3.check(output)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["checks"]["input_actions"])
 
     def test_failed_chain_skips_acceptance(self):
         output = self.root / "out"

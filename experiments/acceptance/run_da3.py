@@ -13,6 +13,7 @@ import hashlib
 import json
 import platform
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +49,7 @@ def _inventory(root: Path) -> dict[str, str]:
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise ValueError(f"output contains symlink: {path.relative_to(root)}")
-        if path.is_file() and path.name != "manifest.json":
+        if path.is_file() and path != root / "manifest.json":
             result[path.relative_to(root).as_posix()] = sha(path)
     return result
 
@@ -91,10 +92,10 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
         manifest["stages"]["da3_chain"] = {
             "status": result.get("status", "failed"),
             "elapsed_s": round(time.perf_counter() - tick, 6),
-            "record": str(chain_dir / ("manifest.json" if route == "video" else "chain.json")),
+            "record": (chain_dir / ("manifest.json" if route == "video" else "chain.json")).relative_to(output).as_posix(),
             "record_sha256": None,
         }
-        record_path = Path(manifest["stages"]["da3_chain"]["record"])
+        record_path = output / manifest["stages"]["da3_chain"]["record"]
         if record_path.is_file():
             manifest["stages"]["da3_chain"]["record_sha256"] = sha(record_path)
             try:
@@ -124,6 +125,12 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
             scene_run, replay_run, proxy_run = chain_dir / "da3_chain" / "scene", chain_dir / "da3_chain" / "replay", chain_dir / "da3_chain" / "proxy"
         else:
             scene_run, replay_run, proxy_run = chain_dir / "scene", chain_dir / "replay", chain_dir / "proxy"
+        acceptance_inputs = {"scene_run": scene_run.relative_to(output).as_posix(),
+                            "replay_run": replay_run.relative_to(output).as_posix(),
+                            "proxy_run": proxy_run.relative_to(output).as_posix()}
+        if object_replay is not None:
+            acceptance_inputs["multiview_object_replay_run"] = str(object_replay)
+            acceptance_inputs["multiview_object_frames_run"] = str(object_frames)
         tick = time.perf_counter()
         acceptance = da3.evaluate(scene_run, replay_run, proxy_run,
             multiview_object_replay_run=object_replay,
@@ -133,6 +140,7 @@ def run(route: str, rgb: Path, actions: Path, weights: Path, output: Path,
             "status": "complete" if acceptance.get("valid") else "failed",
             "elapsed_s": round(time.perf_counter() - tick, 6),
             "record": "acceptance.json", "record_sha256": sha(output / "acceptance.json"),
+            "inputs": acceptance_inputs,
         }
         if not acceptance.get("valid"):
             raise RuntimeError("DA3 read-only acceptance adapter rejected produced artifacts")
@@ -159,7 +167,143 @@ def _write(path: Path, value) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def _inside_output(root: Path, value: str) -> Path:
+    candidate = Path(value)
+    if candidate.is_absolute():
+        raise ValueError(f"manifest path must be relative to run output: {value}")
+    resolved = (root / candidate).resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(f"manifest path escapes run output: {value}")
+    return resolved
+
+
+def check(output: Path) -> dict:
+    """Read-only validation of runner manifest, artifacts, and acceptance."""
+    output = Path(output).expanduser().resolve()
+    checks = {"manifest": False, "output_inventory": False, "input_paths": False, "input_actions": False,
+              "revision": False, "chain_record": False, "input_binding": False, "route_checker": False,
+              "acceptance_record": False, "acceptance_recomputed": False}
+    errors = []
+    try:
+        if output.is_symlink() or not output.is_dir():
+            raise ValueError("run output must be a regular directory")
+        manifest_path = output / "manifest.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ValueError("runner manifest missing or symlinked")
+        manifest = json.loads(manifest_path.read_text())
+        checks["manifest"] = manifest.get("schema") == SCHEMA and manifest.get("status") == "complete"
+        if not checks["manifest"]:
+            errors.append("runner manifest schema or status is invalid")
+
+        try:
+            checks["output_inventory"] = manifest.get("outputs") == _inventory(output)
+        except (OSError, ValueError) as exc:
+            errors.append(f"output inventory: {exc}")
+        if not checks["output_inventory"]:
+            errors.append("output inventory differs from recorded hashes")
+
+        actions = Path(manifest.get("inputs", {}).get("actions", {}).get("path", ""))
+        rgb_directory = Path(manifest.get("inputs", {}).get("rgb_directory", ""))
+        weights_directory = Path(manifest.get("inputs", {}).get("weights_directory", ""))
+        checks["input_paths"] = (rgb_directory.is_dir() and weights_directory.is_dir())
+        if not checks["input_paths"]:
+            errors.append("RGB or weights input directory is missing")
+        expected_actions_sha = manifest.get("inputs", {}).get("actions", {}).get("sha256")
+        checks["input_actions"] = (actions.is_file() and isinstance(expected_actions_sha, str)
+                                    and sha(actions) == expected_actions_sha)
+        if not checks["input_actions"]:
+            errors.append("semantic actions are missing or their hash changed")
+
+        route = manifest.get("route")
+        route_module = ROUTES.get(route)
+        revision = manifest.get("revision")
+        checks["revision"] = isinstance(revision, str) and bool(revision) and revision != "unknown"
+        if not checks["revision"]:
+            errors.append("run revision is missing")
+
+        if route_module is None:
+            errors.append("unsupported route in runner manifest")
+        else:
+            chain_stage = manifest.get("stages", {}).get("da3_chain", {})
+            chain_record = _inside_output(output, chain_stage.get("record", ""))
+            expected_record_hash = chain_stage.get("record_sha256")
+            checks["chain_record"] = (chain_stage.get("status") == "complete"
+                and chain_record.is_file() and isinstance(expected_record_hash, str)
+                and sha(chain_record) == expected_record_hash)
+            if not checks["chain_record"]:
+                errors.append("DA3 route record is missing or its hash changed")
+            if checks["chain_record"]:
+                record_doc = json.loads(chain_record.read_text())
+                chain_revision = record_doc.get("revision")
+                if chain_revision is not None and chain_revision != revision:
+                    checks["revision"] = False
+                    errors.append("runner and DA3 chain revisions differ")
+                action_evidence = manifest["inputs"]["actions"]
+                if route == "video":
+                    semantic = record_doc.get("semantic_actions", {})
+                    source = record_doc.get("source", {})
+                    checks["input_binding"] = (
+                        semantic.get("file") == action_evidence.get("path")
+                        and semantic.get("sha256") == action_evidence.get("sha256")
+                        and source.get("observation_directory") == manifest["inputs"].get("rgb_directory"))
+                else:
+                    chain_inputs = record_doc.get("inputs", {})
+                    checks["input_binding"] = (
+                        chain_inputs.get("actions_path") == action_evidence.get("path")
+                        and chain_inputs.get("actions_sha256") == action_evidence.get("sha256")
+                        and chain_inputs.get("rgb_directory") == manifest["inputs"].get("rgb_directory")
+                        and chain_inputs.get("weights_path") == manifest["inputs"].get("weights_directory"))
+                if not checks["input_binding"]:
+                    errors.append("runner inputs do not match DA3 route input lineage")
+                chain_dir = _inside_output(output, "chain")
+                try:
+                    route_result = route_module.check(chain_dir)
+                    checks["route_checker"] = (route_result.get("passed") is True
+                        and manifest.get("stages", {}).get("chain_check", {}).get("passed") is True
+                        and route_result == manifest["stages"]["chain_check"].get("result"))
+                except Exception as exc:
+                    errors.append(f"route checker raised {type(exc).__name__}: {exc}")
+                if not checks["route_checker"]:
+                    errors.append("DA3 route checker no longer passes or its result changed")
+
+                acceptance_stage = manifest.get("stages", {}).get("acceptance", {})
+                acceptance_path = _inside_output(output, acceptance_stage.get("record", ""))
+                inputs = acceptance_stage.get("inputs", {})
+                checks["acceptance_record"] = (acceptance_stage.get("status") == "complete"
+                    and acceptance_path.is_file()
+                    and acceptance_stage.get("record_sha256") == sha(acceptance_path))
+                if not checks["acceptance_record"]:
+                    errors.append("acceptance record is missing or its hash changed")
+                if checks["acceptance_record"] and checks["route_checker"]:
+                    try:
+                        scene = _inside_output(output, inputs["scene_run"])
+                        replay = _inside_output(output, inputs["replay_run"])
+                        proxy = _inside_output(output, inputs["proxy_run"])
+                        recomputed = da3.evaluate(
+                            scene, replay, proxy,
+                            multiview_object_replay_run=inputs.get("multiview_object_replay_run"),
+                            multiview_object_frames_run=inputs.get("multiview_object_frames_run"))
+                        recorded = json.loads(acceptance_path.read_text())
+                        checks["acceptance_recomputed"] = recomputed == recorded and recomputed.get("valid") is True
+                    except Exception as exc:
+                        errors.append(f"acceptance reevaluation raised {type(exc).__name__}: {exc}")
+                if not checks["acceptance_recomputed"]:
+                    errors.append("recomputed DA3 acceptance differs from recorded result")
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    return {"schema": "pwm.da3-unattended-check.v1", "passed": all(checks.values()),
+            "checks": checks, "errors": errors}
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "check":
+        parser = argparse.ArgumentParser(description="Read-only check of an unattended DA3 run")
+        parser.add_argument("check")
+        parser.add_argument("output", type=Path)
+        args = parser.parse_args()
+        result = check(args.output)
+        print(json.dumps(result, sort_keys=True))
+        raise SystemExit(0 if result["passed"] else 2)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("rgb", type=Path)

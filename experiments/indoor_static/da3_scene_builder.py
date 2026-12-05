@@ -289,7 +289,7 @@ def _object_mask_binding(object_run: Path, source: Path, observation: dict) -> t
             "process_res": process_res, "source_size_wh": [source_pixels.shape[1], source_pixels.shape[0]],
             "first_resize_wh": list(first), "depth_size_wh": list(final),
             "processed_rgb_match": "exact_uint8", "aligned_mask_pixels": int(aligned.sum())}}
-    return aligned, provenance
+    return aligned[None, ...], provenance
 
 
 def _association_mask_binding(association_run: Path, proposal_run: Path,
@@ -351,8 +351,6 @@ def _association_mask_binding(association_run: Path, proposal_run: Path,
             raise ValueError("selected proposal index is out of range")
         raw_mask = masks[proposal_index]
         raw_hash = da3_multiview_association.mask_sha(raw_mask)
-        if raw_hash != member.get("mask_sha256"):
-            raise ValueError("selected proposal mask hash differs from association member")
         stored_rgb = rgb_dir / frame["file"]
         with Image.open(stored_rgb) as image:
             source_pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
@@ -363,12 +361,15 @@ def _association_mask_binding(association_run: Path, proposal_run: Path,
         aligned = da3_mask_proxy.align_mask(raw_mask, first, final)
         if aligned.shape != depth[index].shape:
             raise ValueError("aligned proposal mask does not exactly match DA3 processed grid")
+        aligned_hash = da3_multiview_association.mask_sha(aligned)
+        if aligned_hash != member.get("mask_sha256"):
+            raise ValueError("selected aligned proposal mask hash differs from association member")
         combined[index] |= aligned
         selected_records.append({"frame_index": index, "proposal_index": proposal_index,
                                  "source_file": frame["file"], "source_rgb_sha256": frame["sha256"],
                                  "proposal_archive_sha256": row["sha256"],
                                  "proposal_mask_sha256": raw_hash,
-                                 "aligned_mask_pixels_sha256": da3_multiview_association.mask_sha(aligned),
+                                 "aligned_mask_pixels_sha256": aligned_hash,
                                  "aligned_mask_pixels": int(aligned.sum()),
                                  "alignment": {"method": "exact_da3_preprocess_rgb_then_nearest_mask",
                                                "process_res": process_res,

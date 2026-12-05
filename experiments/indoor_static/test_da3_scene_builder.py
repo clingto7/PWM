@@ -213,7 +213,8 @@ class DA3SceneBuilderTest(unittest.TestCase):
             (rgb_dir / "manifest.json").write_text(json.dumps({"frames": [
                 {"file": f"rgb-{i}.png", "sha256": "b" * 64} for i in range(2)]}))
             members = [{"frame_index": i, "proposal_index": 0,
-                        "mask_sha256": association.mask_sha(proposal_masks[i])} for i in range(2)]
+                        "mask_sha256": association.mask_sha(np.roll(proposal_masks[i], 1, axis=1))}
+                       for i in range(2)]
             selected = {"members": members, "independent_view_support": 2}
             artifact = {"schema": association.SCHEMA, "status": "associated", "selected": selected,
                         "frames": [{}, {}]}
@@ -229,7 +230,7 @@ class DA3SceneBuilderTest(unittest.TestCase):
                 from experiments.indoor_objects import da3_mask_proxy
                 with patch.object(da3_mask_proxy, "preprocess_rgb",
                                   side_effect=lambda rgb, _: (rgb, (80, 64), (80, 64))), \
-                     patch.object(da3_mask_proxy, "align_mask", side_effect=lambda mask, *_: mask.copy()):
+                     patch.object(da3_mask_proxy, "align_mask", side_effect=lambda mask, *_: np.roll(mask, 1, axis=1)):
                     aligned, provenance = _association_mask_binding(
                         assoc_dir, proposals_dir, rgb_dir, da3_dir, fake_obs)
                     self.assertEqual(aligned.shape, (2, 64, 80))
@@ -237,7 +238,9 @@ class DA3SceneBuilderTest(unittest.TestCase):
                     self.assertEqual(len(provenance["selected_members"]), 2)
                     scene = build(da3_dir / "prediction.npz", root / "scene",
                                   exclude_aligned_mask=aligned, exclusion_provenance=provenance)
-                    self.assertEqual(scene["static_geometry"]["observed_occupancy_voxel_count"], 0)
+                    baseline = build(da3_dir / "prediction.npz", root / "baseline")
+                    self.assertLess(scene["static_geometry"]["observed_occupancy_voxel_count"],
+                                    baseline["static_geometry"]["observed_occupancy_voxel_count"])
                     self.assertEqual(len(scene["object_mask_exclusion"]["selected_members"]), 2)
                     members[0]["mask_sha256"] = "0" * 64
                     artifact["selected"] = selected

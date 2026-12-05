@@ -94,6 +94,25 @@ remains an explicit failed run.
 
 ## DA3 first-person RGB proxy
 
+For a checked, associated multi-view SAM2 object, the static scene builder can
+exclude that object's selected mask in **every** DA3 frame:
+
+```sh
+python3 -m experiments.indoor_static.da3_scene_builder run \
+  path/to/da3-observation path/to/excluded-scene \
+  --association-run path/to/association \
+  --proposal-run path/to/framewise-proposals \
+  --rgb-source path/to/sparse-rgb
+python3 -m experiments.indoor_static.da3_scene_builder check \
+  path/to/excluded-scene
+```
+
+The association, proposals and RGB order are rechecked, including exact DA3
+processed-image alignment and selected mask hashes. Exclusion removes those
+pixels from floor fitting and static occupancy; it does not itself assign a
+movable body or make unobserved floor traversable. `--object-run` remains the
+single-image alternative and cannot be combined with `--association-run`.
+
 `da3_proxy_renderer.py` is an opt-in RGB view of the verified DA3 grid replay.
 It ray-casts only the scene builder's measured floor cells and repeated static
 occupancy voxels. Unobserved rays keep the dark unknown color; no enclosing

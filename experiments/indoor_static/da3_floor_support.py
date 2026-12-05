@@ -84,7 +84,7 @@ def fit_floor_support(
         sample = points[rng.choice(len(points), 3, replace=False)]
         normal = np.cross(sample[1] - sample[0], sample[2] - sample[0])
         norm = np.linalg.norm(normal)
-        if norm < 1e-8:
+        if not np.isfinite(norm) or norm < 1e-8:
             continue
         normal /= norm
         if normal[1] < 0:
@@ -105,6 +105,8 @@ def fit_floor_support(
     center = inlier_points.mean(axis=0)
     _, _, vectors = np.linalg.svd(inlier_points - center, full_matrices=False)
     normal = vectors[-1]
+    if not np.isfinite(normal).all():
+        raise ValueError("no trustworthy floor: plane refinement is non-finite")
     if normal[1] < 0:
         normal = -normal
     if normal[1] < np.cos(np.deg2rad(25)):

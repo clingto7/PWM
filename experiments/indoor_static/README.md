@@ -102,6 +102,28 @@ foot position, and eye height.
 Surfaces use neutral proxy colors; DA3 geometry alone does not provide the
 source RGB appearance or textures needed for V2V quality.
 
+## DA3 first-person object replay
+
+`da3_object_replay.py` is an opt-in extension for a checked scene built with
+`da3_scene_builder.py run --object-run ...` and the matching checked
+`da3_mask_proxy.py` artifact. It keeps static DA3 floor and voxel collision,
+and adds the automatically inferred upright box proxy as a movable body. Walk,
+jump, and turn actions use the same schema as `da3_first_person.py`. The
+replay records per-step player/object poses, velocities, contacts, and push
+actions. The checker revalidates the #36 run, DA3 observation, scene, proxy,
+and deterministic replay. A proxy marked `movable: false` is rejected.
+
+```sh
+python3 experiments/indoor_static/da3_object_replay.py run \
+  path/to/da3-scene/scene.json path/to/actions.json path/to/object-run \
+  path/to/da3-observation path/to/checked-object-proxy.json path/to/object-replay
+python3 experiments/indoor_static/da3_object_replay.py check path/to/object-replay
+```
+
+This is a deterministic conservative proxy experiment. Rotation is not
+simulated, and only measured DA3 floor cells and static voxels constrain the
+object; it does not infer missing walls or certify full rigid-body dynamics.
+
 ```sh
 python3 experiments/indoor_static/da3_proxy_renderer.py run \
   path/to/verified-da3-scene path/to/verified-da3-replay path/to/proxy

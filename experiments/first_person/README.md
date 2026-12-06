@@ -107,7 +107,9 @@ Wan2.2 5B few-step config. It does not launch inference. Supply a 24 FPS RGB
 proxy with `4n+1` frames and a near-16:9 aspect ratio; the manifest samples
 every fourth frame as the 6 FPS Proxy-DINO condition. The config disables
 `pack_first_frame` and `use_image_condition`. `--runtime-root` must name the
-directory where the prepared files will live on the inference host.
+directory where the prepared files will live on the inference host. The
+no-image mode also switches the cache's RoPE mode to `absolute`, as the vendor
+rejects `fixed_window` without a packed first frame.
 
 ```sh
 python3 experiments/first_person/edenlive_text_only.py \

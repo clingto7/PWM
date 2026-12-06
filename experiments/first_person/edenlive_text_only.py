@@ -75,6 +75,8 @@ def prepare(proxy, base_config, prompt, output, runtime_root=None):
     inference['use_image_condition'] = False
     inference['output_dir'] = str(runtime_root / 'model')
     inference['max_batches'] = 1
+    # The vendor cache rejects fixed_window RoPE without a packed first frame.
+    config['runtime']['kv_cache']['context']['rope_mode'] = 'absolute'
     (output / 'config.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
     (output / 'lineage.json').write_text(json.dumps({
         'schema': 1, 'source_proxy': str(proxy), 'source_proxy_sha256': sha256(proxy),

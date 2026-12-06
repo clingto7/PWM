@@ -20,6 +20,7 @@ class TextOnlyPreparationTest(unittest.TestCase):
             proxy.write_bytes(b'proxy')
             base = root / 'base.yaml'
             base.write_text(yaml.safe_dump({'model': {'adapter': 'wan22_diffusers'},
+                'runtime': {'kv_cache': {'context': {'rope_mode': 'fixed_window'}}},
                 'data': {'dataset': {'name': 'recording_manifest'}},
                 'inference': {'strategy': 'chunk_causal', 'chunk_size': 3,
                     'pack_first_frame': True, 'use_image_condition': True}}))
@@ -35,6 +36,7 @@ class TextOnlyPreparationTest(unittest.TestCase):
             self.assertEqual(set(dataset['params']['columns']), {'proxy_video', 'text'})
             self.assertFalse(config['inference']['pack_first_frame'])
             self.assertFalse(config['inference']['use_image_condition'])
+            self.assertEqual(config['runtime']['kv_cache']['context']['rope_mode'], 'absolute')
             self.assertEqual(config['inference']['num_frames'], 157)
             with (output / 'manifest.csv').open() as stream:
                 row = next(csv.DictReader(stream))

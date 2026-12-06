@@ -22,6 +22,12 @@ class FusionTests(unittest.TestCase):
         z = 256/116
         np.testing.assert_allclose(cloud[-1], [z-3, 0, 2-z*156/160], atol=1e-6)
 
+    def test_local_contamination_excluded_before_holdout(self):
+        self.depth[168:198, :80] *= .4
+        _, record = project(self.depth, self.k, np.eye(3), self.mask)
+        self.assertAlmostEqual(record['scale'], 2)
+        self.assertEqual(record['selected_cells'], list(range(1, 8)))
+
     def test_mask_loses_support(self):
         self.mask[:, :80] = True
         with self.assertRaisesRegex(ValueError, 'coverage'):
@@ -32,7 +38,7 @@ class FusionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'residual'):
             project(self.depth, self.k, np.eye(3), self.mask)
 
-    def test_checked_windows_to_cloud_and_tamper(self):
+    def test_complete_audit_and_tamper(self):
         import json
         import tempfile
         from pathlib import Path
@@ -64,11 +70,25 @@ class FusionTests(unittest.TestCase):
                     fusion.pilot, 'check', return_value=model):
                 fusion.execute('run', root, root, out)
                 self.assertEqual(fusion.execute('check', root, root, out)['frames'], len(chosen))
-                points = np.load(out/'xyz.npy')
-                points[-1, 2] += 1
-                np.save(out/'xyz.npy', points)
+                record = json.loads((out/'fusion.json').read_text())
+                self.assertEqual(record['failure_stage'], 'global_consistency_unverified')
+                self.assertFalse((out/'xyz.npy').exists())
+                depths = np.stack([self.depth]*len(indices[0]))
+                depths[0, :, 12::16] *= 2
+                np.savez_compressed(root/'windows/000/observation/prediction.npz',
+                                    depth=depths, intrinsics=[self.k]*len(depths))
+                rejected = root/'rejected'
+                fusion.execute('run', root, root, rejected)
+                fusion.execute('check', root, root, rejected)
+                record = json.loads((rejected/'fusion.json').read_text())
+                self.assertEqual(record['failure_stage'], 'frame_validation')
+                self.assertEqual([r['source_index'] for r in record['frames']], chosen)
+                self.assertEqual([r['source_index'] for r in record['frames'] if not r['accepted']], [0])
+                self.assertEqual(record['frames'][0]['failure_stage'], 'floor_validation')
+                record['frames'][0]['accepted'] = True
+                (rejected/'fusion.json').write_text(json.dumps(record, indent=2)+'\n')
                 with self.assertRaisesRegex(ValueError, 'differs'):
-                    fusion.execute('check', root, root, out)
+                    fusion.execute('check', root, root, rejected)
                 model['windows'][0]['rgb_manifest_sha256'] = 'another frame sequence'
                 with self.assertRaisesRegex(ValueError, 'input differs'):
                     fusion.execute('check', root, root, out)

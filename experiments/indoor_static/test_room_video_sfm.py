@@ -9,10 +9,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
     _validate_source_identity, _validated_model_directory, _write_model,
     _serialized_model_metrics, _validate_selection, _validate_overlap,
-    _matching_diagnostics, assess_pose_continuity)
+    _matching_diagnostics, _vo_prior_positions, assess_pose_continuity)
 
 
 class SelectionTests(unittest.TestCase):
+    def test_vo_prior_requires_exact_frame_lineage_and_continuous_metric_centers(self):
+        frames = [{'file': f'{i:04d}.ppm', 'rgb_sha256': str(i),
+                   'tic': i + 1, 'time_seconds': float(i)} for i in range(3)]
+        from experiments.indoor_static.room_video_floor_vo import frame_lineage
+        record = {'outcome': 'pose_diagnostic_complete', 'frames': frame_lineage(frames),
+                  'edges': [{'from_index': 0, 'to_index': 1, 'status': 'fit',
+                             'camera_center_m': [0.2, 0.3]},
+                            {'from_index': 1, 'to_index': 2, 'status': 'fit',
+                             'camera_center_m': [0.5, 0.7]}]}
+        self.assertEqual(_vo_prior_positions(record, frames),
+                         [[0.0, 0.0, 0.0], [0.2, 0.0, 0.3], [0.5, 0.0, 0.7]])
+        for changed in ({**record, 'frames': record['frames'][::-1]},
+                        {**record, 'edges': record['edges'][:1]},
+                        {**record, 'edges': [{**record['edges'][0], 'status': 'abstained'},
+                                             record['edges'][1]]},
+                        {**record, 'edges': [{**record['edges'][0], 'camera_center_m': [float('nan'), 0]},
+                                             record['edges'][1]]}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                _vo_prior_positions(changed, frames)
+
     def test_overlap_policy_rejects_out_of_range_values(self):
         self.assertEqual(_validate_overlap(2), 2)
         for value in (0, 11, 2.0, True):

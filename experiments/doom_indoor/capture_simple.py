@@ -61,7 +61,7 @@ def make_game(wad, visible=False):
     game.set_render_weapon(False)
     game.set_episode_timeout(35 * 3600 if visible else 5000)
     if visible:
-        game.set_mode(vzd.Mode.ASYNC_SPECTATOR)
+        game.set_mode(vzd.Mode.SPECTATOR)
     for button in BUTTONS:
         game.add_available_button(button)
     return game
@@ -242,9 +242,17 @@ def play(root):
     try:
         game.init()
         game.new_episode()
-        print('ViZDoom window opened. Move with keyboard in the game window; Ctrl-C here to quit.', flush=True)
+        print('ViZDoom window opened. Click it, use arrow keys to move/turn; Ctrl-C here to quit.', flush=True)
+        steps = 0
         while not game.is_episode_finished():
-            time.sleep(0.1)
+            game.advance_action()
+            steps += 1
+            if steps % 35 == 0:
+                x = game.get_game_variable(vzd.GameVariable.POSITION_X)
+                y = game.get_game_variable(vzd.GameVariable.POSITION_Y)
+                angle = game.get_game_variable(vzd.GameVariable.ANGLE)
+                print(f'player x={x:.1f} y={y:.1f} angle={angle:.1f}', flush=True)
+            time.sleep(1 / 35)
     except KeyboardInterrupt:
         pass
     finally:

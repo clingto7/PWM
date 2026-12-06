@@ -23,7 +23,9 @@ cd /Users/m1zu/ws/PWM-spec30-integration
 Click the ViZDoom window, then use Up/Down to walk, Left/Right to turn, and
 comma/period to strafe. Press Ctrl-C in the launching terminal to close the
 window. The `play` command uses ViZDoom's human-controlled spectator mode and
-the exact WAD hash from the capture; it does not overwrite the recorded input.
+advances the game at 35 tics/s; the terminal prints player position and angle
+once per second so controls can be checked. It uses the exact WAD hash from
+the capture and does not overwrite the recorded input.
 Choose a new empty directory for each capture. Review the input images and
 video before using them in reconstruction.
 

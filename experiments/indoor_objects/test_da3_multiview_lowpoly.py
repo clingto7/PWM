@@ -49,6 +49,14 @@ class MultiviewLowpolyTests(unittest.TestCase):
                 (root/'out/extra.txt').write_text('unexpected')
                 self.assertEqual(lowpoly.check(root/'out',*inputs)['status'],'failed')
 
+    def test_existing_v1_fallback_remains_checkable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); record, inputs = self.run_stage(root)
+            record['schema'] = lowpoly.LEGACY_SCHEMA
+            (root/'out/artifact.json').write_text(json.dumps(record))
+            with patch.object(lowpoly.proxy, 'check', return_value={'status':'complete'}):
+                self.assertEqual(lowpoly.check(root/'out', *inputs)['status'], 'complete')
+
     def test_invalid_association_proposal_index_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); inputs=self.fixture(root)
@@ -91,6 +99,69 @@ class MultiviewLowpolyTests(unittest.TestCase):
             self.assertEqual(result['status'],'failed')
             self.assertFalse(result['checks']['artifact_status'])
 
+    def test_checked_push_comparison(self):
+        from experiments.indoor_static import da3_multiview_object_replay as replay
+        from experiments.indoor_static.test_da3_multiview_object_proxy_renderer import player, scene
+        try:
+            import trimesh
+        except ImportError:
+            self.skipTest('trimesh unavailable')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self.fixture(root)
+            scene_path = inputs[4]/'scene.json'
+            runtime = scene()
+            runtime['floor']['cell_size_m'] = 1.
+            scene_path.write_text(json.dumps(runtime))
+            proxy_path = inputs[5]
+            proxy_doc = json.loads(proxy_path.read_text())
+            proxy_doc['proxy']['residual_object_voxels_xzh'] = []
+            proxy_path.write_text(json.dumps(proxy_doc))
+            run = root/'replay'
+            run.mkdir()
+            dims = proxy_doc['proxy']['dimensions_m']
+            before = {'player': player(), 'object': {'position_grid_m': [0., 0., 5.], 'dimensions_m': dims}}
+            after = {**before, 'index': 0, 'object': {**before['object'], 'position_grid_m': [.2, 0., 5.]},
+                     'contacts': [{'type': 'object_push'}]}
+            record = {'scene_path': str(scene_path), 'scene_sha256': lowpoly.sha(scene_path),
+                      'proxy_path': str(proxy_path), 'proxy_sha256': lowpoly.sha(proxy_path),
+                      'initial': before, 'steps': [after], 'actions_sha256': 'checked-actions'}
+            replay_path = run/'replay.json'
+            replay_path.write_text(json.dumps(record))
+
+            def provider(_rgba, path, _weights):
+                trimesh.creation.icosphere(subdivisions=1).export(path)
+                return {}
+
+            out = root/'out'
+            with patch.object(lowpoly.proxy, 'check', return_value={'status': 'complete'}), \
+                    patch.object(replay, 'check', return_value={'passed': True}) as audit:
+                result = lowpoly.build(*inputs, out, provider_fn=provider, replay_run=run)
+                self.assertEqual(result['replay']['steps'], [
+                    {'index': -1, 'position_grid_m': [0., 0., 5.]},
+                    {'index': 0, 'position_grid_m': [.2, 0., 5.]}])
+                self.assertEqual(lowpoly.check(out, *inputs, replay_run=run)['status'], 'complete')
+                self.assertEqual(audit.call_count, 2)
+                self.assertEqual(lowpoly.check(out, *inputs)['status'], 'failed')
+                image_path = out/lowpoly.COMPARISON
+                with Image.open(image_path) as image:
+                    pixels = np.asarray(image)
+                    for row in np.array_split(pixels, 2):
+                        box, candidate = np.array_split(row, 2, axis=1)
+                        self.assertTrue(np.any(box != candidate))
+                        self.assertTrue(np.any(np.all(candidate == [210, 135, 62], axis=2)))
+                image_path.write_bytes(b'changed')
+                result['comparison']['sha256'] = lowpoly.sha(image_path)
+                (out/'artifact.json').write_text(json.dumps(result))
+                self.assertFalse(lowpoly.check(out, *inputs, replay_run=run)['checks']['comparison'])
+                replay_path.write_text(json.dumps({**record, 'proxy_sha256': 'different'}))
+                with self.assertRaisesRegex(ValueError, 'different proxy'):
+                    lowpoly.build(*inputs, root/'other', replay_run=run)
+                audit.return_value = {'passed': False}
+                with self.assertRaisesRegex(ValueError, 'replay failed'):
+                    lowpoly.build(*inputs, root/'unchecked', replay_run=run)
+
     def test_provider_output_is_fitted_and_hash_bound(self):
         try:
             import trimesh
@@ -108,6 +179,12 @@ class MultiviewLowpolyTests(unittest.TestCase):
             with patch.object(lowpoly.proxy,'check',return_value={'status':'complete'}):
                 checked=lowpoly.check(root/'out',*inputs)
                 self.assertEqual(checked['status'],'complete')
+                self.assertEqual(result['decimation']['faces_after'], 12)
+                result['decimation']['faces_after'] = 11
+                (root/'out/artifact.json').write_text(json.dumps(result))
+                self.assertFalse(lowpoly.check(root/'out',*inputs)['checks']['face_budget'])
+                result['decimation']['faces_after'] = 12
+                (root/'out/artifact.json').write_text(json.dumps(result))
                 (root/'out/visual_input.png').write_bytes(b'tampered')
                 self.assertEqual(lowpoly.check(root/'out',*inputs)['status'],'failed')
 

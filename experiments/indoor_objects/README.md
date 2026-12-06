@@ -107,7 +107,25 @@ For local seam tests only, `--fake-visual-provider` uses the deterministic
 fixture provider from `object_physics.py` (requires already-installed
 `trimesh`). It cannot be combined with the Hunyuan flags. The artifact checker
 rechecks the upstream proxy and verifies selected RGB/mask/crop lineage, the
-unchanged collision box, and any fitted GLB dimensions and center.
+unchanged collision box, and any fitted GLB dimensions and center. Provider
+meshes pass through the existing 5,000-face decimator before fitting. The
+artifact records its method and face counts. The checker counts triangles in
+the final GLB. New artifacts use the `v2` schema; the checker continues to
+read existing `v1` artifacts without applying retroactive face-count claims.
+
+Pass `--replay-run path/to/checked-object-replay` to both commands to bind the
+visual to the first recorded object push. The replay must pass its own checker
+and reference the same proxy. The artifact records replay and action hashes
+and both grid-space foot positions (index -1 denotes the initial state).
+For a candidate, `comparison.png` shows the state before contact on top and
+the result of the push below. Each row uses that state's player camera for
+both the checked box (left) and fitted mesh (right). The candidate projection
+is illustrative because it lacks static depth occlusion. The checker renders
+the image again and verifies its contents and hash. The artifact records
+different-pixel counts for both rows and model load/inference timing when the
+provider supplies them. Fallback runs retain the
+box and record replay evidence when requested. A failed comparison render also
+falls back without changing the checked collision proxy.
 
 `object_physics.py` consumes a saved #32 `scene.json`, its anchor RGB image, a
 semantic action script, and optionally class-agnostic mask proposals. It does

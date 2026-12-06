@@ -28,6 +28,10 @@ FPS = 12
 SECONDS = 6.5
 WALK_SPEED = 0.8
 PLAYER_RADIUS = 0.25
+PUSH_REACH_M = 1.4
+PUSH_HALF_WIDTH_M = 0.32
+PUSH_HALF_HEIGHT_M = 0.4
+PUSH_CENTER_HEIGHT_FROM_BODY_M = 0.42
 PLAYER_MASS = 80.0
 OBJECT_MASS = 15.0
 FRAME_SIZE = (320, 240)
@@ -243,8 +247,15 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
             starts[object_id] = center
             hull_vertices[object_id] = np.asarray(trimesh.load(
                 lowpoly/entry["collision_hull"],force="mesh",process=False).vertices)
-        player_shape = p.createCollisionShape(p.GEOM_SPHERE,radius=PLAYER_RADIUS,
-                                               physicsClientId=client)
+        # A torso-sized sphere supports the subject on the floor. A narrow
+        # forward collision envelope represents its reaching/pushing volume,
+        # so contact occurs while the object remains in the source camera FOV.
+        player_shape = p.createCollisionShapeArray(
+            shapeTypes=[p.GEOM_SPHERE,p.GEOM_BOX],
+            radii=[PLAYER_RADIUS,0],
+            halfExtents=[[0,0,0],[PUSH_HALF_WIDTH_M,PUSH_HALF_HEIGHT_M,PUSH_REACH_M/2]],
+            collisionFramePositions=[[0,0,0],[0,PUSH_CENTER_HEIGHT_FROM_BODY_M,PUSH_REACH_M/2]],
+            physicsClientId=client)
         player = p.createMultiBody(baseMass=PLAYER_MASS,baseCollisionShapeIndex=player_shape,
             baseVisualShapeIndex=-1,basePosition=[0,floor_y(plane,0,0)+PLAYER_RADIUS,0],
             physicsClientId=client)
@@ -259,7 +270,13 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
         for step in range(total_steps+1):
             if step:
                 velocity,_ = p.getBaseVelocity(player,physicsClientId=client)
+                # The player's forward envelope follows its controlled camera
+                # heading; free rigid-body spin would rotate the reach away.
+                prior,_ = p.getBasePositionAndOrientation(player,physicsClientId=client)
+                p.resetBasePositionAndOrientation(player,prior,[0,0,0,1],
+                    physicsClientId=client)
                 p.resetBaseVelocity(player,linearVelocity=[0,velocity[1],speed],
+                                    angularVelocity=[0,0,0],
                                     physicsClientId=client)
                 p.stepSimulation(physicsClientId=client)
             player_pos,_ = p.getBasePositionAndOrientation(player,physicsClientId=client)
@@ -302,6 +319,9 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
                       "lowpoly_scene_sha256":sha(lowpoly/"lowpoly_scene.json")},
             "parameters":{"seconds":seconds,"fps":fps,"speed_m_s":speed,"dt_s":DT,
                           "player_radius_m":PLAYER_RADIUS,"player_mass_kg":PLAYER_MASS,
+                          "player_forward_reach_m":PUSH_REACH_M,
+                          "player_forward_half_width_m":PUSH_HALF_WIDTH_M,
+                          "player_forward_height_m":2*PUSH_HALF_HEIGHT_M,
                           "object_mass_kg":OBJECT_MASS,"camera_size":list(size)},
             "environment":{"inferred_floor_static_bodies":inferred_bodies,
                            "static_mesh":"reconstruction/visual.obj",

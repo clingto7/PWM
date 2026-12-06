@@ -139,8 +139,10 @@ def _sam2_proposals_with_model(rgb_path, model, torch, output, device):
     return out
 
 
-def infer_object(scene, rgb_path, scene_path=None, mask_path=None):
+def infer_object(scene, rgb_path, scene_path=None, mask_path=None, *, selection_policy='enclosing_v2'):
     """Find one conservative chromatic foreground component in an RGB frame."""
+    if selection_policy not in ('legacy_v1','enclosing_v2'):
+        raise ValueError('unknown object proposal selection policy')
     rgb_path=Path(rgb_path).resolve()
     validate_anchor(scene,rgb_path,scene_path)
     with Image.open(rgb_path) as im:
@@ -207,7 +209,7 @@ def infer_object(scene, rgb_path, scene_path=None, mask_path=None):
                 components.append((rank,len(xs),(x0,y0,x1,y1),fill,int(i),contrast_score))
         if not components: raise ValueError('SAM proposals contain no complete compact grounded candidate')
     components.sort(reverse=True)
-    if proposals is not None:
+    if proposals is not None and selection_policy == 'enclosing_v2':
         # Uniform SAM prompts often return the same object many times. Treat
         # near-identical masks as one candidate before testing ambiguity.
         distinct=[]
@@ -704,11 +706,12 @@ def visual_comparison(scene,obj,mesh_path,output):
 
 def run(scene_path,rgb_path,actions_path,out,mask_path=None,visual_provider=None,visual_weights=None):
     scene_path,rgb_path,actions_path,out=map(lambda p:Path(p).resolve(),(scene_path,rgb_path,actions_path,out))
-    scene=json.loads(scene_path.read_text()); actions_doc=json.loads(actions_path.read_text()); obj=infer_object(scene,rgb_path,scene_path,mask_path)
+    selection_policy='enclosing_v2' if mask_path is not None else 'legacy_v1'
+    scene=json.loads(scene_path.read_text()); actions_doc=json.loads(actions_path.read_text()); obj=infer_object(scene,rgb_path,scene_path,mask_path,selection_policy=selection_policy)
     with Image.open(rgb_path) as im:
         crop=im.convert('RGB').crop(tuple(obj['inference']['bbox_xyxy_px'])); obj['rgb_color']=list(crop.resize((1,1)).getpixel((0,0)))
     collision_layer=derive_collision_layer(scene,obj)
-    frames=replay(scene,json.loads(json.dumps(obj)),actions_doc,collision_layer); artifact={'schema':SCHEMA,'scene_path':str(scene_path),'scene_sha256':sha(scene_path),'rgb_path':str(rgb_path),'rgb_sha256':sha(rgb_path),'actions_path':str(actions_path),'actions_sha256':sha(actions_path),'mask_path':str(Path(mask_path).resolve()) if mask_path else None,'mask_sha256':sha(Path(mask_path)) if mask_path else None,'static_collision_sha256':hashlib.sha256(json.dumps(scene['static_collision'],sort_keys=True).encode()).hexdigest(),'object':obj,'collision_layer':collision_layer,'actions':actions_doc,'steps':frames,'object_replay':'deterministic_box_proxy_with_push_contact_using_first_person_controller'}
+    frames=replay(scene,json.loads(json.dumps(obj)),actions_doc,collision_layer); artifact={'schema':SCHEMA,'object_selection_policy':selection_policy,'scene_path':str(scene_path),'scene_sha256':sha(scene_path),'rgb_path':str(rgb_path),'rgb_sha256':sha(rgb_path),'actions_path':str(actions_path),'actions_sha256':sha(actions_path),'mask_path':str(Path(mask_path).resolve()) if mask_path else None,'mask_sha256':sha(Path(mask_path)) if mask_path else None,'static_collision_sha256':hashlib.sha256(json.dumps(scene['static_collision'],sort_keys=True).encode()).hexdigest(),'object':obj,'collision_layer':collision_layer,'actions':actions_doc,'steps':frames,'object_replay':'deterministic_box_proxy_with_push_contact_using_first_person_controller'}
     if out.exists() and any(out.iterdir()): raise ValueError('output directory must be empty')
     out.mkdir(parents=True,exist_ok=True); (out/'proxy').mkdir(); (out/'scene').mkdir()
     write_obj(out/'scene'/'object.obj',artifact['object'])
@@ -793,8 +796,20 @@ def check(out):
     if checks['inputs']:
         try:
             scene=json.loads(paths[0].read_text()); mask_path=Path(mask_name) if mask_name else None
-            rgb_obj=infer_object(scene,paths[1],paths[0],mask_path); actions_doc=json.loads(paths[2].read_text())
-            with Image.open(paths[1]) as im: rgb_obj['rgb_color']=list(im.convert('RGB').crop(tuple(rgb_obj['inference']['bbox_xyxy_px'])).resize((1,1)).getpixel((0,0)))
+            policy=a.get('object_selection_policy')
+            if policy not in (None,'legacy_v1','enclosing_v2'):
+                raise ValueError('unknown object proposal selection policy')
+            # Artifacts produced before policy recording may use either
+            # published rule. New artifacts pin exactly one rule.
+            policies=(policy,) if policy is not None else ('legacy_v1','enclosing_v2')
+            candidates=[]
+            for candidate_policy in policies:
+                candidate=infer_object(scene,paths[1],paths[0],mask_path,selection_policy=candidate_policy)
+                with Image.open(paths[1]) as im:
+                    candidate['rgb_color']=list(im.convert('RGB').crop(tuple(candidate['inference']['bbox_xyxy_px'])).resize((1,1)).getpixel((0,0)))
+                candidates.append(candidate)
+            rgb_obj=next((candidate for candidate in candidates if candidate==a.get('object')),candidates[0])
+            actions_doc=json.loads(paths[2].read_text())
             checks['object_recomputed']=a.get('object')==rgb_obj
             layer=derive_collision_layer(scene,rgb_obj); checks['collision_layer_recomputed']=a.get('collision_layer')==layer and json.loads((out/'collision_layer.json').read_text())==layer
             expected_frames=replay(scene,json.loads(json.dumps(rgb_obj)),actions_doc=actions_doc,collision_layer=layer)

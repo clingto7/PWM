@@ -94,6 +94,25 @@ class ObjectPhysics(unittest.TestCase):
         obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals)
         self.assertEqual(obj['inference']['bbox_xyxy_px'],[65,75,95,111])
         self.assertEqual(obj['inference']['mask_proposal_index'],1)
+        legacy=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals,
+                               selection_policy='legacy_v1')
+        self.assertEqual(legacy['inference']['bbox_xyxy_px'],[70,84,90,104])
+        actions=self.root/'nested_actions.json'
+        actions.write_text(json.dumps({'actions':[{'move':{},'dt_s':.1}]}))
+        output=self.root/'nested_run'
+        op.run(self.scene_path,self.rgb_path,actions,output,proposals)
+        self.assertEqual(json.loads((output/'replay.json').read_text())['object_selection_policy'],
+                         'enclosing_v2')
+        self.assertTrue(op.check(output)['passed'])
+        # A previous revision did not record the policy. Its hashes still
+        # authenticate the artifact, and either published rule can replay it.
+        record=json.loads((output/'replay.json').read_text())
+        record.pop('object_selection_policy')
+        op.save(output/'replay.json',record)
+        manifest=json.loads((output/'manifest.json').read_text())
+        manifest['outputs_sha256']['replay.json']=op.sha(output/'replay.json')
+        op.save(output/'manifest.json',manifest)
+        self.assertTrue(op.check(output)['passed'])
 
     def tearDown(self): self.tmp.cleanup()
 

@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
@@ -24,6 +26,7 @@ MAX_STRIDE = 302
 CAMERA = {'model': 'PINHOLE', 'width': 320, 'height': 240,
           'params': [160.0, 160.0, 160.0, 120.0], 'fov_degrees': 90}
 PYCOLMAP_VERSION = '4.2.1'
+MAX_ADJACENT_STEP_TO_P90 = 8.0
 
 
 def sha256(path: Path) -> str:
@@ -128,6 +131,58 @@ def _model_metrics(model, image_names: list[str], output: Path):
             'point3d_count': len(model.points3D),
             'reprojection_error_mean_px': sum(errors) / len(errors) if errors else None,
             'reprojection_error_median_px': sorted(errors)[len(errors)//2] if errors else None}
+
+
+def assess_pose_continuity(registered_images: list[dict], image_names: list[str]) -> dict:
+    """Reject large chronological jumps without using engine poses or scale.
+
+    A continuous RGB video can contain stops and turns. We therefore compare
+    adjacent camera translations with the route's upper typical step, rather
+    than requiring every step to be nonzero or imposing a metric speed limit.
+    This gate catches gross registration jumps; it does not certify low drift.
+    """
+    by_name = {image['name']: image for image in registered_images}
+    if len(by_name) != len(registered_images) or set(by_name) != set(image_names):
+        return {'passes_adjacent_step_gate': False, 'status': 'incomplete_registration',
+                'registered_count': len(registered_images), 'expected_count': len(image_names)}
+    centers = []
+    for name in image_names:
+        pose = by_name[name]
+        q = np.asarray(pose['qvec'], dtype=np.float64)
+        t = np.asarray(pose['tvec'], dtype=np.float64)
+        if q.shape != (4,) or t.shape != (3,) or not np.isfinite(q).all() or not np.isfinite(t).all():
+            raise ValueError('SfM pose contains invalid quaternion or translation')
+        if not np.isclose(np.linalg.norm(q), 1.0, atol=1e-3, rtol=0):
+            raise ValueError('SfM pose quaternion is not normalized')
+        x, y, z, w = q  # pycolmap Rotation3d.quat uses xyzw order.
+        rotation = np.array([
+            [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+            [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+            [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)],
+        ])
+        centers.append(-rotation.T @ t)
+    steps = np.linalg.norm(np.diff(np.asarray(centers), axis=0), axis=1)
+    reference = float(np.percentile(steps, 90))
+    if not np.isfinite(reference) or reference <= 1e-10:
+        return {'passes_adjacent_step_gate': False, 'status': 'insufficient_translation',
+                'registered_count': len(registered_images), 'expected_count': len(image_names)}
+    jumps = [int(i) for i, step in enumerate(steps)
+             if step > MAX_ADJACENT_STEP_TO_P90 * reference]
+    return {'passes_adjacent_step_gate': not jumps,
+            'status': 'continuous_at_adjacent_step_gate' if not jumps else 'discontinuous_pose',
+            'registered_count': len(registered_images), 'expected_count': len(image_names),
+            'reference_step_p90_model_units': reference,
+            'maximum_step_model_units': float(np.max(steps)),
+            'maximum_step_to_p90': float(np.max(steps) / reference),
+            'jump_after_selected_indices': jumps,
+            'maximum_allowed_step_to_p90': MAX_ADJACENT_STEP_TO_P90}
+
+
+def _pose_continuity_for_models(models: list[dict], image_names: list[str]) -> dict:
+    complete = next((model for model in models
+                     if model['registered_count'] == len(image_names)
+                     and model['point3d_count'] > 0), None)
+    return assess_pose_continuity(complete['registered_images'] if complete else [], image_names)
 
 
 def _jsonable_camera(camera):
@@ -240,9 +295,12 @@ def run(observations: Path, output: Path, stride: int = STRIDE):
         complete_model = any(m['registered_count'] == len(selected) and m['point3d_count'] > 0
                              and {k: m['camera'][k] for k in expected_params} == expected_params
                              for m in summaries if m['camera'] is not None)
-        success = complete_model
+        continuity = _pose_continuity_for_models(
+            summaries, [record['file'] for record in image_records])
         record = {'schema': SCHEMA, 'status': 'complete', 'stage': 'diagnostic',
-            'outcome': 'pose_diagnostic_complete' if success else 'abstained_incomplete_or_degenerate',
+            'outcome': ('abstained_incomplete_or_degenerate' if not complete_model else
+                        'pose_diagnostic_complete' if continuity['passes_adjacent_step_gate'] else
+                        'abstained_discontinuous_pose'),
             'claim': 'sfm_pose_diagnostic_only_no_scene_claim',
             'runtime': {'pycolmap_version': pycolmap.__version__, 'device': 'cpu', 'threads': 1},
             'source': {'directory': str(source), 'manifest_sha256': sha256(source / 'manifest.json'),
@@ -254,6 +312,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE):
             'intrinsics': {'model': 'PINHOLE', 'width': 320, 'height': 240,
                 'params': [160.0, 160.0, 160.0, 120.0], 'source': 'manifest_nominal_fov_90'},
             'models': summaries, 'disconnected_model_registered_counts': disconnected,
+            'pose_continuity': continuity,
             'timing_s': {'total': time.perf_counter() - started}}
         _write_manifest(output, record)
         check(output)
@@ -314,10 +373,24 @@ def check(output: Path):
                          and m['camera'] is not None
                          and {k: m['camera'][k] for k in expected_params} == expected_params
                          for m in record.get('models', []))
+    continuity = _pose_continuity_for_models(
+        record.get('models', []), [entry['file'] for entry in record['images']])
+    if 'pose_continuity' in record and record['pose_continuity'] != continuity:
+        raise ValueError('pose continuity diagnostics mismatch')
+    # Older diagnostic artifacts remain readable, but their original outcome
+    # predates the continuity gate. The returned effective outcome fails closed.
+    legacy = 'pose_continuity' not in record
     expected_outcome = ('pose_diagnostic_complete' if complete_model
-                        else 'abstained_incomplete_or_degenerate')
+                        else 'abstained_incomplete_or_degenerate') if legacy else (
+                        'abstained_incomplete_or_degenerate' if not complete_model else
+                        'pose_diagnostic_complete' if continuity['passes_adjacent_step_gate'] else
+                        'abstained_discontinuous_pose')
     if record.get('outcome') != expected_outcome or record.get('claim') != 'sfm_pose_diagnostic_only_no_scene_claim':
         raise ValueError('SfM outcome/claim mismatch')
+    record['effective_outcome'] = ('abstained_incomplete_or_degenerate' if not complete_model else
+                                   'pose_diagnostic_complete' if continuity['passes_adjacent_step_gate'] else
+                                   'abstained_discontinuous_pose')
+    record['postcheck_pose_continuity'] = continuity
     return record
 
 

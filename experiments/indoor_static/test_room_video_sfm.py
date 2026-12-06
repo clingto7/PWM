@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
     _validate_source_identity, _validated_model_directory, _write_model,
-    _serialized_model_metrics, _validate_selection)
+    _serialized_model_metrics, _validate_selection, assess_pose_continuity)
 
 
 class SelectionTests(unittest.TestCase):
@@ -39,6 +39,41 @@ class SelectionTests(unittest.TestCase):
             select_indices(1)
         with self.assertRaises(ValueError):
             select_indices(3, 0)
+
+
+class PoseContinuityTests(unittest.TestCase):
+    @staticmethod
+    def poses(centers):
+        return [{'name': f'{i:05d}.png', 'qvec': [0, 0, 0, 1],
+                 'tvec': [-float(center), 0, 0]}
+                for i, center in enumerate(centers)]
+
+    def test_stationary_frames_and_turns_do_not_create_translation_jumps(self):
+        centers = [0.0] * 10 + [0.1 * i for i in range(1, 21)]
+        poses = self.poses(centers)
+        poses[4]['qvec'] = [0, 0, 1, 0]
+        result = assess_pose_continuity(poses, [p['name'] for p in poses])
+        self.assertTrue(result['passes_adjacent_step_gate'])
+        self.assertEqual(result['jump_after_selected_indices'], [])
+
+    def test_large_jump_abstains_in_source_order(self):
+        centers = [0.1 * i for i in range(30)]
+        centers[20:] = [x + 10 for x in centers[20:]]
+        poses = self.poses(centers)
+        names = [p['name'] for p in poses]
+        result = assess_pose_continuity(list(reversed(poses)), names)
+        self.assertFalse(result['passes_adjacent_step_gate'])
+        self.assertEqual(result['status'], 'discontinuous_pose')
+        self.assertEqual(result['jump_after_selected_indices'], [19])
+
+    def test_missing_frame_or_invalid_quaternion_cannot_pass(self):
+        poses = self.poses([0.1 * i for i in range(30)])
+        names = [p['name'] for p in poses]
+        self.assertEqual(assess_pose_continuity(poses[:-1], names)['status'],
+                         'incomplete_registration')
+        poses[7]['qvec'] = [0, 0, 0, 2]
+        with self.assertRaisesRegex(ValueError, 'normalized'):
+            assess_pose_continuity(poses, names)
 
 
 class ImageLineageTests(unittest.TestCase):

@@ -291,7 +291,14 @@ reprojection summaries, disconnected model sizes, timing, and any failed stage.
 The checker authenticates the FFV1 source again, decodes and compares every
 selected PNG against the corresponding RGB bytes, checks all output hashes, and
 reloads the saved COLMAP models to recompute poses and metrics. Incomplete
-registration or an empty point cloud is an abstention. Even complete registration
-is a pose diagnostic only: this experiment does not establish a globally
+registration or an empty point cloud is an abstention. Fully registered models
+also pass a scale-independent adjacent-camera-step gate: a step above eight
+times the route's 90th-percentile step causes `abstained_discontinuous_pose`.
+The gate tolerates stops and turns, and records the suspicious source-frame
+edges. Older manifests remain checkable; the checker returns an
+`effective_outcome` after applying the new gate without rewriting their hashes.
+This detects gross registration jumps but cannot certify low trajectory drift.
+Even complete registration with a clean adjacent-step gate is a pose diagnostic
+only: this experiment does not establish a globally
 correct trajectory, reconstructed room, or scene geometry. No engine state or
 map geometry is an inference input.

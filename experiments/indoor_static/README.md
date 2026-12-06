@@ -266,3 +266,29 @@ artifact hashes plus timing and failure stage. This pilot produces pose
 diagnostics only. It does not fuse window coordinate systems into a global
 trajectory or scene, and it does not use Doom engine poses, map geometry, or
 other engine truth. A completed pilot run is not completion of Issue #41.
+
+## CPU COLMAP room-video pose diagnostic (Issue #41)
+
+`room_video_sfm.py` selects all 302 authenticated room-video frames at stride 5
+plus the final frame (62 images), converts only those selected RGB rasters to
+lossless PNG, and runs pycolmap 4.2.1 with CPU-only SIFT, sequential matching,
+and incremental mapping. The camera is PINHOLE with fixed nominal intrinsics
+`160,160,160,120` for the 320x240 / 90-degree source metadata. Run on the
+assigned A800 environment after publishing the local revision:
+
+```sh
+python experiments/indoor_static/room_video_sfm.py run \
+  path/to/observations/room_video path/to/room-video-sfm
+python experiments/indoor_static/room_video_sfm.py check path/to/room-video-sfm
+```
+
+The manifest binds each selected image to source index, tic, source RGB hash,
+and converted PNG hash. It records model files, registered poses, intrinsics,
+reprojection summaries, disconnected model sizes, timing, and any failed stage.
+The checker authenticates the FFV1 source again, decodes and compares every
+selected PNG against the corresponding RGB bytes, checks all output hashes, and
+reloads the saved COLMAP models to recompute poses and metrics. Incomplete
+registration or an empty point cloud is an abstention. Even complete registration
+is a pose diagnostic only: this experiment does not establish a globally
+correct trajectory, reconstructed room, or scene geometry. No engine state or
+map geometry is an inference input.

@@ -230,11 +230,15 @@ python3 -m experiments.indoor_static.da3_single_physics_video check \
 
 The physics trial uses PyBullet, the checked static reconstruction, inferred
 support cells, and each object's Hunyuan convex hull. A body walks forward at
-0.8 m/s for 6.5 s with no jump or turn. `proxy.mp4` is its first-person view;
+0.8 m/s for 6.5 s with no jump or turn. Its floor-contact sphere has a 0.25 m
+radius and a narrow 1.4 m forward collision envelope for a visible push.
+The camera retains the source view at frame 0, then gradually pitches down
+20 degrees between seconds 1.0 and 1.8 to keep contact in frame.
+`proxy.mp4` is its first-person view;
 `contact-plan.mp4` is a synchronized top-down diagnostic with the moving body,
 object hull footprints, and contact status. The object can move below the
-first-person camera's field of view during close contact, so inspect the plan
-video and the recorded contact/pose data together. This establishes a proxy
+first-person camera's field of view with other collision/camera settings; inspect
+the plan video and the recorded contact/pose data together. This establishes a proxy
 collision trial, not source RGB quality or EdenLive quality.
 
 `da3_single_chain.py` composes one `pwm.rgb-observation.v1` RGB frame, a

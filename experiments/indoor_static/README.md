@@ -222,7 +222,20 @@ python3 -m experiments.indoor_static.da3_single_lowpoly run-all \
   path/to/sam2-proposals.npz path/to/scene-lowpoly path/to/local-hunyuan-weights
 python3 -m experiments.indoor_static.da3_single_lowpoly check-all \
   path/to/scene-lowpoly
+python3 -m experiments.indoor_static.da3_single_physics_video run \
+  path/to/completed-scene path/to/scene-lowpoly path/to/physics-proxy
+python3 -m experiments.indoor_static.da3_single_physics_video check \
+  path/to/physics-proxy
 ```
+
+The physics trial uses PyBullet, the checked static reconstruction, inferred
+support cells, and each object's Hunyuan convex hull. A body walks forward at
+0.8 m/s for 6.5 s with no jump or turn. `proxy.mp4` is its first-person view;
+`contact-plan.mp4` is a synchronized top-down diagnostic with the moving body,
+object hull footprints, and contact status. The object can move below the
+first-person camera's field of view during close contact, so inspect the plan
+video and the recorded contact/pose data together. This establishes a proxy
+collision trial, not source RGB quality or EdenLive quality.
 
 `da3_single_chain.py` composes one `pwm.rgb-observation.v1` RGB frame, a
 semantic action JSON, local DA3 weights, the checked grid scene and replay

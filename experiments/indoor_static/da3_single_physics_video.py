@@ -256,8 +256,10 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
             halfExtents=[[0,0,0],[PUSH_HALF_WIDTH_M,PUSH_HALF_HEIGHT_M,PUSH_REACH_M/2]],
             collisionFramePositions=[[0,0,0],[0,PUSH_CENTER_HEIGHT_FROM_BODY_M,PUSH_REACH_M/2]],
             physicsClientId=client)
+        invisible_player = p.createVisualShape(p.GEOM_SPHERE,radius=.001,
+            rgbaColor=[0,0,0,0],physicsClientId=client)
         player = p.createMultiBody(baseMass=PLAYER_MASS,baseCollisionShapeIndex=player_shape,
-            baseVisualShapeIndex=-1,basePosition=[0,floor_y(plane,0,0)+PLAYER_RADIUS,0],
+            baseVisualShapeIndex=invisible_player,basePosition=[0,floor_y(plane,0,0)+PLAYER_RADIUS,0],
             physicsClientId=client)
         p.changeDynamics(player,-1,lateralFriction=.8,rollingFriction=.02,
             restitution=0,linearDamping=.1,angularDamping=.5,physicsClientId=client)

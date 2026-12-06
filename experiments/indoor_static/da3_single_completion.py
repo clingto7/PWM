@@ -1,0 +1,304 @@
+"""Single RGB reconstruction with bounded inferred floor and a separate object.
+
+The only inference inputs are the checked DA3 RGB observation and SAM2 mask
+proposals from the same RGB frame. Inferred support is explicitly recorded and
+never presented as directly observed floor evidence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from . import da3_observation, da3_scene_builder
+from ..indoor_objects import da3_mask_proxy, object_physics
+from .da3_geometry import load_prediction
+
+SCHEMA = "pwm.da3-single-completion.v1"
+CELL_M = 0.1
+MAX_BRIDGE_M = 4.5
+PLAYER_RADIUS_M = 0.18
+
+
+def sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def save(path: Path, value) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def select_object(rgb: np.ndarray, masks: np.ndarray, scores: np.ndarray) -> dict:
+    """Select a chromatic compact SAM region, allowing one image-edge crop.
+
+    A part mask is replaced by a larger enclosing mask with the same chromatic
+    evidence. Two unrelated well-supported regions still cause abstention.
+    """
+    h, w = rgb.shape[:2]
+    if (masks.ndim != 3 or masks.shape[1:] != (h, w) or
+            scores.shape != (len(masks),)):
+        raise ValueError("SAM mask shape differs from the checked RGB frame")
+    candidates = []
+    for index, mask in enumerate(masks):
+        ys, xs = np.nonzero(mask)
+        area = len(xs)
+        if not int(.002 * h * w) <= area <= int(.2 * h * w):
+            continue
+        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()+1), int(ys.max()+1)
+        bw, bh = x1-x0, y1-y0
+        fill = area / (bw * bh)
+        if (fill < .28 or bw >= .55*w or bh >= .55*h or y1 < .58*h or
+                x0 == 0 or x1 == w or y0 == 0):
+            continue
+        colors = rgb[mask].astype(np.float32)
+        chroma = (colors.max(axis=1)-colors.min(axis=1)) / (colors.max(axis=1)+5)
+        chromatic_fraction = float(np.mean(chroma > .25))
+        if chromatic_fraction < .25:
+            continue
+        quality = float(np.clip(scores[index], 0, 1))
+        rank = .5*chromatic_fraction + .25*quality + .15*min(area/(.03*h*w), 1) + .1*fill
+        candidates.append({"index": index, "mask": mask, "area": area,
+                           "bbox_xyxy_px": [x0, y0, x1, y1],
+                           "chromatic_fraction": round(chromatic_fraction, 6),
+                           "sam_score": round(quality, 6), "rank": round(rank, 6)})
+    if not candidates:
+        raise ValueError("SAM2 found no compact chromatic object candidate")
+    candidates.sort(key=lambda c: (-c["rank"], -c["area"], c["index"]))
+    groups = []
+    for candidate in candidates:
+        for group in groups:
+            anchor = group[0]["mask"]
+            intersection = np.count_nonzero(candidate["mask"] & anchor)
+            if intersection / min(candidate["area"], group[0]["area"]) >= .9:
+                group.append(candidate)
+                break
+        else:
+            groups.append([candidate])
+    groups.sort(key=lambda group: -max(c["rank"] for c in group))
+    if len(groups) > 1 and max(c["rank"] for c in groups[1]) >= max(c["rank"] for c in groups[0]) - .04:
+        raise ValueError("multiple similarly supported SAM2 object regions")
+    group = groups[0]
+    # Full-region masks commonly enclose a high-contrast face mask. Prefer the
+    # widest supported mask; high-quality near-duplicates retain a stable index.
+    chosen = sorted(group, key=lambda c: (-c["area"], -c["sam_score"], c["index"]))[0]
+    x0, y0, x1, y1 = chosen["bbox_xyxy_px"]
+    return {"index": chosen["index"], "mask": chosen["mask"],
+            "bbox_xyxy_px": chosen["bbox_xyxy_px"],
+            "truncated_edges": [edge for edge, yes in (("bottom", y1 == h),)
+                                if yes],
+            "chromatic_fraction": chosen["chromatic_fraction"],
+            "sam_score": chosen["sam_score"],
+            "group_size": len(group), "eligible_groups": len(groups)}
+
+
+def infer_floor_cells(observed: set[tuple[int, int]], obstacles: set[tuple[int, int]],
+                      *, cell_m: float = CELL_M, max_bridge_m: float = MAX_BRIDGE_M) -> tuple[set[tuple[int, int]], dict]:
+    """Extend a measured level floor toward the camera within its visible fan.
+
+    The inference uses no engine floor geometry. The minimum visible floor must
+    be nearby and have support on both sides of the camera-forward axis.
+    """
+    forward = [z for _, z in observed if z > 0]
+    if not forward:
+        raise ValueError("no measured floor in front of the input camera")
+    near = min(forward)
+    if near * cell_m > max_bridge_m:
+        raise ValueError("nearest measured floor exceeds bounded bridge distance")
+    anchors = [(x, z) for x, z in observed if near <= z <= near + 12 and z > 0]
+    slopes = np.asarray([x/z for x, z in anchors], dtype=np.float64)
+    if len(slopes) < 20:
+        raise ValueError("too few measured floor anchors for planar support")
+    left = max(-.7, float(np.percentile(slopes, 10)))
+    right = min(.7, float(np.percentile(slopes, 90)))
+    if left > -.1 or right < .1:
+        raise ValueError("measured floor does not bracket the camera-forward route")
+    radius_cells = math.ceil(PLAYER_RADIUS_M/cell_m) + 1
+    limit = min(math.floor(max_bridge_m/cell_m), near + 10)
+    inferred = set()
+    for z in range(-radius_cells, limit+1):
+        for x in range(-math.ceil(.7*max(0,z))-radius_cells,
+                       math.ceil(.7*max(0,z))+radius_cells+1):
+            if z <= radius_cells + 2:
+                # The player's full footprint needs a short contiguous seed
+                # under the camera before the visible-floor fan widens.
+                allowed = abs(x) <= radius_cells
+            else:
+                allowed = left*z-1 <= x <= right*z+1
+            if allowed and (x,z) not in observed and (x,z) not in obstacles:
+                inferred.add((x,z))
+    return inferred, {"method": "bounded_camera_to_measured_floor_plane_fan",
+                      "nearest_observed_floor_m": round(near*cell_m, 4),
+                      "forward_limit_m": round(limit*cell_m, 4),
+                      "slope_bounds": [round(left, 6), round(right, 6)],
+                      "source": "DA3 measured floor plane and observed cells; not engine truth"}
+
+
+def write_inferred_floor(path: Path, cells: set[tuple[int,int]], plane: list[float], cell_m: float) -> None:
+    normal = np.asarray(plane[:3], dtype=np.float64)
+    normal /= np.linalg.norm(normal)
+    origin = -float(plane[3])/np.linalg.norm(plane[:3])*normal
+    axis_x, axis_z = da3_scene_builder._basis(normal)
+    with path.open("w") as stream:
+        stream.write("# inferred planar support; not directly observed\ng inferred_floor\n")
+        for x,z in sorted(cells):
+            for dx,dz in ((0,0),(0,1),(1,1),(1,0)):
+                p = origin + (x+dx)*cell_m*axis_x + (z+dz)*cell_m*axis_z
+                stream.write("v %.6f %.6f %.6f\n" % tuple(p))
+        for i in range(len(cells)):
+            stream.write("f %d %d %d %d\n" % tuple(4*i+j for j in (1,2,3,4)))
+
+
+def write_object_box(path: Path, proxy: dict) -> None:
+    cx,cy,cz = proxy["center_world_m"]
+    sx,sy,sz = proxy["dimensions_m"]
+    with path.open("w") as stream:
+        stream.write("# separate observed-depth object box; hidden thickness uncertain\ng object_proxy\n")
+        for dx,dy,dz in ((-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),
+                         (-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)):
+            stream.write("v %.6f %.6f %.6f\n" % (cx+dx*sx/2,cy+dy*sy/2,cz+dz*sz/2))
+        for face in ((1,2,3,4),(5,8,7,6),(1,5,6,2),(2,6,7,3),(3,7,8,4),(4,8,5,1)):
+            stream.write("f %d %d %d %d\n" % face)
+
+
+def _outputs(root: Path) -> dict[str,str]:
+    return {p.relative_to(root).as_posix():sha(p) for p in sorted(root.rglob("*"))
+            if p.is_file() and p.name != "run.json"}
+
+
+def run(da3_dir: Path, proposals_path: Path, output: Path, sam_weights: Path | None = None) -> dict:
+    da3_dir, proposals_path, output = map(lambda p: Path(p).resolve(),
+                                           (da3_dir, proposals_path, output))
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("completion output directory must be empty")
+    record = da3_observation.check(da3_dir)
+    frames = record["input"]["frames"]
+    if len(frames) != 1 or not record.get("metric"):
+        raise ValueError("checked single-frame metric DA3 observation required")
+    rgb_path = da3_dir/"inputs"/frames[0]["file"]
+    with Image.open(rgb_path) as image:
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    with np.load(proposals_path, allow_pickle=False) as archive:
+        masks = np.asarray(archive["masks"], dtype=bool)
+        scores = np.asarray(archive["scores"], dtype=np.float32)
+    selected = select_object(rgb, masks, scores)
+    expected, first, final = da3_mask_proxy.preprocess_rgb(rgb, record["parameters"]["process_res"])
+    prediction = load_prediction(da3_dir/"prediction.npz")
+    with np.load(da3_dir/"prediction.npz", allow_pickle=False) as archive:
+        processed = archive["processed_images"] if "processed_images" in archive else None
+    if processed is None or not np.array_equal(processed[0], expected):
+        raise ValueError("DA3 processed RGB differs from SAM source frame")
+    aligned = da3_mask_proxy.align_mask(selected["mask"], first, final)
+    mask_hash = hashlib.sha256(np.packbits(selected["mask"]).tobytes()).hexdigest()
+    output.mkdir(parents=True, exist_ok=True)
+    measured = output/"measured"
+    measured.mkdir()
+    base = da3_scene_builder.build(da3_dir/"prediction.npz", measured,
+        exclude_aligned_mask=aligned[None],
+        exclusion_provenance={"selected_mask_pixels_sha256":mask_hash,
+                              "sam_archive_sha256":sha(proposals_path),
+                              "sam_index":selected["index"],
+                              "rgb_sha256":sha(rgb_path)})
+    observed = {tuple(row) for row in base["floor"]["cells_xz"]}
+    obstacle_columns = {(x,z) for x,z,h in base["static_geometry"]["voxels_xzh"]
+                        if 2 <= h <= 18}
+    inferred, inference = infer_floor_cells(observed, obstacle_columns)
+    scene = json.loads(json.dumps(base))
+    scene["floor"].update({"observed_cells_xz":[list(row) for row in sorted(observed)],
+                           "inferred_cells_xz":[list(row) for row in sorted(inferred)],
+                           "inferred_cell_count":len(inferred),
+                           "cells_xz":[list(row) for row in sorted(observed|inferred)],
+                           "completion":inference})
+    scene["limitations"].append("inferred floor is a bounded planar prior, not direct visual evidence")
+    scene["mesh"]["inferred_floor"] = "inferred_floor.obj"
+    scene["mesh"]["separate_object"] = "object.obj"
+    static = scene["static_geometry"]
+    raw_proxy = da3_mask_proxy._proxy(aligned, prediction.depth[0], prediction.intrinsics[0],
+        prediction.extrinsics[0], np.asarray(scene["floor"]["plane"]),
+        {tuple(row) for row in static["voxels_xzh"]}, float(static["voxel_size_m"]),
+        float(scene["source"]["eye_height_calibration"]["depth_to_scene_scale"]),
+        True, observed|inferred)
+    provisional = (raw_proxy["footprint_floor_coverage"] == 1 and
+                   raw_proxy["mobility_reason"] != "object_voxels_may_be_included_in_static_scene" and
+                   raw_proxy["depth_samples"] >= 24 and raw_proxy["dimensions_m"][1] >= .15)
+    obj = {"schema":"pwm.da3-single-object-candidate.v1",
+           "shape":"axis_aligned_box_proxy", "proxy":raw_proxy,
+           "mobility_status":"provisional_inferred_support" if provisional else "uncertain_static",
+           "inference":{"sam_proposal_index":selected["index"],
+                        "sam_mask_sha256":mask_hash,
+                        "bbox_xyxy_px":selected["bbox_xyxy_px"],
+                        "truncated_edges":selected["truncated_edges"],
+                        "chromatic_fraction":selected["chromatic_fraction"],
+                        "sam_score":selected["sam_score"],
+                        "mask_group_size":selected["group_size"],
+                        "source_rgb_sha256":sha(rgb_path),
+                        "hidden_depth_and_cropped_extent_uncertain":True}}
+    save(output/"scene.json",scene)
+    save(output/"object.json",obj)
+    write_inferred_floor(output/"inferred_floor.obj",inferred,scene["floor"]["plane"],CELL_M)
+    write_object_box(output/"object.obj",raw_proxy)
+    # The measured static mesh excludes the selected object. Keep it separate
+    # from both the inferred support and the independent box visual.
+    (output/"visual.obj").write_bytes((measured/"visual.obj").read_bytes())
+    (output/"collision.obj").write_bytes((measured/"collision.obj").read_bytes())
+    weights_hash = sha(sam_weights/"model.safetensors") if sam_weights else None
+    result = {"schema":SCHEMA,"status":"complete",
+              "inputs":{"da3_dir":str(da3_dir),"da3_run_sha256":sha(da3_dir/"run.json"),
+                        "rgb_sha256":sha(rgb_path),"sam_proposals_path":str(proposals_path),
+                        "sam_proposals_sha256":sha(proposals_path),
+                        "sam_weights_path":str(sam_weights.resolve()) if sam_weights else None,
+                        "sam_weights_sha256":weights_hash},
+              "outputs":_outputs(output)}
+    save(output/"run.json",result)
+    return result
+
+
+def check(output: Path) -> dict:
+    output = Path(output).resolve()
+    recorded = json.loads((output/"run.json").read_text())
+    if recorded.get("schema") != SCHEMA or recorded.get("status") != "complete":
+        raise ValueError("invalid single-completion run record")
+    inputs = recorded["inputs"]
+    da3_dir = Path(inputs["da3_dir"])
+    proposals = Path(inputs["sam_proposals_path"])
+    weights = Path(inputs["sam_weights_path"]) if inputs.get("sam_weights_path") else None
+    if (sha(da3_dir/"run.json") != inputs["da3_run_sha256"] or
+            sha(proposals) != inputs["sam_proposals_sha256"] or
+            (weights and sha(weights/"model.safetensors") != inputs["sam_weights_sha256"])):
+        raise ValueError("input lineage changed")
+    if _outputs(output) != recorded["outputs"]:
+        raise ValueError("output artifact hash mismatch")
+    with tempfile.TemporaryDirectory(prefix="pwm-single-completion-check-", dir=output.parent) as temp:
+        rebuilt = run(da3_dir, proposals, Path(temp)/"rebuilt", weights)
+    if rebuilt["outputs"] != recorded["outputs"]:
+        raise ValueError("single reconstruction is not deterministic")
+    return {"passed":True,"schema":SCHEMA,"outputs":len(recorded["outputs"])}
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("da3_dir", type=Path)
+    r.add_argument("proposals", type=Path)
+    r.add_argument("output", type=Path)
+    r.add_argument("--sam-weights", type=Path)
+    c = sub.add_parser("check")
+    c.add_argument("output", type=Path)
+    args = p.parse_args()
+    result = run(args.da3_dir,args.proposals,args.output,args.sam_weights) if args.command == "run" else check(args.output)
+    print(json.dumps(result,sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

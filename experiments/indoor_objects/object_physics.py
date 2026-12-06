@@ -207,6 +207,37 @@ def infer_object(scene, rgb_path, scene_path=None, mask_path=None):
                 components.append((rank,len(xs),(x0,y0,x1,y1),fill,int(i),contrast_score))
         if not components: raise ValueError('SAM proposals contain no complete compact grounded candidate')
     components.sort(reverse=True)
+    if proposals is not None:
+        # Uniform SAM prompts often return the same object many times. Treat
+        # near-identical masks as one candidate before testing ambiguity.
+        distinct=[]
+        for candidate in components:
+            mask=proposals[candidate[4]]
+            if any(np.count_nonzero(mask & proposals[other[4]]) /
+                   max(1, np.count_nonzero(mask | proposals[other[4]])) >= .8
+                   for other in distinct):
+                continue
+            distinct.append(candidate)
+        components=distinct
+        if components:
+            primary=components[0]
+            inner=proposals[primary[4]]
+            x0,y0,x1,y1=primary[2]
+            enclosing=[]
+            for candidate in components[1:]:
+                outer=proposals[candidate[4]]
+                ox0,oy0,ox1,oy1=candidate[2]
+                ratio=candidate[1]/primary[1]
+                coverage=np.count_nonzero(inner & outer)/max(1,primary[1])
+                if (2 <= ratio <= 20 and coverage >= .95 and
+                        candidate[0] >= primary[0]*.7 and proposal_scores[candidate[4]] >= .8 and
+                        oy0 <= y0 - .2*(y1-y0) and oy1 >= y1 + .2*(y1-y0) and
+                        ox0 <= x0 and ox1 >= x1):
+                    enclosing.append(candidate)
+            if enclosing:
+                chosen=max(enclosing)
+                components=[chosen]+[candidate for candidate in components
+                                     if candidate not in (chosen,primary)]
     if proposals is None:
         normalized=[(float(v[0]),v[0],v[1],v[2],None,None) for v in components]
         components=normalized

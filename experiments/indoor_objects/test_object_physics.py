@@ -82,6 +82,19 @@ class ObjectPhysics(unittest.TestCase):
                 op.main()
         self.assertEqual(exc.exception.code,2)
 
+    def test_sam2_prefers_complete_enclosing_object_over_color_patch(self):
+        patch_mask=np.zeros((120,160),dtype=bool)
+        patch_mask[84:104,70:90]=True
+        object_mask=np.zeros((120,160),dtype=bool)
+        object_mask[75:111,65:95]=True
+        proposals=self.root/'nested_masks.npz'
+        np.savez_compressed(proposals,masks=np.stack((patch_mask,object_mask,object_mask)),
+                            scores=np.array([.93,.98,.97]),
+                            points_xy=np.array([[80.,94.],[80.,95.],[81.,96.]]))
+        obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals)
+        self.assertEqual(obj['inference']['bbox_xyxy_px'],[65,75,95,111])
+        self.assertEqual(obj['inference']['mask_proposal_index'],1)
+
     def tearDown(self): self.tmp.cleanup()
 
     def test_inference_push_no_contact_and_deterministic_artifact(self):

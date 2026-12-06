@@ -18,7 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from . import da3_single_completion, da3_single_lowpoly
 
@@ -113,7 +113,69 @@ def _render(client, camera, size=FRAME_SIZE):
     projection = p.computeProjectionMatrixFOV(vfov,width/height,.05,30)
     _,_,rgba,_,_ = p.getCameraImage(width,height,viewMatrix=view,
         projectionMatrix=projection,renderer=p.ER_TINY_RENDERER,physicsClientId=client)
-    return Image.fromarray(np.asarray(rgba,dtype=np.uint8).reshape(height,width,4)[:,:,:3])
+    pixels = np.asarray(rgba,dtype=np.uint8).reshape(height,width,4)[:,:,:3].copy()
+    pixels[np.all(pixels == 255,axis=2)] = (48,52,58)
+    return Image.fromarray(pixels)
+
+
+def _hull2d(points):
+    points = sorted(set((float(x),float(z)) for x,z in points))
+    if len(points) < 3:
+        return points
+    def cross(a,b,c):
+        return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+    lower,upper = [],[]
+    for point in points:
+        while len(lower)>1 and cross(lower[-2],lower[-1],point)<=0:
+            lower.pop()
+        lower.append(point)
+    for point in reversed(points):
+        while len(upper)>1 and cross(upper[-2],upper[-1],point)<=0:
+            upper.pop()
+        upper.append(point)
+    return lower[:-1]+upper[:-1]
+
+
+def _render_plan(scene, row, hull_vertices, initial_centers, size=FRAME_SIZE):
+    import pybullet as p
+
+    width,height = size
+    image = Image.new("RGB",size,(35,40,47))
+    draw = ImageDraw.Draw(image)
+    xlo,xhi,zlo,zhi = -3.4,3.4,0,6.8
+    def pixel(x,z):
+        return ((x-xlo)/(xhi-xlo)*width,(zhi-z)/(zhi-zlo)*height)
+    cell = float(scene["floor"]["cell_size_m"])
+    for key,color in (("observed_cells_xz",(83,111,132)),
+                      ("inferred_cells_xz",(88,121,89))):
+        for x,z in scene["floor"][key]:
+            a,b = pixel(x*cell,z*cell)
+            c,d = pixel((x+1)*cell,(z+1)*cell)
+            draw.rectangle((a,d,c,b),fill=color)
+    for x,z,h in scene["static_geometry"]["voxels_xzh"]:
+        if h < 3 or h > 18:
+            continue
+        a,b = pixel((x+.5)*cell,(z+.5)*cell)
+        if 0<=a<width and 0<=b<height:
+            draw.point((a,b),fill=(160,164,168))
+    for object_id,state in row["objects"].items():
+        start = np.asarray(initial_centers[object_id])
+        center = np.asarray(state["position_m"])
+        rotation = np.asarray(p.getMatrixFromQuaternion(state["orientation_xyzw"])).reshape(3,3)
+        vertices = (np.asarray(hull_vertices[object_id])-start)@rotation.T+center
+        hull = _hull2d(vertices[:,(0,2)])
+        polygon = [pixel(x,z) for x,z in hull]
+        if len(polygon)>=3:
+            draw.polygon(polygon,fill=(178,55,43),outline=(245,153,119),width=2)
+    px,_,pz = row["player_position_m"]
+    x,y = pixel(px,pz)
+    radius = PLAYER_RADIUS/(xhi-xlo)*width
+    draw.ellipse((x-radius,y-radius,x+radius,y+radius),fill=(61,166,224),outline=(216,240,255),width=2)
+    contact = any(count>0 for count in row["player_object_contact_points"].values())
+    draw.rectangle((4,4,169,22),fill=(25,29,34))
+    draw.text((8,7),f"t={row['time_s']:.2f}s  contact={'YES' if contact else 'no'}",
+              fill=(255,190,126) if contact else (230,234,236))
+    return image
 
 
 def run(reconstruction: Path, lowpoly: Path, output: Path,
@@ -140,6 +202,8 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
     output.mkdir(parents=True,exist_ok=True)
     frames_dir = output/"frames"
     frames_dir.mkdir()
+    plan_dir = output/"plan_frames"
+    plan_dir.mkdir()
     client = p.connect(p.DIRECT)
     try:
         p.setGravity(0,-9.81,0,physicsClientId=client)
@@ -165,7 +229,9 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
             inferred_bodies += 1
         body_by_id = {}
         starts = {}
+        hull_vertices = {}
         for i,entry in enumerate(models):
+            import trimesh
             object_id = entry["object_id"]
             record = json.loads((reconstruction/"objects"/f"{object_id}.json").read_text())
             cx,_,cz = record["proxy"]["center_world_m"]
@@ -175,6 +241,8 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
                               center,[.72,.13,.09,1] if i==0 else [.23,.43,.75,1])
             body_by_id[object_id] = body
             starts[object_id] = center
+            hull_vertices[object_id] = np.asarray(trimesh.load(
+                lowpoly/entry["collision_hull"],force="mesh",process=False).vertices)
         player_shape = p.createCollisionShape(p.GEOM_SPHERE,radius=PLAYER_RADIUS,
                                                physicsClientId=client)
         player = p.createMultiBody(baseMass=PLAYER_MASS,baseCollisionShapeIndex=player_shape,
@@ -216,12 +284,16 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
                     "camera_position_m":[round(x,6) for x in camera],
                     "objects":states,"player_object_contact_points":contacts,
                     "file":f"frames/{name}"})
+                _render_plan(scene,rows[-1],hull_vertices,starts,size).save(plan_dir/name)
                 frame_index += 1
         if shutil.which("ffmpeg") is None:
             raise RuntimeError("ffmpeg is required to encode proxy video")
         subprocess.run(["ffmpeg","-loglevel","error","-y","-framerate",str(fps),
             "-i",str(frames_dir/"%04d.png"),"-c:v","libx264","-crf","18",
             "-pix_fmt","yuv420p",str(output/"proxy.mp4")],check=True)
+        subprocess.run(["ffmpeg","-loglevel","error","-y","-framerate",str(fps),
+            "-i",str(plan_dir/"%04d.png"),"-c:v","libx264","-crf","18",
+            "-pix_fmt","yuv420p",str(output/"contact-plan.mp4")],check=True)
         last = rows[-1]
         displacement = {key:round(math.dist(last["objects"][key]["position_m"],start),6)
                         for key,start in starts.items()}
@@ -237,7 +309,7 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
             "measurements":{"contact_step_count":contact_count,"first_contact_s":first_contact,
                             "object_displacement_m":displacement,
                             "player_forward_m":round(last["player_position_m"][2],6)},
-            "frames":rows,"video":"proxy.mp4",
+            "frames":rows,"video":"proxy.mp4","contact_video":"contact-plan.mp4",
             "limitations":["single-view inferred floor may hide obstacles or holes",
                 "Hunyuan shape, world fit, and convex hull are not physical ground truth",
                 "neutral proxy colors do not reproduce the source RGB texture"]}
@@ -261,6 +333,8 @@ def check(output: Path):
     rows = result["frames"]
     if not rows or len(rows) != len([p for p in files if p.startswith("frames/")]):
         raise ValueError("physics proxy frames incomplete")
+    if len(rows) != len([p for p in files if p.startswith("plan_frames/")]):
+        raise ValueError("contact plan frames incomplete")
     if result["measurements"]["first_contact_s"] is None:
         raise ValueError("player never contacted an object")
     if max(result["measurements"]["object_displacement_m"].values(),default=0) < .05:

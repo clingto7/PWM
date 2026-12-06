@@ -31,19 +31,22 @@ def rgb_bytes(folder, frame):
 class CaptureContractTest(unittest.TestCase):
     def test_optional_loop_revisits_doorway_and_preserves_held_out(self):
         with tempfile.TemporaryDirectory() as root:
-            baseline, looped = Path(root) / 'baseline', Path(root) / 'looped'
-            for mode, output in [('capture', baseline), ('capture-loop-dev', looped)]:
+            baseline, looped, shifted = (Path(root) / name for name in
+                                          ('baseline', 'looped', 'shifted'))
+            for mode, output in [('capture', baseline), ('capture-loop-dev', looped),
+                                 ('capture-loop-dev-v6', shifted)]:
                 subprocess.run([sys.executable, str(SCRIPT), mode, str(output)], check=True)
                 subprocess.run([sys.executable, str(SCRIPT), 'check', str(output)], check=True)
             for name in ('single', 'multi', 'video', 'room_video', 'held_out',
                          'object_multi', 'object_video'):
                 left = baseline / 'observations' / name
-                right = looped / 'observations' / name
-                self.assertEqual((left / 'manifest.json').read_bytes(),
-                                 (right / 'manifest.json').read_bytes())
                 manifest = json.loads((left / 'manifest.json').read_text())
-                self.assertTrue(all((left / f['file']).read_bytes() ==
-                                    (right / f['file']).read_bytes() for f in manifest['frames']))
+                for other in (looped, shifted):
+                    right = other / 'observations' / name
+                    self.assertEqual((left / 'manifest.json').read_bytes(),
+                                     (right / 'manifest.json').read_bytes())
+                    self.assertTrue(all((left / f['file']).read_bytes() ==
+                                        (right / f['file']).read_bytes() for f in manifest['frames']))
             package = looped / 'observations' / 'loop_dev'
             manifest = json.loads((package / 'manifest.json').read_text())
             self.assertEqual(manifest['route'], 'loop_dev')
@@ -60,6 +63,15 @@ class CaptureContractTest(unittest.TestCase):
                 and abs((route[i]['camera_angle'] - route[j]['camera_angle'] + 180) % 360 - 180) < 5
                 for i in range(94, 197, 5) for j in range(406, len(route), 5))
             self.assertGreaterEqual(revisits, 15)
+            shifted_package = shifted / 'observations' / 'loop_dev_v6'
+            shifted_manifest = json.loads((shifted_package / 'manifest.json').read_text())
+            self.assertEqual(shifted_manifest['route'], 'loop_dev_v6')
+            self.assertEqual(shifted_manifest['video']['frame_count'], 519)
+            self.assertEqual(len(shifted_manifest['frames']), 519)
+            shifted_route = json.loads((shifted / 'diagnostics' / 'engine.json').read_text())['routes']['loop_dev_v6']
+            shifted_crossings = sum((a['camera_x'] - 384) * (b['camera_x'] - 384) < 0
+                                    for a, b in zip(shifted_route, shifted_route[1:]))
+            self.assertEqual(shifted_crossings, 3)
 
     def test_capture_rejects_nonempty_output_without_changing_it(self):
         with tempfile.TemporaryDirectory() as root:

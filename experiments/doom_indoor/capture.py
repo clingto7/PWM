@@ -28,6 +28,9 @@ ROUTES["object_survey"] = ROUTES["survey"][:6] + [
 LOOP_DEV_ROUTE = [(4, 33), (0, 20), (None, 12), (5, 29),
                   (0, 90), (None, 12), (4, 54), (0, 90),
                   (None, 12), (4, 54), (0, 110)]
+# A separate development revisit shifts the return leg away from the column
+# before turning around. The original loop_dev and survey remain reproducible.
+LOOP_DEV_V6_ROUTE = LOOP_DEV_ROUTE[:6] + [(2, 2)] + LOOP_DEV_ROUTE[6:]
 OBJECT_SURVEY_START = 210
 OBJECT_MULTIVIEW_COUNT = 12
 # Keep neighboring views at three survey waypoints for RGB-only overlap
@@ -104,7 +107,7 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, sort_keys=True) + '\n')
 
 
-def capture(root, include_loop_dev=False):
+def capture(root, include_loop_dev=False, include_loop_dev_v6=False):
     root = Path(root)
     if root.exists() and any(root.iterdir()):
         raise ValueError(f'nonempty output directory: {root}')
@@ -135,7 +138,9 @@ def capture(root, include_loop_dev=False):
                    'evaluation_geometry': {'doorway': DOORWAY, 'fixed_column': FIXED_COLUMN}}
     try:
         game.init()
-        routes = {**ROUTES, **({'loop_dev': LOOP_DEV_ROUTE} if include_loop_dev else {})}
+        routes = {**ROUTES,
+                  **({'loop_dev': LOOP_DEV_ROUTE} if include_loop_dev else {}),
+                  **({'loop_dev_v6': LOOP_DEV_V6_ROUTE} if include_loop_dev_v6 else {})}
         for route_name, script in routes.items():
             game.set_seed(SEED)
             game.new_episode()
@@ -181,8 +186,8 @@ def capture(root, include_loop_dev=False):
                                     (OBJECT_MULTIVIEW_COUNT-1)) for i in range(OBJECT_MULTIVIEW_COUNT)],
                     'object_video': list(range(OBJECT_SURVEY_START, len(observations))),
                 }
-            elif route_name == 'loop_dev':
-                selections = {'loop_dev': list(range(len(observations)))}
+            elif route_name in ('loop_dev', 'loop_dev_v6'):
+                selections = {route_name: list(range(len(observations)))}
             else:
                 selections = {'held_out': list(range(len(observations)))}
             for name, indices in selections.items():
@@ -201,10 +206,10 @@ def capture(root, include_loop_dev=False):
                     **({'mode': 'sparse-multiview'} if name == 'object_multi' else {}),
                     'actions': action_log[:max(indices)] if indices else [], 'frames': frames,
                     'video': ({'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35,
-                               **({'frame_count': len(frames)} if name in ('room_video', 'loop_dev') else {})}
-                              if name in ('video', 'object_video', 'room_video', 'loop_dev') else None),
+                               **({'frame_count': len(frames)} if name in ('room_video', 'loop_dev', 'loop_dev_v6') else {})}
+                              if name in ('video', 'object_video', 'room_video', 'loop_dev', 'loop_dev_v6') else None),
                 })
-                if name in ('video', 'object_video', 'room_video', 'loop_dev'):
+                if name in ('video', 'object_video', 'room_video', 'loop_dev', 'loop_dev_v6'):
                     subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
                                     '-framerate', '35', '-start_number', str(indices[0]),
                                     '-i', str(folder / '%04d.ppm'),
@@ -224,6 +229,8 @@ def check(root):
         package_names.append('room_video')
     if (root / 'observations' / 'loop_dev').exists():
         package_names.append('loop_dev')
+    if (root / 'observations' / 'loop_dev_v6').exists():
+        package_names.append('loop_dev_v6')
     for name in package_names:
         folder = root / 'observations' / name
         manifest = json.loads((folder / 'manifest.json').read_text())
@@ -232,7 +239,7 @@ def check(root):
         for frame in manifest['frames']:
             assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
         assert all(p.suffix in ('.ppm', '.json', '.mkv') for p in folder.iterdir())
-        if name in ('video', 'object_video', 'room_video', 'loop_dev'):
+        if name in ('video', 'object_video', 'room_video', 'loop_dev', 'loop_dev_v6'):
             video = folder / manifest['video']['file']
             assert video.stat().st_size > 0
             probe = subprocess.run(
@@ -242,16 +249,17 @@ def check(root):
                 check=True, capture_output=True, text=True)
             decoded_frames = int(probe.stdout.strip())
             assert decoded_frames == len(manifest['frames'])
-            if name in ('room_video', 'loop_dev'):
+            if name in ('room_video', 'loop_dev', 'loop_dev_v6'):
                 assert manifest['video']['frame_count'] == decoded_frames
     assert (root / 'diagnostics' / 'engine.json').exists()
     print('capture check OK')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('capture', 'capture-loop-dev', 'check'):
-        raise SystemExit('usage: capture.py {capture|capture-loop-dev|check} OUTPUT_DIR')
+    if len(sys.argv) != 3 or sys.argv[1] not in ('capture', 'capture-loop-dev', 'capture-loop-dev-v6', 'check'):
+        raise SystemExit('usage: capture.py {capture|capture-loop-dev|capture-loop-dev-v6|check} OUTPUT_DIR')
     if sys.argv[1] == 'check':
         check(sys.argv[2])
     else:
-        capture(sys.argv[2], include_loop_dev=sys.argv[1] == 'capture-loop-dev')
+        capture(sys.argv[2], include_loop_dev=sys.argv[1] == 'capture-loop-dev',
+                include_loop_dev_v6=sys.argv[1] == 'capture-loop-dev-v6')

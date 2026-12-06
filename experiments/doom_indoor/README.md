@@ -97,6 +97,12 @@ can test RGB loop closure and pose continuity. It does not replace the required
 `room_video_floor_vo.py` accepts this explicit route as a diagnostic input;
 its output remains a pose diagnostic, not a fused room claim.
 
+`capture.py capture-loop-dev-v6 OUTPUT_DIR` separately adds
+`observations/loop_dev_v6` (519 frames). A two-tic side step before the return
+leg moves it farther from the fixed column while retaining three doorway
+crossings. The original packages and `loop_dev` remain byte-identical; this
+route is development input and does not replace `room_video` or held-out data.
+
 ## Development object survey
 
 The same scene also has an `object_survey` action route for diagnosing

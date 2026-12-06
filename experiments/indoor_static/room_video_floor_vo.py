@@ -27,7 +27,8 @@ LIMITS = {'min_tracks': 30, 'min_inliers': 30, 'min_inlier_fraction': .35,
           'max_step_m': .50}
 CLAIM = 'rgb_floor_pose_diagnostic_only_no_fused_scene_claim'
 SOURCE_PROFILES = {'room_video': ('survey', 302),
-                   'loop_dev': ('loop_dev', 517)}
+                   'loop_dev': ('loop_dev', 517),
+                   'loop_dev_v6': ('loop_dev_v6', 519)}
 
 
 def sha(path: Path) -> str:

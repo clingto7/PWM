@@ -13,21 +13,23 @@ from experiments.indoor_static import room_video_floor_vo as vo
 
 class FloorVOTest(unittest.TestCase):
     def test_loop_development_source_is_explicit_and_length_checked(self):
-        root = Path('/tmp/loop_dev')
-        manifest = {'route': 'loop_dev', 'camera': {
-            'width': 320, 'height': 240, 'fov_degrees': 90}}
-        images = [b''] * 517
-        frames = [{}] * 517
-        source = (root, manifest, root / 'rgb.mkv', images, frames)
-        with patch.object(vo, 'read_source', return_value=source):
-            self.assertEqual(len(vo.authenticated_source(root)[3]), 517)
-            with patch.object(vo, 'read_source', return_value=(*source[:3], images[:-1], frames[:-1])):
-                with self.assertRaises(ValueError):
-                    vo.authenticated_source(root)
-            with patch.object(vo, 'read_source', return_value=(root, {**manifest, 'route': 'survey'},
-                                                               *source[2:])):
-                with self.assertRaises(ValueError):
-                    vo.authenticated_source(root)
+        for name, count in (('loop_dev', 517), ('loop_dev_v6', 519)):
+            with self.subTest(name=name):
+                root = Path('/tmp') / name
+                manifest = {'route': name, 'camera': {
+                    'width': 320, 'height': 240, 'fov_degrees': 90}}
+                images = [b''] * count
+                frames = [{}] * count
+                source = (root, manifest, root / 'rgb.mkv', images, frames)
+                with patch.object(vo, 'read_source', return_value=source):
+                    self.assertEqual(len(vo.authenticated_source(root)[3]), count)
+                    with patch.object(vo, 'read_source', return_value=(*source[:3], images[:-1], frames[:-1])):
+                        with self.assertRaises(ValueError):
+                            vo.authenticated_source(root)
+                    with patch.object(vo, 'read_source', return_value=(root, {**manifest, 'route': 'survey'},
+                                                                       *source[2:])):
+                        with self.assertRaises(ValueError):
+                            vo.authenticated_source(root)
 
     def test_composition_uses_chronological_camera_steps(self):
         first = np.eye(3)

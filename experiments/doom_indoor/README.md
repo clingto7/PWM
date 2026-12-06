@@ -5,8 +5,11 @@
 `capture_simple.py` is a separate, review-first scenario. It does not change
 the older two-room capture or its recorded results. The new map is one square
 room with four walls and a barrel in the middle. It produces only the three
-requested RGB inputs: one image from a corner, six images taken from that
-same position while turning, and a short slow survey with a small turn. The
+requested RGB inputs: one image from a corner, six images taken from one
+fixed position farther inside the room at roughly 60-degree intervals around
+a full circle, and a
+short slow survey with a small turn. The nominal 90-degree horizontal view
+gives adjacent multiview images about 30 degrees of overlap. The
 video contains no jump. The map and private camera trace remain under
 `diagnostics/` and are excluded from inference inputs.
 

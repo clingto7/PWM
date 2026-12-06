@@ -132,14 +132,18 @@ def capture(root):
     os.chdir(wad.parent)
     try:
         game.init()
-        # Six views from exactly the same corner. Turning between selected
-        # views is deliberately modest; no translation occurs in this route.
-        turn_actions = [vzd.Button.TURN_RIGHT] * 16
-        turn_frames, turn_trace = script_capture(game, turn_actions)
-        save_package(root.resolve(), 'single', turn_frames, turn_trace, turn_actions,
+        # The single image is taken from the starting corner. The multiview
+        # camera first walks into the room, then turns in place for six views
+        # roughly 60 degrees apart. Each view has a 90-degree horizontal FOV.
+        single_frames, single_trace = script_capture(game, [])
+        save_package(root.resolve(), 'single', single_frames, single_trace, [],
                      [0], digest(map_data))
-        save_package(root.resolve(), 'multi', turn_frames, turn_trace, turn_actions,
-                     [0, 8, 10, 12, 14, 16], digest(map_data))
+        preposition = [vzd.Button.MOVE_FORWARD] * 20 + [None] * 70
+        panorama_actions = preposition + [vzd.Button.TURN_RIGHT] * 87
+        panorama_frames, panorama_trace = script_capture(game, panorama_actions)
+        panorama_indices = [len(preposition) + i for i in (0, 19, 36, 53, 70, 87)]
+        save_package(root.resolve(), 'multi', panorama_frames, panorama_trace,
+                     panorama_actions, panorama_indices, digest(map_data))
 
         # Camera motion is spread over time: no running or jumping. One
         # modest turn steers away from the prop before the camera gets close.
@@ -155,7 +159,8 @@ def capture(root):
         write_json(root.resolve() / 'diagnostics' / 'engine.json', {
             'scene_sha256': digest(map_data), 'seed': SEED,
             'room': {'size': SIZE, 'start': START, 'prop': PROP},
-            'corner_turn': turn_trace, 'slow_survey': video_trace,
+            'single_corner': single_trace, 'panorama': panorama_trace,
+            'slow_survey': video_trace,
             'engine': 'ViZDoom', 'version': vzd.__version__,
         })
     finally:
@@ -174,9 +179,17 @@ def check(root):
         for frame in manifest['frames']:
             assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
         assert not ({'depth', 'map', 'engine_state', 'position', 'objects'} & manifest.keys())
-    poses = source['corner_turn']
-    assert max(abs(p['camera_x'] - poses[0]['camera_x']) +
-               abs(p['camera_y'] - poses[0]['camera_y']) for p in poses) < 0.01
+    multi = json.loads((root / 'observations/multi/manifest.json').read_text())
+    poses = source['panorama']
+    selected = [poses[frame['tic'] - poses[0]['tic']] for frame in multi['frames']]
+    assert max(abs(p['camera_x'] - selected[0]['camera_x']) +
+               abs(p['camera_y'] - selected[0]['camera_y']) for p in selected) < 0.01
+    assert 128 < selected[0]['camera_x'] < 200
+    assert 128 < selected[0]['camera_y'] < 200
+    angles = [p['camera_angle'] for p in selected]
+    gaps = [(angles[i] - angles[(i + 1) % len(angles)]) % 360
+            for i in range(len(angles))]
+    assert all(50 < gap < 70 for gap in gaps)
     route = source['slow_survey']
     assert all(0 < p['camera_x'] < SIZE and 0 < p['camera_y'] < SIZE for p in route)
     # Doom's ordinary walking camera bobs slightly even without jumping.

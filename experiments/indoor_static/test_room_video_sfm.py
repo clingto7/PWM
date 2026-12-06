@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
-    _validate_source_identity, _validated_model_directory, _write_model)
+    _validate_source_identity, _validated_model_directory, _write_model,
+    _serialized_model_metrics)
 
 
 class SelectionTests(unittest.TestCase):
@@ -47,6 +48,30 @@ class ImageLineageTests(unittest.TestCase):
 
 
 class SourceAndModelPathTests(unittest.TestCase):
+    def test_manifest_metrics_come_from_serialized_reconstruction(self):
+        class FakeModel:
+            cameras = {}
+            def write(self, path):
+                Path(path, 'model.bin').write_bytes(b'serialized')
+
+        class FakeReconstruction:
+            def __init__(self, path):
+                self.path = path
+                self.cameras = {}
+                self.images = {}
+                self.points3D = {1: type('Point', (), {'error': 0.860811094729922})()}
+
+        class FakePycolmap:
+            Reconstruction = FakeReconstruction
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / 'sparse' / '000'
+            result, reopened = _serialized_model_metrics(
+                FakePycolmap, FakeModel(), model_path, [], Path(tmp))
+            self.assertEqual(result['reprojection_error_mean_px'], 0.860811094729922)
+            self.assertIsInstance(reopened, FakeReconstruction)
+            self.assertTrue((model_path / 'model.bin').is_file())
+
     def test_source_guard_requires_room_video_survey_and_fixed_camera(self):
         good = {'route': 'survey', 'camera': {'width': 320, 'height': 240, 'fov_degrees': 90}}
         _validate_source_identity(Path('/inputs/room_video'), good, 302)

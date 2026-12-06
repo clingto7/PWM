@@ -153,6 +153,13 @@ def _write_model(model, model_path: Path) -> None:
     model.write(str(model_path))
 
 
+def _serialized_model_metrics(pycolmap, model, model_path: Path, image_names: list[str], output: Path):
+    """Summarize the exact representation that the checker will reopen."""
+    _write_model(model, model_path)
+    saved_model = pycolmap.Reconstruction(str(model_path))
+    return (_model_metrics(saved_model, image_names, output), saved_model)
+
+
 def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
     import pycolmap
     version = getattr(pycolmap, '__version__', None)
@@ -201,12 +208,13 @@ def run(observations: Path, output: Path):
         summaries = []
         for model_id, model in sorted(models.items()):
             model_path = sparse / f'{int(model_id):03d}'
-            _write_model(model, model_path)
-            metrics = _model_metrics(model, sorted(p.name for p in (output / 'images').glob('*.png')), output)
+            metrics, saved_model = _serialized_model_metrics(
+                pycolmap, model, model_path,
+                sorted(p.name for p in (output / 'images').glob('*.png')), output)
             metrics.update({'model_index': int(model_id), 'directory': model_path.relative_to(output).as_posix(),
-                            'camera': _jsonable_camera(sorted(model.cameras.values(), key=lambda c: c.camera_id)[0]) if model.cameras else None})
+                            'camera': _jsonable_camera(sorted(saved_model.cameras.values(), key=lambda c: c.camera_id)[0]) if saved_model.cameras else None})
             if metrics['registered_count'] > 0:
-                if len(model.cameras) != 1:
+                if len(saved_model.cameras) != 1:
                     raise ValueError(f'SfM model {model_id} must have exactly one camera')
                 if metrics['camera'] is not None and {k: metrics['camera'][k] for k in ('model', 'width', 'height', 'params')} != {
                         'model': 'PINHOLE', 'width': 320, 'height': 240,

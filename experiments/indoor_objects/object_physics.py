@@ -804,10 +804,17 @@ def check(out):
             policies=(policy,) if policy is not None else ('legacy_v1','enclosing_v2')
             candidates=[]
             for candidate_policy in policies:
-                candidate=infer_object(scene,paths[1],paths[0],mask_path,selection_policy=candidate_policy)
+                try:
+                    candidate=infer_object(scene,paths[1],paths[0],mask_path,selection_policy=candidate_policy)
+                except ValueError:
+                    if policy is not None:
+                        raise
+                    continue
                 with Image.open(paths[1]) as im:
                     candidate['rgb_color']=list(im.convert('RGB').crop(tuple(candidate['inference']['bbox_xyxy_px'])).resize((1,1)).getpixel((0,0)))
                 candidates.append(candidate)
+            if not candidates:
+                raise ValueError('no published selection policy reproduces object')
             rgb_obj=next((candidate for candidate in candidates if candidate==a.get('object')),candidates[0])
             actions_doc=json.loads(paths[2].read_text())
             checks['object_recomputed']=a.get('object')==rgb_obj

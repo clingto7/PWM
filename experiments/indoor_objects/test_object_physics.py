@@ -88,15 +88,15 @@ class ObjectPhysics(unittest.TestCase):
         object_mask=np.zeros((120,160),dtype=bool)
         object_mask[75:111,65:95]=True
         proposals=self.root/'nested_masks.npz'
-        np.savez_compressed(proposals,masks=np.stack((patch_mask,object_mask,object_mask)),
-                            scores=np.array([.93,.98,.97]),
-                            points_xy=np.array([[80.,94.],[80.,95.],[81.,96.]]))
+        np.savez_compressed(proposals,masks=np.stack((patch_mask,patch_mask,object_mask,object_mask)),
+                            scores=np.array([.93,.92,.98,.97]),
+                            points_xy=np.array([[80.,94.],[81.,94.],[80.,95.],[81.,96.]]))
         obj=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals)
         self.assertEqual(obj['inference']['bbox_xyxy_px'],[65,75,95,111])
-        self.assertEqual(obj['inference']['mask_proposal_index'],1)
-        legacy=op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals,
-                               selection_policy='legacy_v1')
-        self.assertEqual(legacy['inference']['bbox_xyxy_px'],[70,84,90,104])
+        self.assertEqual(obj['inference']['mask_proposal_index'],2)
+        with self.assertRaisesRegex(ValueError,'multiple similarly supported'):
+            op.infer_object(self.scene,self.rgb_path,self.scene_path,proposals,
+                            selection_policy='legacy_v1')
         actions=self.root/'nested_actions.json'
         actions.write_text(json.dumps({'actions':[{'move':{},'dt_s':.1}]}))
         output=self.root/'nested_run'

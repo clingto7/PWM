@@ -23,6 +23,11 @@ ROUTES = {
 ROUTES["object_survey"] = ROUTES["survey"][:6] + [
     (0, 20), (1, 18), (2, 8), (3, 16), (2, 8), (4, 5), (5, 10), (4, 5),
 ]
+# Optional development route: travel through the doorway near its center,
+# revisit the same corridor twice, and keep the held-out route untouched.
+LOOP_DEV_ROUTE = [(4, 33), (0, 20), (None, 12), (5, 29),
+                  (0, 90), (None, 12), (4, 54), (0, 90),
+                  (None, 12), (4, 54), (0, 110)]
 OBJECT_SURVEY_START = 210
 OBJECT_MULTIVIEW_COUNT = 12
 # Keep neighboring views at three survey waypoints for RGB-only overlap
@@ -99,7 +104,7 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, sort_keys=True) + '\n')
 
 
-def capture(root):
+def capture(root, include_loop_dev=False):
     root = Path(root)
     if root.exists() and any(root.iterdir()):
         raise ValueError(f'nonempty output directory: {root}')
@@ -130,7 +135,8 @@ def capture(root):
                    'evaluation_geometry': {'doorway': DOORWAY, 'fixed_column': FIXED_COLUMN}}
     try:
         game.init()
-        for route_name, script in ROUTES.items():
+        routes = {**ROUTES, **({'loop_dev': LOOP_DEV_ROUTE} if include_loop_dev else {})}
+        for route_name, script in routes.items():
             game.set_seed(SEED)
             game.new_episode()
             observations = []
@@ -141,7 +147,8 @@ def capture(root):
                 if step:
                     button = expanded[step - 1]
                     game.make_action([int(i == button) for i in range(len(BUTTONS))], 1)
-                    action_log.append({'button': BUTTONS[button].name, 'tics': 1})
+                    action_log.append({'button': 'NEUTRAL' if button is None else BUTTONS[button].name,
+                                       'tics': 1})
                 state = game.get_state()
                 if state is None:
                     raise RuntimeError(f'episode ended on {route_name} step {step}')
@@ -174,6 +181,8 @@ def capture(root):
                                     (OBJECT_MULTIVIEW_COUNT-1)) for i in range(OBJECT_MULTIVIEW_COUNT)],
                     'object_video': list(range(OBJECT_SURVEY_START, len(observations))),
                 }
+            elif route_name == 'loop_dev':
+                selections = {'loop_dev': list(range(len(observations)))}
             else:
                 selections = {'held_out': list(range(len(observations)))}
             for name, indices in selections.items():
@@ -192,10 +201,10 @@ def capture(root):
                     **({'mode': 'sparse-multiview'} if name == 'object_multi' else {}),
                     'actions': action_log[:max(indices)] if indices else [], 'frames': frames,
                     'video': ({'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': 35,
-                               **({'frame_count': len(frames)} if name == 'room_video' else {})}
-                              if name in ('video', 'object_video', 'room_video') else None),
+                               **({'frame_count': len(frames)} if name in ('room_video', 'loop_dev') else {})}
+                              if name in ('video', 'object_video', 'room_video', 'loop_dev') else None),
                 })
-                if name in ('video', 'object_video', 'room_video'):
+                if name in ('video', 'object_video', 'room_video', 'loop_dev'):
                     subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
                                     '-framerate', '35', '-start_number', str(indices[0]),
                                     '-i', str(folder / '%04d.ppm'),
@@ -213,6 +222,8 @@ def check(root):
     package_names = ['single', 'multi', 'video', 'held_out', 'object_multi', 'object_video']
     if (root / 'observations' / 'room_video').exists():
         package_names.append('room_video')
+    if (root / 'observations' / 'loop_dev').exists():
+        package_names.append('loop_dev')
     for name in package_names:
         folder = root / 'observations' / name
         manifest = json.loads((folder / 'manifest.json').read_text())
@@ -221,7 +232,7 @@ def check(root):
         for frame in manifest['frames']:
             assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
         assert all(p.suffix in ('.ppm', '.json', '.mkv') for p in folder.iterdir())
-        if name in ('video', 'object_video', 'room_video'):
+        if name in ('video', 'object_video', 'room_video', 'loop_dev'):
             video = folder / manifest['video']['file']
             assert video.stat().st_size > 0
             probe = subprocess.run(
@@ -231,13 +242,16 @@ def check(root):
                 check=True, capture_output=True, text=True)
             decoded_frames = int(probe.stdout.strip())
             assert decoded_frames == len(manifest['frames'])
-            if name == 'room_video':
+            if name in ('room_video', 'loop_dev'):
                 assert manifest['video']['frame_count'] == decoded_frames
     assert (root / 'diagnostics' / 'engine.json').exists()
     print('capture check OK')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('capture', 'check'):
-        raise SystemExit('usage: capture.py {capture|check} OUTPUT_DIR')
-    (capture if sys.argv[1] == 'capture' else check)(sys.argv[2])
+    if len(sys.argv) != 3 or sys.argv[1] not in ('capture', 'capture-loop-dev', 'check'):
+        raise SystemExit('usage: capture.py {capture|capture-loop-dev|check} OUTPUT_DIR')
+    if sys.argv[1] == 'check':
+        check(sys.argv[2])
+    else:
+        capture(sys.argv[2], include_loop_dev=sys.argv[1] == 'capture-loop-dev')

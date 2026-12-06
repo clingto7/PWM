@@ -26,6 +26,8 @@ LIMITS = {'min_tracks': 30, 'min_inliers': 30, 'min_inlier_fraction': .35,
           'max_median_residual_m': .10, 'max_scale_deviation': .25,
           'max_step_m': .50}
 CLAIM = 'rgb_floor_pose_diagnostic_only_no_fused_scene_claim'
+SOURCE_PROFILES = {'room_video': ('survey', 302),
+                   'loop_dev': ('loop_dev', 517)}
 
 
 def sha(path: Path) -> str:
@@ -164,11 +166,12 @@ def fit_pair(previous_rgb: np.ndarray, current_rgb: np.ndarray) -> dict:
 def authenticated_source(source: Path):
     root, manifest, video, images, frames = read_source(source)
     camera = manifest.get('camera', {})
-    if (root.name != 'room_video' or manifest.get('route') != 'survey'
-            or len(images) != 302 or len(frames) != 302
+    profile = SOURCE_PROFILES.get(root.name)
+    if (profile is None or manifest.get('route') != profile[0]
+            or len(images) != profile[1] or len(frames) != profile[1]
             or camera.get('width') != 320 or camera.get('height') != 240
             or camera.get('fov_degrees') != 90):
-        raise ValueError('expected authenticated 302-frame 320x240 90-degree survey room_video')
+        raise ValueError('expected authenticated room_video or loop_dev RGB route')
     return root, manifest, video, images, frames
 
 

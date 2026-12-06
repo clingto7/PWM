@@ -83,6 +83,20 @@ scenario uses Doom geometry and props, so it does not establish independent
 movable-body physics truth. The local run validates capture and navigation;
 no A800 deployment is performed here.
 
+## Optional corridor revisit development input
+
+`capture.py capture-loop-dev OUTPUT_DIR` adds `observations/loop_dev` to a new
+capture while preserving the original packages and held-out route. Its 517
+chronological RGB frames cross the doorway three times, with forward views
+revisiting the same corridor from nearby positions. The route runs beside the
+fixed column without colliding with it. The optional package has unknown
+camera pose and lossless FFV1, like `room_video`; private positions remain in
+`diagnostics/` for post-capture route checks only. This extra development input
+can test RGB loop closure and pose continuity. It does not replace the required
+302-frame `room_video` input or independent held-out evaluation.
+`room_video_floor_vo.py` accepts this explicit route as a diagnostic input;
+its output remains a pose diagnostic, not a fused room claim.
+
 ## Development object survey
 
 The same scene also has an `object_survey` action route for diagnosing

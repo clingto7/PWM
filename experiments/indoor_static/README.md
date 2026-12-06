@@ -191,6 +191,22 @@ not establish video-to-video or acceptance success.
 
 ## DA3 single-image chain
 
+For a single RGB frame with checked DA3 depth and SAM2 mask proposals, the
+opt-in completion experiment keeps the selected object out of static voxels,
+extends a measured floor plane toward the source camera inside a bounded fan,
+and emits separate observed/inferred floor cells plus an independent box proxy.
+The hidden box depth uses a labeled width/height prior; image-edge truncation
+and inferred support remain explicit uncertainty, not observed geometry.
+This reconstruction stage does not claim a checked physics replay or V2V run.
+
+```sh
+python3 -m experiments.indoor_static.da3_single_completion run \
+  path/to/checked-da3-observation path/to/sam2-proposals.npz \
+  path/to/completed-scene --sam-weights path/to/local-sam2-weights
+python3 -m experiments.indoor_static.da3_single_completion check \
+  path/to/completed-scene
+```
+
 `da3_single_chain.py` composes one `pwm.rgb-observation.v1` RGB frame, a
 semantic action JSON, local DA3 weights, the checked grid scene and replay
 stages, and the neutral RGB proxy renderer. It accepts `cpu` or `cuda`, writes

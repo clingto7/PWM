@@ -171,6 +171,31 @@ def write_object_box(path: Path, proxy: dict) -> None:
             stream.write("f %d %d %d %d\n" % face)
 
 
+def complete_box_depth(proxy: dict, floor_cells: set[tuple[int,int]],
+                       static_voxels: set[tuple[int,int,int]], cell_m: float) -> dict:
+    """Add an explicitly inferred hidden depth while holding the front fixed."""
+    result = json.loads(json.dumps(proxy))
+    sx, sy, observed_depth = result["dimensions_m"]
+    completed_depth = max(observed_depth, min(sx, sy))
+    front = result["center_world_m"][2] - observed_depth/2
+    result["dimensions_m"][2] = round(completed_depth, 5)
+    result["center_world_m"][2] = round(front + completed_depth/2, 5)
+    result["shape_completion"] = {
+        "method": "box_width_height_prior_keep_visible_front",
+        "observed_depth_extent_m": observed_depth,
+        "inferred_hidden_depth_m": round(completed_depth-observed_depth, 5),
+        "certainty": "prior_not_observed"}
+    cx, _, cz = result["center_world_m"]
+    xs = da3_mask_proxy._positive_volume_cells(cx-sx/2,cx+sx/2,cell_m)
+    zs = da3_mask_proxy._positive_volume_cells(cz-completed_depth/2,cz+completed_depth/2,cell_m)
+    hs = da3_mask_proxy._positive_volume_cells(0,sy,cell_m)
+    footprint = {(x,z) for x in xs for z in zs}
+    result["footprint_floor_cells"] = len(footprint)
+    result["footprint_floor_coverage"] = round(len(footprint & floor_cells)/len(footprint),6) if footprint else 0
+    result["static_clearance"] = not any((x,z,h) in static_voxels for x,z in footprint for h in hs)
+    return result
+
+
 def _outputs(root: Path) -> dict[str,str]:
     return {p.relative_to(root).as_posix():sha(p) for p in sorted(root.rglob("*"))
             if p.is_file() and p.name != "run.json"}
@@ -223,13 +248,15 @@ def run(da3_dir: Path, proposals_path: Path, output: Path, sam_weights: Path | N
     scene["mesh"]["inferred_floor"] = "inferred_floor.obj"
     scene["mesh"]["separate_object"] = "object.obj"
     static = scene["static_geometry"]
+    static_voxels = {tuple(row) for row in static["voxels_xzh"]}
     raw_proxy = da3_mask_proxy._proxy(aligned, prediction.depth[0], prediction.intrinsics[0],
         prediction.extrinsics[0], np.asarray(scene["floor"]["plane"]),
-        {tuple(row) for row in static["voxels_xzh"]}, float(static["voxel_size_m"]),
+        static_voxels, float(static["voxel_size_m"]),
         float(scene["source"]["eye_height_calibration"]["depth_to_scene_scale"]),
         True, observed|inferred)
+    raw_proxy = complete_box_depth(raw_proxy,observed|inferred,static_voxels,float(static["voxel_size_m"]))
     provisional = (raw_proxy["footprint_floor_coverage"] == 1 and
-                   raw_proxy["mobility_reason"] != "object_voxels_may_be_included_in_static_scene" and
+                   raw_proxy["static_clearance"] and
                    raw_proxy["depth_samples"] >= 24 and raw_proxy["dimensions_m"][1] >= .15)
     obj = {"schema":"pwm.da3-single-object-candidate.v1",
            "shape":"axis_aligned_box_proxy", "proxy":raw_proxy,

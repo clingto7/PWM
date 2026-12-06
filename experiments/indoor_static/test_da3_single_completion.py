@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from experiments.indoor_static.da3_single_completion import infer_floor_cells, select_object
+from experiments.indoor_static.da3_single_completion import complete_box_depth, infer_floor_cells, select_object
 
 
 class SingleCompletionTest(unittest.TestCase):
@@ -26,6 +26,14 @@ class SingleCompletionTest(unittest.TestCase):
         self.assertEqual(detail["nearest_observed_floor_m"], 3.6)
         with self.assertRaisesRegex(ValueError, "bounded bridge distance"):
             infer_floor_cells({(x, 60) for x in range(-20, 21)}, set())
+
+    def test_hidden_box_depth_prior_keeps_visible_front(self):
+        measured = {"dimensions_m":[.8,.7,.3],"center_world_m":[0,-1.2,3.6]}
+        completed = complete_box_depth(measured,{(x,z) for x in range(-5,5) for z in range(30,45)},set(),.1)
+        self.assertAlmostEqual(completed["dimensions_m"][2],.7)
+        self.assertAlmostEqual(completed["center_world_m"][2]-.7/2,3.6-.3/2)
+        self.assertEqual(completed["footprint_floor_coverage"],1)
+        self.assertEqual(completed["shape_completion"]["certainty"],"prior_not_observed")
 
 
 if __name__ == "__main__":

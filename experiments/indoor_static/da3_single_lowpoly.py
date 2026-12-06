@@ -22,7 +22,7 @@ SCHEMA = "pwm.da3-single-lowpoly.v1"
 
 
 def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
-        output: Path, weights: Path, provider=None) -> dict:
+        output: Path, weights: Path, provider=None, object_id: str | None = None) -> dict:
     import trimesh
 
     reconstruction, da3_dir, proposals_path, output, weights = (
@@ -30,7 +30,17 @@ def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
     if output.exists() and any(output.iterdir()):
         raise ValueError("low-poly output directory must be empty")
     previous = json.loads((reconstruction / "run.json").read_text())
-    obj = json.loads((reconstruction / "object.json").read_text())
+    objects_doc = json.loads((reconstruction / "objects.json").read_text())
+    entries = objects_doc["objects"]
+    if object_id is None:
+        if len(entries) != 1:
+            raise ValueError("choose --object-id when the scene has multiple objects")
+        object_id = entries[0]["object_id"]
+    match = [entry for entry in entries if entry["object_id"] == object_id]
+    if len(match) != 1:
+        raise ValueError("object ID is absent or ambiguous")
+    object_path = reconstruction / match[0]["record"]
+    obj = json.loads(object_path.read_text())
     scene = json.loads((reconstruction / "scene.json").read_text())
     if previous.get("status") != "complete" or obj.get("schema") != "pwm.da3-single-object-candidate.v1":
         raise ValueError("checked single-frame reconstruction required")
@@ -90,13 +100,16 @@ def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
     if len(hull.faces) < 4 or not hull.is_watertight:
         raise ValueError("generated collision hull is invalid")
     hull.export(output / "object_collision_hull.obj")
+    other_objects = [(entry["object_id"], reconstruction / entry["mesh"])
+                     for entry in entries if entry["object_id"] != object_id]
     combine_obj(output / "visual_complete_hunyuan.obj", [
         ("observed_static", reconstruction / "visual.obj"),
         ("inferred_floor", reconstruction / "inferred_floor.obj"),
-        ("hunyuan_lowpoly_object", output / "object_visual.obj")])
+        ("hunyuan_lowpoly_object", output / "object_visual.obj"),
+        *other_objects])
     output_doc = {
         "schema": SCHEMA, "status": "candidate", "source_reconstruction_sha256": sha(reconstruction / "run.json"),
-        "source_object_sha256": sha(reconstruction / "object.json"),
+        "source_object_sha256": sha(object_path), "object_id": object_id,
         "source_rgb_sha256": sha(rgb_path), "selected_sam_index": selected_index,
         "selected_mask_pixels_sha256": obj["inference"]["sam_mask_sha256"],
         "crop": crop, "model": model_record, "model_seed": 42 if provider is None else None,
@@ -136,10 +149,12 @@ def main() -> None:
     run_parser = sub.add_parser("run")
     for name in ("reconstruction", "da3_dir", "proposals", "output", "weights"):
         run_parser.add_argument(name, type=Path)
+    run_parser.add_argument("--object-id")
     check_parser = sub.add_parser("check")
     check_parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    result = (run(args.reconstruction, args.da3_dir, args.proposals, args.output, args.weights)
+    result = (run(args.reconstruction, args.da3_dir, args.proposals, args.output, args.weights,
+                  object_id=args.object_id)
               if args.command == "run" else check(args.output))
     print(json.dumps(result, sort_keys=True))
 

@@ -1,25 +1,36 @@
 import unittest
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from experiments.indoor_static.da3_single_completion import (
     combine_obj, complete_box_depth, infer_floor_cells,
-    infer_occluded_floor_cells, select_object)
+    infer_occluded_floor_cells, discover_objects)
 
 
 class SingleCompletionTest(unittest.TestCase):
-    def test_selects_entire_boundary_cropped_object_over_face_and_gray_wall(self):
+    def test_discovers_all_gray_objects_and_rejects_wall_without_floor_contact(self):
         rgb = np.full((60, 80, 3), 100, dtype=np.uint8)
-        rgb[37:60, 30:50] = [130, 20, 20]
-        masks = np.zeros((3, 60, 80), dtype=bool)
-        masks[0, 37:44, 30:50] = True  # more vivid visible top
-        masks[1, 37:60, 30:50] = True  # complete visible object, cropped below
-        masks[2, 20:50, 5:18] = True   # high-score gray wall strip
-        selected = select_object(rgb, masks, np.array([.9, .85, .99]))
-        self.assertEqual(selected["index"], 1)
-        self.assertEqual(selected["truncated_edges"], ["bottom"])
+        masks = np.zeros((4, 60, 80), dtype=bool)
+        masks[0, 12:45, 0:10] = True    # wall patch, no floor contact
+        masks[1, 35:60, 20:35] = True  # first gray object, image-edge crop
+        masks[2, 36:60, 20:35] = True  # duplicate instance proposal
+        masks[3, 30:50, 50:65] = True  # second gray object
+        prediction = SimpleNamespace(depth=np.zeros((1,60,80)),
+            intrinsics=np.eye(3)[None],extrinsics=np.eye(4)[None])
+        support = SimpleNamespace(plane=np.array([0,1,0,1.6]),scale=1.0)
+        def proxy(mask, *args, **kwargs):
+            return {"floor_support_fraction":0 if mask[:, :10].any() else .1}
+        with patch("experiments.indoor_static.da3_single_completion.da3_floor_support.fit_floor_support",return_value=support), \
+             patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy.preprocess_rgb",return_value=(rgb,(80,60),(80,60))), \
+             patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy.align_mask",side_effect=lambda mask,*_:mask), \
+             patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy._proxy",side_effect=proxy):
+            selected = discover_objects(rgb,masks,np.array([.99,.9,.95,.9]),prediction,80)
+        self.assertEqual([item["index"] for item in selected],[1,3])
+        self.assertEqual(selected[0]["truncated_edges"],["bottom"])
 
     def test_floor_bridge_supports_camera_and_stops_before_far_room(self):
         observed = {(x, z) for x in range(-20, 21) for z in range(36, 44)}

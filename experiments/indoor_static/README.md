@@ -192,18 +192,23 @@ not establish video-to-video or acceptance success.
 ## DA3 single-image chain
 
 For a single RGB frame with checked DA3 depth and SAM2 mask proposals, the
-opt-in completion experiment keeps the selected object out of static voxels,
+opt-in completion experiment uses floor-relative depth and support to find
+distinct 3D instances without a color, screen-position, or one-object rule.
+It keeps every discovered object out of static voxels,
 extends a measured floor plane toward the source camera inside a bounded fan,
-and emits separate observed/inferred floor cells plus an independent box proxy.
-It also fills the narrow floor shadow behind that proxy only where DA3 floor
+and emits separate observed/inferred floor cells plus an extent proxy per object.
+It also fills the narrow floor shadow behind each proxy only where DA3 floor
 evidence brackets both sides, stopping at a measured static obstacle and
 recording those shadow cells separately. Hidden pits cannot be ruled out from
 one image, so both types of completion remain explicit priors.
-The hidden box depth uses a labeled width/height prior; image-edge truncation
+Hidden depth uses a labeled width/height prior; image-edge truncation
 and inferred support remain explicit uncertainty, not observed geometry.
 `visual_complete.obj` groups observed static voxels, inferred floor, and the
-separate object into one mesh for inspection; `scene.json` and `object.json`
-retain their distinct collision roles and provenance.
+separate objects into one mesh for inspection; `objects.json` lists all found
+objects and `objects/object_NNN.json` records each mask and metric placement.
+The legacy `object.json` alias exists only for a one-object scene.
+SAM proposal gaps, merged instances, and objects without floor contact remain
+unresolved; these limitations prevent a general completeness claim.
 This reconstruction stage does not claim a checked physics replay or V2V run.
 
 ```sh
@@ -212,6 +217,10 @@ python3 -m experiments.indoor_static.da3_single_completion run \
   path/to/completed-scene --sam-weights path/to/local-sam2-weights
 python3 -m experiments.indoor_static.da3_single_completion check \
   path/to/completed-scene
+python3 -m experiments.indoor_static.da3_single_lowpoly run \
+  path/to/completed-scene path/to/checked-da3-observation \
+  path/to/sam2-proposals.npz path/to/object-lowpoly path/to/local-hunyuan-weights \
+  --object-id object_000
 ```
 
 `da3_single_chain.py` composes one `pwm.rgb-observation.v1` RGB frame, a

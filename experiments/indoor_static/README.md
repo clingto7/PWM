@@ -195,6 +195,10 @@ For a single RGB frame with checked DA3 depth and SAM2 mask proposals, the
 opt-in completion experiment keeps the selected object out of static voxels,
 extends a measured floor plane toward the source camera inside a bounded fan,
 and emits separate observed/inferred floor cells plus an independent box proxy.
+It also fills the narrow floor shadow behind that proxy only where DA3 floor
+evidence brackets both sides, stopping at a measured static obstacle and
+recording those shadow cells separately. Hidden pits cannot be ruled out from
+one image, so both types of completion remain explicit priors.
 The hidden box depth uses a labeled width/height prior; image-edge truncation
 and inferred support remain explicit uncertainty, not observed geometry.
 `visual_complete.obj` groups observed static voxels, inferred floor, and the

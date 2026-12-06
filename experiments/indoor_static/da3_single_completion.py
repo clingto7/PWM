@@ -8,6 +8,7 @@ never presented as directly observed floor evidence.
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
 import math
@@ -144,6 +145,52 @@ def infer_floor_cells(observed: set[tuple[int, int]], obstacles: set[tuple[int, 
                       "source": "DA3 measured floor plane and observed cells; not engine truth"}
 
 
+def infer_occluded_floor_cells(observed: set[tuple[int,int]],
+                               already_inferred: set[tuple[int,int]],
+                               obstacles: set[tuple[int,int]], proxy: dict,
+                               *, cell_m: float = CELL_M) -> tuple[set[tuple[int,int]], dict]:
+    """Bridge the selected object's shadow only where floor is seen on both sides."""
+    cx, _, cz = proxy["center_world_m"]
+    sx, _, sz = proxy["dimensions_m"]
+    front, back = cz-sz/2, cz+sz/2
+    if front <= 0 or sx <= 0 or sz <= 0:
+        raise ValueError("object proxy must be in front of the source camera")
+    slope_left, slope_right = (cx-sx/2)/front, (cx+sx/2)/front
+    start = math.ceil(back/cell_m)
+    end = min(max(z for _,z in observed), math.floor((back+6.0)/cell_m))
+    max_gap_cells = math.ceil(min(3.0,max(1.0,3*sx))/cell_m)
+    rows = {}
+    for x,z in observed:
+        rows.setdefault(z,[]).append(x)
+    for xs in rows.values():
+        xs.sort()
+    inferred = set()
+    stopped_by_wall_at = None
+    for z in range(start,end+1):
+        center = round(cx/cz*z)
+        if any((x,z) in obstacles for x in range(center-1,center+2)):
+            stopped_by_wall_at = z
+            break
+        xs = rows.get(z,[])
+        if len(xs) < 2:
+            continue
+        left = math.ceil(slope_left*z)-1
+        right = math.floor(slope_right*z)+1
+        for x in range(left,right+1):
+            if (x,z) in observed or (x,z) in already_inferred or (x,z) in obstacles:
+                continue
+            at = bisect.bisect_left(xs,x)
+            if 0 < at < len(xs) and xs[at]-xs[at-1] <= max_gap_cells:
+                inferred.add((x,z))
+    return inferred, {"method":"two_sided_floor_support_inside_object_occlusion_cone",
+                      "object_front_m":round(front,4),"object_back_m":round(back,4),
+                      "shadow_slope_bounds":[round(slope_left,6),round(slope_right,6)],
+                      "maximum_lateral_gap_m":round(max_gap_cells*cell_m,4),
+                      "forward_limit_m":round(end*cell_m,4),
+                      "stopped_by_static_wall_m":round(stopped_by_wall_at*cell_m,4) if stopped_by_wall_at is not None else None,
+                      "source":"object proxy and laterally bracketed DA3 floor; not engine truth"}
+
+
 def write_inferred_floor(path: Path, cells: set[tuple[int,int]], plane: list[float], cell_m: float) -> None:
     normal = np.asarray(plane[:3], dtype=np.float64)
     normal /= np.linalg.norm(normal)
@@ -262,14 +309,8 @@ def run(da3_dir: Path, proposals_path: Path, output: Path, sam_weights: Path | N
     observed = {tuple(row) for row in base["floor"]["cells_xz"]}
     obstacle_columns = {(x,z) for x,z,h in base["static_geometry"]["voxels_xzh"]
                         if 2 <= h <= 18}
-    inferred, inference = infer_floor_cells(observed, obstacle_columns)
+    near_inferred, near_inference = infer_floor_cells(observed, obstacle_columns)
     scene = json.loads(json.dumps(base))
-    scene["floor"].update({"observed_cells_xz":[list(row) for row in sorted(observed)],
-                           "inferred_cells_xz":[list(row) for row in sorted(inferred)],
-                           "inferred_cell_count":len(inferred),
-                           "cells_xz":[list(row) for row in sorted(observed|inferred)],
-                           "completion":inference})
-    scene["limitations"].append("inferred floor is a bounded planar prior, not direct visual evidence")
     scene["mesh"]["inferred_floor"] = "inferred_floor.obj"
     scene["mesh"]["separate_object"] = "object.obj"
     scene["mesh"]["combined_visual"] = "visual_complete.obj"
@@ -279,8 +320,22 @@ def run(da3_dir: Path, proposals_path: Path, output: Path, sam_weights: Path | N
         prediction.extrinsics[0], np.asarray(scene["floor"]["plane"]),
         static_voxels, float(static["voxel_size_m"]),
         float(scene["source"]["eye_height_calibration"]["depth_to_scene_scale"]),
-        True, observed|inferred)
-    raw_proxy = complete_box_depth(raw_proxy,observed|inferred,static_voxels,float(static["voxel_size_m"]))
+        True, observed|near_inferred)
+    raw_proxy = complete_box_depth(raw_proxy,observed|near_inferred,static_voxels,float(static["voxel_size_m"]))
+    occluded_inferred, occlusion_inference = infer_occluded_floor_cells(
+        observed,near_inferred,obstacle_columns,raw_proxy)
+    inferred = near_inferred | occluded_inferred
+    scene["floor"].update({"observed_cells_xz":[list(row) for row in sorted(observed)],
+                           "inferred_cells_xz":[list(row) for row in sorted(inferred)],
+                           "near_camera_inferred_cells_xz":[list(row) for row in sorted(near_inferred)],
+                           "object_occlusion_inferred_cells_xz":[list(row) for row in sorted(occluded_inferred)],
+                           "inferred_cell_count":len(inferred),
+                           "cells_xz":[list(row) for row in sorted(observed|inferred)],
+                           "completion":{"near_camera":near_inference,
+                                         "object_occlusion":occlusion_inference}})
+    scene["limitations"].extend([
+        "near-camera floor is a bounded planar prior, not direct visual evidence",
+        "floor behind the object is inferred only between laterally observed floor cells; hidden pits remain possible"])
     provisional = (raw_proxy["footprint_floor_coverage"] == 1 and
                    raw_proxy["static_clearance"] and
                    raw_proxy["depth_samples"] >= 24 and raw_proxy["dimensions_m"][1] >= .15)

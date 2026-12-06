@@ -4,7 +4,9 @@ from pathlib import Path
 
 import numpy as np
 
-from experiments.indoor_static.da3_single_completion import combine_obj, complete_box_depth, infer_floor_cells, select_object
+from experiments.indoor_static.da3_single_completion import (
+    combine_obj, complete_box_depth, infer_floor_cells,
+    infer_occluded_floor_cells, select_object)
 
 
 class SingleCompletionTest(unittest.TestCase):
@@ -46,6 +48,17 @@ class SingleCompletionTest(unittest.TestCase):
             result = (root/"combined.obj").read_text()
             self.assertIn("g object\n",result)
             self.assertIn("f 4 5 6\n",result)
+
+    def test_object_shadow_fills_only_bracketed_floor_before_static_wall(self):
+        observed = {(x,z) for z in range(40,81) for x in (-10,10)}
+        proxy = {"center_world_m":[0,-1,3.8],"dimensions_m":[.8,.7,.7]}
+        filled, detail = infer_occluded_floor_cells(observed,set(),{(0,60)},proxy)
+        self.assertIn((0,50),filled)
+        self.assertNotIn((0,60),filled)
+        self.assertNotIn((0,70),filled)
+        self.assertEqual(detail["stopped_by_static_wall_m"],6.0)
+        one_side, _ = infer_occluded_floor_cells({(-10,z) for z in range(40,81)},set(),set(),proxy)
+        self.assertFalse(one_side)
 
 
 if __name__ == "__main__":

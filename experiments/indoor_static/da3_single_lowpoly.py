@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .da3_single_completion import sha
+from .da3_single_completion import combine_obj, sha
 from ..indoor_objects import object_physics, skeleton_mesh_bridge
 
 SCHEMA = "pwm.da3-single-lowpoly.v1"
@@ -87,6 +87,10 @@ def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
     if len(hull.faces) < 4 or not hull.is_watertight:
         raise ValueError("generated collision hull is invalid")
     hull.export(output / "object_collision_hull.obj")
+    combine_obj(output / "visual_complete_hunyuan.obj", [
+        ("observed_static", reconstruction / "visual.obj"),
+        ("inferred_floor", reconstruction / "inferred_floor.obj"),
+        ("hunyuan_lowpoly_object", output / "object_visual.obj")])
     output_doc = {
         "schema": SCHEMA, "status": "candidate", "source_reconstruction_sha256": sha(reconstruction / "run.json"),
         "source_object_sha256": sha(reconstruction / "object.json"),
@@ -101,6 +105,7 @@ def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
         "geometry": {"visual_faces": len(fitted.faces), "hull_faces": len(hull.faces),
                      "hull_watertight": bool(hull.is_watertight)},
         "collision_policy": "candidate_convex_hull_not_yet_used_in_physics",
+        "scene_visual": "visual_complete_hunyuan.obj",
         "files": {p.name: sha(p) for p in sorted(output.iterdir()) if p.is_file()},
     }
     (output / "lowpoly.json").write_text(json.dumps(output_doc, indent=2, sort_keys=True) + "\n")

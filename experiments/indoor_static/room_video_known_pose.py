@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -124,9 +126,14 @@ def run(sfm_dir: Path, vo_dir: Path, output: Path) -> dict:
     options = pycolmap.IncrementalPipelineOptions(ba_use_gpu=False, num_threads=1,
         ba_refine_focal_length=False, ba_refine_principal_point=False,
         ba_refine_extra_params=False, use_prior_position=False)
-    result = pycolmap.triangulate_points(base, str(source / 'database.db'),
-        str(source / 'images'), str(output / 'model'), clear_points=True,
-        options=options, refine_intrinsics=False)
+    # COLMAP can change a database while loading matches. Never open the
+    # independently hashed SfM input database as a mutable runtime handle.
+    with tempfile.TemporaryDirectory(dir=output) as scratch:
+        match_database = Path(scratch) / 'matches.db'
+        shutil.copy2(source / 'database.db', match_database)
+        result = pycolmap.triangulate_points(base, str(match_database),
+            str(source / 'images'), str(output / 'model'), clear_points=True,
+            options=options, refine_intrinsics=False)
     result.write(str(output / 'model'))
     saved = pycolmap.Reconstruction(str(output / 'model'))
     _pose_check(saved, sfm_record['images'], poses)

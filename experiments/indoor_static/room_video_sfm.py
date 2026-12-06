@@ -20,9 +20,11 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO))
 from experiments.first_person.video import read_source
+from experiments.indoor_static import room_video_floor_vo as floor_vo
 
 SCHEMA = 'pwm.room-video-sfm.v1'
 SCHEMA_OVERLAP = 'pwm.room-video-sfm.v2'
+SCHEMA_VO_PRIOR = 'pwm.room-video-sfm-vo-prior.v1'
 STRIDE = 5
 MAX_STRIDE = 302
 DEFAULT_OVERLAP = 10
@@ -30,6 +32,7 @@ CAMERA = {'model': 'PINHOLE', 'width': 320, 'height': 240,
           'params': [160.0, 160.0, 160.0, 120.0], 'fov_degrees': 90}
 PYCOLMAP_VERSION = '4.2.1'
 MAX_ADJACENT_STEP_TO_P90 = 8.0
+VO_PRIOR_COVARIANCE_M2 = [[4.0, 0.0, 0.0], [0.0, 0.04, 0.0], [0.0, 0.0, 4.0]]
 
 
 def sha256(path: Path) -> str:
@@ -263,7 +266,64 @@ def _matching_diagnostics(database: Path, image_records: list[dict], overlap: in
             'candidate_pair_counts': counts}
 
 
-def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path, overlap: int):
+def _vo_prior_positions(vo_record: dict, frames: list[dict]) -> list[list[float]]:
+    """Use only the authenticated RGB floor-VO chain as metric position prior."""
+    if (vo_record.get('outcome') != 'pose_diagnostic_complete'
+            or vo_record.get('frames') != floor_vo.frame_lineage(frames)):
+        raise ValueError('VO prior frame lineage or outcome mismatch')
+    edges = vo_record.get('edges')
+    if not isinstance(edges, list) or len(edges) != len(frames) - 1:
+        raise ValueError('VO prior edge count mismatch')
+    positions = [[0.0, 0.0, 0.0]]
+    for index, edge in enumerate(edges):
+        if (edge.get('from_index') != index or edge.get('to_index') != index + 1
+                or edge.get('status') != 'fit'):
+            raise ValueError('VO prior edge continuity mismatch')
+        center = np.asarray(edge.get('camera_center_m'), dtype=np.float64)
+        if center.shape != (2,) or not np.isfinite(center).all():
+            raise ValueError('VO prior camera center invalid')
+        positions.append([float(center[0]), 0.0, float(center[1])])
+    return positions
+
+
+def _checked_vo_prior(vo_dir: Path, frames: list[dict]) -> dict:
+    vo_dir = Path(vo_dir).resolve()
+    result = floor_vo.check(vo_dir)
+    if not result.get('passed'):
+        raise ValueError('RGB floor-VO prior independent check failed')
+    record = json.loads((vo_dir / 'artifact.json').read_text())
+    return {'directory': str(vo_dir), 'artifact_sha256': sha256(vo_dir / 'artifact.json'),
+            'manifest_sha256': sha256(vo_dir / 'manifest.json'),
+            'covariance_m2': VO_PRIOR_COVARIANCE_M2,
+            'positions_m': _vo_prior_positions(record, frames)}
+
+
+def _database_prior_positions(database: Path, image_records: list[dict], pycolmap) -> list[list[float]]:
+    with pycolmap.Database.open(str(database)) as db:
+        images = {image.name: image for image in db.read_all_images()}
+        priors = db.read_all_pose_priors()
+    if len(images) != len(image_records) or len(priors) != len(image_records):
+        raise ValueError('SfM VO prior database count mismatch')
+    ordered = []
+    for entry in image_records:
+        image = images.get(entry['file'])
+        if image is None:
+            raise ValueError('SfM VO prior image name mismatch')
+        matched = [prior for prior in priors if prior.corr_data_id == image.data_id]
+        if len(matched) != 1:
+            raise ValueError('SfM VO prior correspondence mismatch')
+        prior = matched[0]
+        if (prior.coordinate_system != pycolmap.PosePriorCoordinateSystem.CARTESIAN
+                or not prior.has_position_cov()
+                or not np.allclose(prior.position_covariance, VO_PRIOR_COVARIANCE_M2,
+                                   atol=1e-12, rtol=0)):
+            raise ValueError('SfM VO prior covariance or coordinate system mismatch')
+        ordered.append([float(value) for value in prior.position])
+    return ordered
+
+
+def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path, overlap: int,
+                prior_positions: list[list[float]] | None = None):
     import pycolmap
     version = getattr(pycolmap, '__version__', None)
     if version != PYCOLMAP_VERSION:
@@ -276,6 +336,25 @@ def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path, overlap: int
         image_names=sorted(p.name for p in images_dir.glob('*.png')),
         camera_mode=pycolmap.CameraMode.SINGLE, reader_options=reader,
         extraction_options=extract, device=pycolmap.Device.cpu)
+    if prior_positions is not None:
+        names = sorted(p.name for p in images_dir.glob('*.png'))
+        if len(names) != len(prior_positions):
+            raise ValueError('VO prior selection length mismatch')
+        with pycolmap.Database.open(str(database)) as db:
+            images = {image.name: image for image in db.read_all_images()}
+            if set(images) != set(names):
+                raise ValueError('VO prior database image inventory mismatch')
+            for name, position in zip(names, prior_positions):
+                prior = pycolmap.PosePrior()
+                prior.corr_data_id = images[name].data_id
+                prior.position = np.asarray(position, dtype=np.float64)
+                prior.position_covariance = np.asarray(VO_PRIOR_COVARIANCE_M2, dtype=np.float64)
+                prior.coordinate_system = pycolmap.PosePriorCoordinateSystem.CARTESIAN
+                db.write_pose_prior(prior)
+        measured = _database_prior_positions(database,
+            [{'file': name} for name in names], pycolmap)
+        if not np.allclose(measured, prior_positions, atol=1e-12, rtol=0):
+            raise ValueError('VO priors differ after database write')
     pairing = pycolmap.SequentialPairingOptions(overlap=overlap)
     matching = pycolmap.FeatureMatchingOptions(use_gpu=False, num_threads=1)
     pycolmap.match_sequential(database_path=str(database), pairing_options=pairing,
@@ -283,20 +362,26 @@ def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path, overlap: int
     options = pycolmap.IncrementalPipelineOptions(ba_use_gpu=False, num_threads=1,
         ba_refine_focal_length=False, ba_refine_principal_point=False,
         ba_refine_extra_params=False)
+    if prior_positions is not None:
+        options.use_prior_position = True
+        options.use_robust_loss_on_prior_position = True
     models = pycolmap.incremental_mapping(database_path=str(database), image_path=str(images_dir),
         output_path=str(sparse_dir), options=options)
     return pycolmap, models
 
 
 def run(observations: Path, output: Path, stride: int = STRIDE,
-        overlap: int = DEFAULT_OVERLAP):
+        overlap: int = DEFAULT_OVERLAP, vo_prior: Path | None = None):
     observations, output = Path(observations).resolve(), Path(output).resolve()
     select_indices(2, stride)
     _validate_overlap(overlap)
+    if vo_prior is not None and stride != 1:
+        raise ValueError('VO position priors require full-route stride 1')
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)
-    record = {'schema': SCHEMA_OVERLAP, 'status': 'running', 'stage': 'source_validation'}
+    schema = SCHEMA_VO_PRIOR if vo_prior is not None else SCHEMA_OVERLAP
+    record = {'schema': schema, 'status': 'running', 'stage': 'source_validation'}
     (output / 'manifest.json').write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
     started = time.perf_counter()
     stage = 'source_validation'
@@ -304,13 +389,19 @@ def run(observations: Path, output: Path, stride: int = STRIDE,
         source, source_manifest, video, images, frames = read_source(observations)
         _validate_source_identity(source, source_manifest, len(frames))
         selected = select_indices(len(frames), stride)
+        prior = _checked_vo_prior(vo_prior, frames) if vo_prior is not None else None
         image_records = _write_images(output / 'images', source_manifest, selected, images, frames)
         _verify_images(output / 'images', image_records, selected, images, frames, source_manifest['camera'])
         stage = 'sfm'
         database = output / 'database.db'
         sparse = output / 'sparse'
-        pycolmap, models = _run_colmap(output / 'images', database, sparse, overlap)
+        pycolmap, models = _run_colmap(output / 'images', database, sparse, overlap,
+                                      prior['positions_m'] if prior is not None else None)
         matching = _matching_diagnostics(database, image_records, overlap)
+        if prior is not None:
+            measured = _database_prior_positions(database, image_records, pycolmap)
+            if not np.allclose(measured, prior['positions_m'], atol=1e-12, rtol=0):
+                raise ValueError('SfM VO prior database position mismatch')
         disconnected = []
         summaries = []
         for model_id, model in sorted(models.items()):
@@ -336,7 +427,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE,
                              for m in summaries if m['camera'] is not None)
         continuity = _pose_continuity_for_models(
             summaries, [record['file'] for record in image_records])
-        record = {'schema': SCHEMA_OVERLAP, 'status': 'complete', 'stage': 'diagnostic',
+        record = {'schema': schema, 'status': 'complete', 'stage': 'diagnostic',
             'outcome': ('abstained_incomplete_or_degenerate' if not complete_model else
                         'pose_diagnostic_complete' if continuity['passes_adjacent_step_gate'] else
                         'abstained_discontinuous_pose'),
@@ -348,6 +439,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE,
             'selection': {'policy': 'chronological_stride_plus_final', 'stride': stride,
                 'indices': selected, 'count': len(selected)},
             'matching': matching,
+            **({'vo_position_prior': prior} if prior is not None else {}),
             'images': image_records,
             'intrinsics': {'model': 'PINHOLE', 'width': 320, 'height': 240,
                 'params': [160.0, 160.0, 160.0, 120.0], 'source': 'manifest_nominal_fov_90'},
@@ -368,7 +460,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE,
 def check(output: Path):
     output = Path(output).resolve()
     record = json.loads((output / 'manifest.json').read_text())
-    if record.get('schema') not in (SCHEMA, SCHEMA_OVERLAP) or record.get('status') != 'complete':
+    if record.get('schema') not in (SCHEMA, SCHEMA_OVERLAP, SCHEMA_VO_PRIOR) or record.get('status') != 'complete':
         raise ValueError('SfM diagnostic output is not complete')
     if _inventory(output) != record.get('outputs_sha256'):
         raise ValueError('output inventory hash mismatch')
@@ -381,7 +473,7 @@ def check(output: Path):
         raise ValueError('source lineage mismatch')
     selected = _validate_selection(record, len(frames))
     _verify_images(output / 'images', record.get('images', []), selected, images, frames, manifest['camera'])
-    if record['schema'] == SCHEMA_OVERLAP:
+    if record['schema'] in (SCHEMA_OVERLAP, SCHEMA_VO_PRIOR):
         declared = record.get('matching', {})
         overlap = _validate_overlap(declared.get('overlap'))
         measured = _matching_diagnostics(output / 'database.db', record['images'], overlap)
@@ -398,6 +490,15 @@ def check(output: Path):
     import pycolmap
     if getattr(pycolmap, '__version__', None) != record.get('runtime', {}).get('pycolmap_version'):
         raise ValueError('pycolmap runtime version mismatch')
+    if record['schema'] == SCHEMA_VO_PRIOR:
+        declared_prior = record.get('vo_position_prior', {})
+        if declared_prior != _checked_vo_prior(Path(declared_prior['directory']), frames):
+            raise ValueError('SfM VO prior provenance or positions mismatch')
+        saved_positions = _database_prior_positions(output / 'database.db', record['images'], pycolmap)
+        if not np.allclose(saved_positions, declared_prior['positions_m'], atol=1e-12, rtol=0):
+            raise ValueError('SfM VO prior database mismatch')
+    elif 'vo_position_prior' in record:
+        raise ValueError('VO priors declared for unprioritized SfM artifact')
     actual_models = []
     for saved in record.get('models', []):
         model_path = _validated_model_directory(output, saved)
@@ -449,9 +550,11 @@ def main():
     rp = sub.add_parser('run'); rp.add_argument('room_video', type=Path); rp.add_argument('output', type=Path)
     rp.add_argument('--stride', type=int, default=STRIDE)
     rp.add_argument('--overlap', type=int, default=DEFAULT_OVERLAP)
+    rp.add_argument('--vo-prior', type=Path)
     cp = sub.add_parser('check'); cp.add_argument('output', type=Path)
     a = p.parse_args()
-    print(json.dumps(run(a.room_video, a.output, stride=a.stride, overlap=a.overlap)
+    print(json.dumps(run(a.room_video, a.output, stride=a.stride, overlap=a.overlap,
+                         vo_prior=a.vo_prior)
                      if a.command == 'run' else check(a.output), sort_keys=True))
 
 

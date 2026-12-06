@@ -217,10 +217,11 @@ python3 -m experiments.indoor_static.da3_single_completion run \
   path/to/completed-scene --sam-weights path/to/local-sam2-weights
 python3 -m experiments.indoor_static.da3_single_completion check \
   path/to/completed-scene
-python3 -m experiments.indoor_static.da3_single_lowpoly run \
+python3 -m experiments.indoor_static.da3_single_lowpoly run-all \
   path/to/completed-scene path/to/checked-da3-observation \
-  path/to/sam2-proposals.npz path/to/object-lowpoly path/to/local-hunyuan-weights \
-  --object-id object_000
+  path/to/sam2-proposals.npz path/to/scene-lowpoly path/to/local-hunyuan-weights
+python3 -m experiments.indoor_static.da3_single_lowpoly check-all \
+  path/to/scene-lowpoly
 ```
 
 `da3_single_chain.py` composes one `pwm.rgb-observation.v1` RGB frame, a

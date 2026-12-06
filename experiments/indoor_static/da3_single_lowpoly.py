@@ -143,6 +143,53 @@ def check(output: Path) -> dict:
     return {"passed": True, "files": len(doc["files"]), "visual_faces": doc["geometry"]["visual_faces"]}
 
 
+def run_all(reconstruction: Path, da3_dir: Path, proposals_path: Path,
+            output: Path, weights: Path, provider=None) -> dict:
+    """Model every discovered object, then assemble one full-scene visual."""
+    output = Path(output).resolve()
+    reconstruction = Path(reconstruction).resolve()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("low-poly scene output directory must be empty")
+    entries = json.loads((reconstruction / "objects.json").read_text())["objects"]
+    output.mkdir(parents=True, exist_ok=True)
+    models = []
+    parts = [("observed_static", reconstruction / "visual.obj"),
+             ("inferred_floor", reconstruction / "inferred_floor.obj")]
+    for entry in entries:
+        object_id = entry["object_id"]
+        result = run(reconstruction, da3_dir, proposals_path,
+                     output / object_id, weights, provider=provider, object_id=object_id)
+        models.append({"object_id":object_id,
+                       "record":f"{object_id}/lowpoly.json",
+                       "visual":f"{object_id}/object_visual.obj",
+                       "collision_hull":f"{object_id}/object_collision_hull.obj",
+                       "visual_faces":result["geometry"]["visual_faces"]})
+        parts.append((object_id, output / object_id / "object_visual.obj"))
+    combine_obj(output / "visual_complete_hunyuan.obj", parts)
+    document = {"schema":"pwm.da3-single-lowpoly-scene.v1", "status":"complete",
+                "source_reconstruction_sha256":sha(reconstruction / "run.json"),
+                "objects":models, "object_count":len(models),
+                "scene_visual":"visual_complete_hunyuan.obj",
+                "scene_visual_sha256":sha(output / "visual_complete_hunyuan.obj")}
+    (output / "lowpoly_scene.json").write_text(json.dumps(document,indent=2,sort_keys=True)+"\n")
+    return document
+
+
+def check_all(output: Path) -> dict:
+    output = Path(output)
+    doc = json.loads((output / "lowpoly_scene.json").read_text())
+    if doc.get("schema") != "pwm.da3-single-lowpoly-scene.v1" or doc.get("status") != "complete":
+        raise ValueError("invalid low-poly scene record")
+    if doc["object_count"] != len(doc["objects"]):
+        raise ValueError("low-poly scene object count differs")
+    if sha(output / doc["scene_visual"]) != doc["scene_visual_sha256"]:
+        raise ValueError("low-poly scene visual hash mismatch")
+    for entry in doc["objects"]:
+        if check(output / entry["object_id"])["visual_faces"] != entry["visual_faces"]:
+            raise ValueError("object face count differs")
+    return {"passed":True,"objects":doc["object_count"]}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -152,10 +199,18 @@ def main() -> None:
     run_parser.add_argument("--object-id")
     check_parser = sub.add_parser("check")
     check_parser.add_argument("output", type=Path)
+    all_parser = sub.add_parser("run-all")
+    for name in ("reconstruction", "da3_dir", "proposals", "output", "weights"):
+        all_parser.add_argument(name, type=Path)
+    check_all_parser = sub.add_parser("check-all")
+    check_all_parser.add_argument("output", type=Path)
     args = parser.parse_args()
     result = (run(args.reconstruction, args.da3_dir, args.proposals, args.output, args.weights,
                   object_id=args.object_id)
-              if args.command == "run" else check(args.output))
+              if args.command == "run" else
+              run_all(args.reconstruction, args.da3_dir, args.proposals, args.output, args.weights)
+              if args.command == "run-all" else
+              check_all(args.output) if args.command == "check-all" else check(args.output))
     print(json.dumps(result, sort_keys=True))
 
 

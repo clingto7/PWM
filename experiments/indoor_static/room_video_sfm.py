@@ -124,6 +124,30 @@ def _jsonable_camera(camera):
             'params': [float(x) for x in camera.params]}
 
 
+def _validate_source_identity(source: Path, manifest: dict, frame_count: int) -> None:
+    camera = manifest.get('camera', {})
+    if (source.name != 'room_video' or manifest.get('route') != 'survey'
+            or frame_count != 302 or camera.get('width') != 320
+            or camera.get('height') != 240 or camera.get('fov_degrees') != 90):
+        raise ValueError('expected 302-frame 320x240 90-degree survey room_video source')
+
+
+def _validated_model_directory(output: Path, model_record: dict) -> Path:
+    model_index = model_record.get('model_index')
+    if not isinstance(model_index, int) or model_index < 0:
+        raise ValueError('invalid saved model index')
+    expected = f'sparse/{model_index:03d}'
+    if model_record.get('directory') != expected:
+        raise ValueError('saved model directory does not match model index')
+    path = output / expected
+    sparse_root = output / 'sparse'
+    if (path.is_symlink() or sparse_root.is_symlink()
+            or not path.resolve().is_relative_to(sparse_root.resolve())
+            or not path.is_dir()):
+        raise ValueError('saved model directory is missing or escapes output')
+    return path
+
+
 def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
     import pycolmap
     version = getattr(pycolmap, '__version__', None)
@@ -160,8 +184,7 @@ def run(observations: Path, output: Path):
     stage = 'source_validation'
     try:
         source, source_manifest, video, images, frames = read_source(observations)
-        if len(frames) != 302 or source_manifest['camera'].get('width') != 320 or source_manifest['camera'].get('height') != 240:
-            raise ValueError('expected verified 302-frame 320x240 room_video source')
+        _validate_source_identity(source, source_manifest, len(frames))
         selected = select_indices(len(frames))
         image_records = _write_images(output / 'images', source_manifest, selected, images, frames)
         _verify_images(output / 'images', image_records, selected, images, frames, source_manifest['camera'])
@@ -177,6 +200,8 @@ def run(observations: Path, output: Path):
             metrics = _model_metrics(model, sorted(p.name for p in (output / 'images').glob('*.png')), output)
             metrics.update({'model_index': int(model_id), 'directory': model_path.relative_to(output).as_posix(),
                             'camera': _jsonable_camera(sorted(model.cameras.values(), key=lambda c: c.camera_id)[0]) if model.cameras else None})
+            if len(model.cameras) != 1:
+                raise ValueError(f'SfM model {model_id} must have exactly one camera')
             if metrics['camera'] is not None and {k: metrics['camera'][k] for k in ('model', 'width', 'height', 'params')} != {
                     'model': 'PINHOLE', 'width': 320, 'height': 240,
                     'params': [160.0, 160.0, 160.0, 120.0]}:
@@ -223,9 +248,10 @@ def check(output: Path):
         raise ValueError('output inventory hash mismatch')
     src = Path(record['source']['directory'])
     source, manifest, video, images, frames = read_source(src)
+    _validate_source_identity(source, manifest, len(frames))
     if (str(source) != record['source']['directory'] or sha256(src / 'manifest.json') != record['source']['manifest_sha256']
         or video.name != record['source']['video_file'] or sha256(video) != record['source']['video_sha256']
-        or frames != record['source']['frames'] or len(frames) != 302):
+        or frames != record['source']['frames']):
         raise ValueError('source lineage mismatch')
     selected = select_indices(len(frames))
     if record.get('selection') != {'policy': 'chronological_stride_plus_final', 'stride': 5,
@@ -242,14 +268,14 @@ def check(output: Path):
         raise ValueError('pycolmap runtime version mismatch')
     actual_models = []
     for saved in record.get('models', []):
-        model_path = output / saved['directory']
+        model_path = _validated_model_directory(output, saved)
         model = pycolmap.Reconstruction(str(model_path))
         metrics = _model_metrics(model, [r['file'] for r in record['images']], output)
         cameras = sorted(model.cameras.values(), key=lambda c: c.camera_id)
         camera = _jsonable_camera(cameras[0]) if cameras else None
         expected_params = {'model': 'PINHOLE', 'width': 320, 'height': 240,
                            'params': [160.0, 160.0, 160.0, 120.0]}
-        if (metrics != {k: saved[k] for k in metrics} or camera != saved.get('camera')
+        if (len(cameras) != 1 or metrics != {k: saved[k] for k in metrics} or camera != saved.get('camera')
                 or camera is None
                 or {k: camera[k] for k in expected_params} != expected_params):
             raise ValueError('saved SfM model metrics or camera mismatch')

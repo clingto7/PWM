@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from experiments.indoor_static.room_video_sfm import select_indices, _verify_images
+from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
+    _validate_source_identity, _validated_model_directory)
 
 
 class SelectionTests(unittest.TestCase):
@@ -43,6 +44,36 @@ class ImageLineageTests(unittest.TestCase):
             (folder / '00000.png').write_bytes(b'tampered')
             with self.assertRaisesRegex(ValueError, 'inventory|hash'):
                 _verify_images(folder, [rec], [0], [raw], [frame], camera)
+
+
+class SourceAndModelPathTests(unittest.TestCase):
+    def test_source_guard_requires_room_video_survey_and_fixed_camera(self):
+        good = {'route': 'survey', 'camera': {'width': 320, 'height': 240, 'fov_degrees': 90}}
+        _validate_source_identity(Path('/inputs/room_video'), good, 302)
+        for root, manifest, count in (
+            (Path('/inputs/other_video'), good, 302),
+            (Path('/inputs/room_video'), {**good, 'route': 'held_out'}, 302),
+            (Path('/inputs/room_video'), {'route': 'survey', 'camera': {
+                'width': 320, 'height': 240, 'fov_degrees': 75}}, 302),
+            (Path('/inputs/room_video'), good, 301),
+        ):
+            with self.subTest(root=root, count=count), self.assertRaisesRegex(ValueError, 'expected'):
+                _validate_source_identity(root, manifest, count)
+
+    def test_model_directory_must_match_index_and_stay_under_sparse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            expected = output / 'sparse' / '002'
+            expected.mkdir(parents=True)
+            self.assertEqual(_validated_model_directory(output, {
+                'model_index': 2, 'directory': 'sparse/002'}), expected)
+            for record in (
+                {'model_index': 2, 'directory': '../../outside'},
+                {'model_index': 2, 'directory': 'sparse/001'},
+                {'model_index': -1, 'directory': 'sparse/-01'},
+            ):
+                with self.subTest(record=record), self.assertRaises(ValueError):
+                    _validated_model_directory(output, record)
 
 
 if __name__ == '__main__':

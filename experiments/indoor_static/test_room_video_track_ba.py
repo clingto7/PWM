@@ -2,7 +2,8 @@ import unittest
 
 import numpy as np
 
-from experiments.indoor_static.room_video_track_ba import Problem, evaluate, optimize, project
+from experiments.indoor_static.room_video_track_ba import (
+    Problem, _relative_steps, evaluate, optimize, project)
 
 
 class TrackBundleAdjustmentTests(unittest.TestCase):
@@ -36,6 +37,14 @@ class TrackBundleAdjustmentTests(unittest.TestCase):
         result = evaluate(cameras, [track], intrinsics)
         self.assertEqual(result['valid_tracks'], 1)
         self.assertLess(result['reprojection_p90_px'], 1e-8)
+
+    def test_relative_step_detects_direction_change_at_equal_speed(self):
+        forward = np.array([[0., 0., 0.], [1., 0., 0.]])
+        sideways = np.array([[0., 0., 0.], [0., 1., 0.]])
+        self.assertAlmostEqual(np.linalg.norm(np.diff(forward[:, :2], axis=0)),
+                               np.linalg.norm(np.diff(sideways[:, :2], axis=0)))
+        self.assertGreater(np.linalg.norm(_relative_steps(forward)
+                                          - _relative_steps(sideways)), 1.)
 
 
 if __name__ == '__main__':

@@ -22,7 +22,9 @@ GATES = {'minimum_heldout_tracks': 100, 'minimum_heldout_cross_boundary_tracks':
          'minimum_cross_boundary_vertical_span_px': 60.,
          'minimum_cross_boundary_image_cells': 4,
          'heldout_reprojection_p90_px': 4.0, 'minimum_cheirality_fraction': .99,
-         'minimum_triangulation_angle_deg': .5, 'maximum_step_to_vo_ratio': 2.0}
+         'minimum_triangulation_angle_deg': .5, 'maximum_step_to_vo_ratio': 2.0,
+         'minimum_vo_step_for_ratio_m': .05, 'maximum_relative_step_change_m': .1,
+         'maximum_relative_yaw_change_rad': .1}
 
 
 @dataclass(frozen=True)
@@ -283,7 +285,11 @@ def reconstruct(known_pose_dir: Path, *, max_nfev: int = 30) -> dict:
     heldout = evaluate(fit['cameras'], holdout, problem.intrinsics)
     initial_steps = np.linalg.norm(np.diff(initial[:, :2], axis=0), axis=1)
     fitted_steps = np.linalg.norm(np.diff(fit['cameras'][:, :2], axis=0), axis=1)
-    step_ratio = float(np.max(fitted_steps / np.maximum(initial_steps, .01)))
+    moving = initial_steps >= GATES['minimum_vo_step_for_ratio_m']
+    step_ratio = float(np.max(fitted_steps[moving] / initial_steps[moving])) if moving.any() else None
+    local_step_delta = _relative_steps(fit['cameras']) - _relative_steps(initial)
+    step_change = float(np.max(np.linalg.norm(local_step_delta[:, :2], axis=1)))
+    yaw_change = float(np.max(np.abs(local_step_delta[:, 2])))
     checks = {'solver': fit['success'],
               'heldout_count': heldout['valid_tracks'] >= GATES['minimum_heldout_tracks'],
               'cross_boundary': all(
@@ -293,11 +299,14 @@ def reconstruct(known_pose_dir: Path, *, max_nfev: int = 30) -> dict:
                   for support in heldout['cross_boundary_support'].values()),
               'heldout_reprojection': heldout['reprojection_p90_px'] <= GATES['heldout_reprojection_p90_px'],
               'train_cheirality': fit['cheirality_fraction'] >= GATES['minimum_cheirality_fraction'],
-              'step_ratio': step_ratio <= GATES['maximum_step_to_vo_ratio']}
+              'step_ratio': step_ratio is not None and step_ratio <= GATES['maximum_step_to_vo_ratio'],
+              'step_change': step_change <= GATES['maximum_relative_step_change_m'],
+              'yaw_change': yaw_change <= GATES['maximum_relative_yaw_change_rad']}
     return {'schema': SCHEMA, 'status': 'pose_diagnostic_complete' if all(checks.values()) else 'abstained',
             'claim': 'source_only_upright_pose_diagnostic_no_scene_claim',
             'source': {'known_pose_manifest_sha256': sfm.sha256(known_pose_dir / 'manifest.json'),
                        'sfm_directory': str(sfm_dir),
+                       'vo_artifact_sha256': manifest['source']['vo_artifact_sha256'],
                        'video_sha256': sfm_record['source']['video_sha256']},
             'parameters': {'max_nfev': max_nfev, 'track_holdout': 'point3D_id modulo 5 == 0',
                            'train_tracks_per_start_10_frame_bin': 100,
@@ -312,8 +321,11 @@ def reconstruct(known_pose_dir: Path, *, max_nfev: int = 30) -> dict:
                          'function_evaluations': fit['function_evaluations'],
                          'initial_cost': fit['initial_cost'], 'final_cost': fit['final_cost']},
             'heldout': heldout, 'maximum_step_to_vo_ratio': step_ratio,
+            'maximum_relative_step_change_m': step_change,
+            'maximum_relative_yaw_change_rad': yaw_change,
             'cameras_xz_yaw': fit['cameras'].tolist(),
-            'limitations': ['held-out tracks are from source RGB and may not span all occlusions',
+            'limitations': ['held-out tracks are excluded from BA fit but share the upstream RGB VO prior',
+                            'held-out tracks may not span all occlusions',
                             'small reprojection error alone does not bound global drift',
                             'no scene may be built from an abstained pose diagnostic']}
 

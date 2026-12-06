@@ -795,7 +795,8 @@ def fake_provider(rgba_path,output,weights):
 def hunyuan_provider(rgba_path,output,weights):
     """Invoke the repository's existing Hunyuan 2.1 shape pipeline locally."""
     if weights is None: raise ValueError('--hunyuan-weights is required')
-    weights=Path(weights)
+    # Hunyuan's loader treats a relative path as a Hub repository identifier.
+    weights=Path(weights).resolve()
     checkpoint=weights/'hunyuan3d-dit-v2-1/model.fp16.ckpt'
     if not checkpoint.is_file(): raise ValueError(f'Hunyuan 2.1 checkpoint missing: {checkpoint}')
     import torch

@@ -18,6 +18,8 @@ VIEW_COUNT = 6
 MAX_SIDE = 1600
 MIN_MATCHES = 12
 MIN_INLIERS = 10
+MIN_INLIER_RATIO = 0.35
+MIN_INLIER_SPAN_FOCAL = 0.15
 MAX_MEDIAN_DEG = 1.5
 MAX_P95_DEG = 3.0
 MAX_CENTER_DRIFT_M = 0.25
@@ -45,7 +47,7 @@ def fit_rotation(source_pixels: np.ndarray, target_pixels: np.ndarray,
         return {'status': 'abstained', 'reason': 'insufficient_matches', 'match_count': count}
     if not (np.isfinite(a).all() and np.isfinite(b).all() and np.isfinite(k).all()):
         return {'status': 'abstained', 'reason': 'non_finite_input', 'match_count': count}
-    if abs(np.linalg.det(k)) < 1e-12 or threshold_deg <= 0:
+    if abs(np.linalg.det(k)) < 1e-12 or k[0, 0] <= 0 or k[1, 1] <= 0 or threshold_deg <= 0:
         return {'status': 'abstained', 'reason': 'invalid_calibration_or_threshold', 'match_count': count}
     inv = np.linalg.inv(k)
     def bearings(p):
@@ -67,8 +69,17 @@ def fit_rotation(source_pixels: np.ndarray, target_pixels: np.ndarray,
         mask = err <= threshold
         if mask.sum() > best.sum(): best = mask
     inliers = np.flatnonzero(best)
-    if len(inliers) < MIN_INLIERS:
+    if len(inliers) < MIN_INLIERS or len(inliers) / count < MIN_INLIER_RATIO:
         return {'status': 'abstained', 'reason': 'insufficient_inliers',
+                'match_count': count, 'inlier_count': int(len(inliers)),
+                'inlier_ratio': float(len(inliers) / count)}
+    inlier_spread = np.linalg.svd(x[inliers] - x[inliers].mean(axis=0), compute_uv=False)
+    if inlier_spread[1] < 1e-5 or inlier_spread[1] / max(inlier_spread[0], 1e-12) < 1e-3:
+        return {'status': 'abstained', 'reason': 'degenerate_inlier_geometry',
+                'match_count': count, 'inlier_count': int(len(inliers))}
+    span_floor = MIN_INLIER_SPAN_FOCAL * np.array([k[0, 0], k[1, 1]])
+    if np.any(np.ptp(a[inliers], axis=0) < span_floor) or np.any(np.ptp(b[inliers], axis=0) < span_floor):
+        return {'status': 'abstained', 'reason': 'localized_inlier_geometry',
                 'match_count': count, 'inlier_count': int(len(inliers))}
     # A pure rotation makes all bearing pairs obey one 3D rotation. Fit only
     # the inliers and score every match to expose parallax/outlier failure.
@@ -120,8 +131,13 @@ def audit_six_views(images: list[np.ndarray], intrinsics: np.ndarray,
         if d1 is None or d2 is None:
             fit = {'status':'abstained','reason':'insufficient_matches','match_count':0}
         else:
-            pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(d1, d2, k=2)
-            good = [m for m,n in pairs if m.distance < .72*n.distance]
+            matcher = cv2.BFMatcher(cv2.NORM_L2)
+            pairs = matcher.knnMatch(d1, d2, k=2)
+            reverse = matcher.knnMatch(d2, d1, k=2)
+            reverse_best = {m.queryIdx: m.trainIdx for pair in reverse if len(pair) == 2
+                            for m, n in [pair] if m.distance < .72 * n.distance}
+            good = [m for pair in pairs if len(pair) == 2 for m, n in [pair]
+                    if m.distance < .72 * n.distance and reverse_best.get(m.trainIdx) == m.queryIdx]
             p1 = np.array([kp1[m.queryIdx].pt for m in good], float) / s1
             p2 = np.array([kp2[m.trainIdx].pt for m in good], float) / s2
             fit = fit_rotation(p1, p2, k)
@@ -130,7 +146,9 @@ def audit_six_views(images: list[np.ndarray], intrinsics: np.ndarray,
     result = {'schema':SCHEMA,'status':'accepted' if all_fit else 'abstained',
         'claim':'rgb_only_pure_rotation_diagnostic_no_trusted_room_claim',
         'input_policy':'six_rgb_views_declared_intrinsics_only', 'view_rgb_sha256':digests,
-        'rotation_acceptance':{'minimum_inliers':MIN_INLIERS,'median_error_deg_max':MAX_MEDIAN_DEG,
+        'rotation_acceptance':{'minimum_inliers':MIN_INLIERS,'minimum_inlier_ratio':MIN_INLIER_RATIO,
+            'minimum_inlier_span_focal':MIN_INLIER_SPAN_FOCAL,
+            'median_error_deg_max':MAX_MEDIAN_DEG,
             'p95_error_deg_max':MAX_P95_DEG,'edges_accepted':sum(x['status']=='accepted' for x in fits),
             'edge_count':VIEW_COUNT},'edges':fits,
         'translation_inference':'none; fixed-position assumption is audited, not estimated'}

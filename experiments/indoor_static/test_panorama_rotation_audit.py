@@ -29,6 +29,23 @@ class PanoramaRotationTests(unittest.TestCase):
         p=np.arange(12,dtype=float).reshape(6,2)
         self.assertEqual(fit_rotation(p,p,k)['reason'],'insufficient_matches')
 
+    def test_sparse_consensus_does_not_certify_repeated_texture(self):
+        rng = np.random.default_rng(12)
+        k = np.array([[160., 0, 160.], [0, 160., 120.], [0, 0, 1.]])
+        good = rng.uniform([50, 40], [260, 200], size=(20, 2))
+        bad_source = rng.uniform([0, 0], [320, 240], size=(60, 2))
+        bad_target = rng.uniform([0, 0], [320, 240], size=(60, 2))
+        result = fit_rotation(np.vstack((good, bad_source)),
+                              np.vstack((good, bad_target)), k)
+        self.assertEqual(result['status'], 'abstained', result)
+
+    def test_localized_matches_do_not_certify_rotation(self):
+        rng = np.random.default_rng(16)
+        k = np.array([[160., 0, 160.], [0, 160., 120.], [0, 0, 1.]])
+        points = rng.uniform([145, 105], [155, 115], size=(24, 2))
+        result = fit_rotation(points, points, k)
+        self.assertEqual(result['reason'], 'localized_inlier_geometry', result)
+
     def test_six_view_bound_and_da3_independent_lineage(self):
         with self.assertRaisesRegex(ValueError,'exactly six'):
             audit_six_views([np.zeros((16,16,3),np.uint8)]*5,np.eye(3))

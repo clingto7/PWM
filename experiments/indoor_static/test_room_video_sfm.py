@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
-    _validate_source_identity, _validated_model_directory)
+    _validate_source_identity, _validated_model_directory, _write_model)
 
 
 class SelectionTests(unittest.TestCase):
@@ -74,6 +74,22 @@ class SourceAndModelPathTests(unittest.TestCase):
             ):
                 with self.subTest(record=record), self.assertRaises(ValueError):
                     _validated_model_directory(output, record)
+
+    def test_write_model_creates_required_directory_first(self):
+        class FakeModel:
+            called = False
+            def write(self, path):
+                target = Path(path)
+                if not target.is_dir():
+                    raise AssertionError('output directory does not exist')
+                self.called = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'sparse' / '000'
+            model = FakeModel()
+            _write_model(model, target)
+            self.assertTrue(target.is_dir())
+            self.assertTrue(model.called)
 
 
 if __name__ == '__main__':

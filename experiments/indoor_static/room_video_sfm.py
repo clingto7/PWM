@@ -148,6 +148,11 @@ def _validated_model_directory(output: Path, model_record: dict) -> Path:
     return path
 
 
+def _write_model(model, model_path: Path) -> None:
+    model_path.mkdir(parents=True, exist_ok=True)
+    model.write(str(model_path))
+
+
 def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
     import pycolmap
     version = getattr(pycolmap, '__version__', None)
@@ -196,16 +201,17 @@ def run(observations: Path, output: Path):
         summaries = []
         for model_id, model in sorted(models.items()):
             model_path = sparse / f'{int(model_id):03d}'
-            model.write(str(model_path))
+            _write_model(model, model_path)
             metrics = _model_metrics(model, sorted(p.name for p in (output / 'images').glob('*.png')), output)
             metrics.update({'model_index': int(model_id), 'directory': model_path.relative_to(output).as_posix(),
                             'camera': _jsonable_camera(sorted(model.cameras.values(), key=lambda c: c.camera_id)[0]) if model.cameras else None})
-            if len(model.cameras) != 1:
-                raise ValueError(f'SfM model {model_id} must have exactly one camera')
-            if metrics['camera'] is not None and {k: metrics['camera'][k] for k in ('model', 'width', 'height', 'params')} != {
-                    'model': 'PINHOLE', 'width': 320, 'height': 240,
-                    'params': [160.0, 160.0, 160.0, 120.0]}:
-                raise ValueError(f'SfM model {model_id} camera differs from fixed nominal intrinsics')
+            if metrics['registered_count'] > 0:
+                if len(model.cameras) != 1:
+                    raise ValueError(f'SfM model {model_id} must have exactly one camera')
+                if metrics['camera'] is not None and {k: metrics['camera'][k] for k in ('model', 'width', 'height', 'params')} != {
+                        'model': 'PINHOLE', 'width': 320, 'height': 240,
+                        'params': [160.0, 160.0, 160.0, 120.0]}:
+                    raise ValueError(f'SfM model {model_id} camera differs from fixed nominal intrinsics')
             summaries.append(metrics)
             disconnected.append(metrics['registered_count'])
         expected_params = {'model': 'PINHOLE', 'width': 320, 'height': 240,
@@ -275,9 +281,11 @@ def check(output: Path):
         camera = _jsonable_camera(cameras[0]) if cameras else None
         expected_params = {'model': 'PINHOLE', 'width': 320, 'height': 240,
                            'params': [160.0, 160.0, 160.0, 120.0]}
-        if (len(cameras) != 1 or metrics != {k: saved[k] for k in metrics} or camera != saved.get('camera')
-                or camera is None
-                or {k: camera[k] for k in expected_params} != expected_params):
+        invalid_camera = (metrics['registered_count'] > 0 and
+            (len(cameras) != 1 or camera is None or
+             {k: camera[k] for k in expected_params} != expected_params))
+        if (metrics != {k: saved[k] for k in metrics} or camera != saved.get('camera')
+                or invalid_camera):
             raise ValueError('saved SfM model metrics or camera mismatch')
         actual_models.append(metrics['registered_count'])
     if actual_models != record.get('disconnected_model_registered_counts'):

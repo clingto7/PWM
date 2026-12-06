@@ -1,8 +1,10 @@
 import unittest
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
-from experiments.indoor_static.da3_single_completion import complete_box_depth, infer_floor_cells, select_object
+from experiments.indoor_static.da3_single_completion import combine_obj, complete_box_depth, infer_floor_cells, select_object
 
 
 class SingleCompletionTest(unittest.TestCase):
@@ -34,6 +36,16 @@ class SingleCompletionTest(unittest.TestCase):
         self.assertAlmostEqual(completed["center_world_m"][2]-.7/2,3.6-.3/2)
         self.assertEqual(completed["footprint_floor_coverage"],1)
         self.assertEqual(completed["shape_completion"]["certainty"],"prior_not_observed")
+
+    def test_combined_mesh_keeps_separate_object_faces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("floor", "object"):
+                (root/f"{name}.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            combine_obj(root/"combined.obj",[("floor",root/"floor.obj"),("object",root/"object.obj")])
+            result = (root/"combined.obj").read_text()
+            self.assertIn("g object\n",result)
+            self.assertIn("f 4 5 6\n",result)
 
 
 if __name__ == "__main__":

@@ -197,6 +197,9 @@ extends a measured floor plane toward the source camera inside a bounded fan,
 and emits separate observed/inferred floor cells plus an independent box proxy.
 The hidden box depth uses a labeled width/height prior; image-edge truncation
 and inferred support remain explicit uncertainty, not observed geometry.
+`visual_complete.obj` groups observed static voxels, inferred floor, and the
+separate object into one mesh for inspection; `scene.json` and `object.json`
+retain their distinct collision roles and provenance.
 This reconstruction stage does not claim a checked physics replay or V2V run.
 
 ```sh

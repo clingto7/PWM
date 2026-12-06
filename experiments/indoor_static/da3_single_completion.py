@@ -196,6 +196,31 @@ def complete_box_depth(proxy: dict, floor_cells: set[tuple[int,int]],
     return result
 
 
+def combine_obj(output: Path, parts: list[tuple[str, Path]]) -> None:
+    """Write one inspectable mesh with independent named component groups."""
+    offset = 0
+    with output.open("w") as stream:
+        stream.write("# observed static, inferred floor, and separate object\n")
+        for label, path in parts:
+            vertices, faces = [], []
+            for line in path.read_text().splitlines():
+                if line.startswith("v "):
+                    vertices.append(line)
+                elif line.startswith("f "):
+                    face = [int(value) for value in line.split()[1:]]
+                    if not face or min(face) < 1:
+                        raise ValueError("OBJ face has invalid vertex index")
+                    faces.append(face)
+            if any(max(face) > len(vertices) for face in faces):
+                raise ValueError("OBJ face refers to a missing vertex")
+            stream.write(f"g {label}\n")
+            for vertex in vertices:
+                stream.write(vertex + "\n")
+            for face in faces:
+                stream.write("f " + " ".join(str(index+offset) for index in face) + "\n")
+            offset += len(vertices)
+
+
 def _outputs(root: Path) -> dict[str,str]:
     return {p.relative_to(root).as_posix():sha(p) for p in sorted(root.rglob("*"))
             if p.is_file() and p.name != "run.json"}
@@ -247,6 +272,7 @@ def run(da3_dir: Path, proposals_path: Path, output: Path, sam_weights: Path | N
     scene["limitations"].append("inferred floor is a bounded planar prior, not direct visual evidence")
     scene["mesh"]["inferred_floor"] = "inferred_floor.obj"
     scene["mesh"]["separate_object"] = "object.obj"
+    scene["mesh"]["combined_visual"] = "visual_complete.obj"
     static = scene["static_geometry"]
     static_voxels = {tuple(row) for row in static["voxels_xzh"]}
     raw_proxy = da3_mask_proxy._proxy(aligned, prediction.depth[0], prediction.intrinsics[0],
@@ -278,6 +304,9 @@ def run(da3_dir: Path, proposals_path: Path, output: Path, sam_weights: Path | N
     # from both the inferred support and the independent box visual.
     (output/"visual.obj").write_bytes((measured/"visual.obj").read_bytes())
     (output/"collision.obj").write_bytes((measured/"collision.obj").read_bytes())
+    combine_obj(output/"visual_complete.obj",[("observed_static",output/"visual.obj"),
+                                              ("inferred_floor",output/"inferred_floor.obj"),
+                                              ("separate_object",output/"object.obj")])
     weights_hash = sha(sam_weights/"model.safetensors") if sam_weights else None
     result = {"schema":SCHEMA,"status":"complete",
               "inputs":{"da3_dir":str(da3_dir),"da3_run_sha256":sha(da3_dir/"run.json"),

@@ -19,7 +19,7 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 _validate_overlap(value)
 
-    def test_saved_matching_pairs_must_fit_declared_overlap(self):
+    def test_saved_matching_pairs_must_fit_logarithmic_overlap(self):
         with tempfile.TemporaryDirectory() as tmp:
             database = Path(tmp) / 'database.db'
             with sqlite3.connect(database) as db:
@@ -27,15 +27,19 @@ class SelectionTests(unittest.TestCase):
                 db.execute('CREATE TABLE matches (pair_id INTEGER)')
                 db.execute('CREATE TABLE two_view_geometries (pair_id INTEGER)')
                 db.executemany('INSERT INTO images VALUES (?, ?)',
-                               [(i + 1, f'{i:05d}.png') for i in range(4)])
+                               [(i + 1, f'{i:05d}.png') for i in range(9)])
                 db.execute('INSERT INTO matches VALUES (?)', (1 * 2147483647 + 3,))
                 db.execute('INSERT INTO two_view_geometries VALUES (?)',
-                           (2 * 2147483647 + 4,))
-            images = [{'file': f'{i:05d}.png'} for i in range(4)]
-            self.assertEqual(_matching_diagnostics(database, images, 2)['candidate_pair_counts'],
-                             {'matches': 1, 'two_view_geometries': 1})
+                           (1 * 2147483647 + 9,))
+            images = [{'file': f'{i:05d}.png'} for i in range(9)]
+            self.assertEqual(_matching_diagnostics(database, images, 4),
+                             {'policy': 'logarithmic_sequential', 'overlap': 4,
+                              'offsets': [1, 2, 4, 8],
+                              'candidate_pair_counts': {'matches': 1, 'two_view_geometries': 1}})
             with self.assertRaisesRegex(ValueError, 'overlap'):
                 _matching_diagnostics(database, images, 1)
+            with self.assertRaisesRegex(ValueError, 'overlap'):
+                _matching_diagnostics(database, images, 2)
 
     def test_stride_five_plus_final_is_exactly_62_for_302(self):
         indices = select_indices(302)

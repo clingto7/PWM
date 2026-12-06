@@ -237,9 +237,14 @@ def _validate_overlap(overlap: int) -> int:
 
 
 def _matching_diagnostics(database: Path, image_records: list[dict], overlap: int) -> dict:
-    """Verify COLMAP's saved candidate pairs respect the declared temporal span."""
+    """Verify COLMAP's logarithmic sequential pairs respect the declared policy.
+
+    pycolmap's ``overlap`` is a count of powers-of-two offsets, not a maximum
+    frame distance: overlap=5 proposes offsets 1, 2, 4, 8, and 16.
+    """
     order = {record['file']: index for index, record in enumerate(image_records)}
     counts = {}
+    offsets = {1 << exponent for exponent in range(overlap)}
     with sqlite3.connect(database) as db:
         image_ids = {row[0]: order[row[1]] for row in db.execute('SELECT image_id, name FROM images')}
         if len(image_ids) != len(order):
@@ -248,11 +253,14 @@ def _matching_diagnostics(database: Path, image_records: list[dict], overlap: in
             pairs = [row[0] for row in db.execute(f'SELECT pair_id FROM {table}')]
             for pair in pairs:
                 first, second = divmod(pair, 2147483647)
-                if (first not in image_ids or second not in image_ids or
-                        not 0 < abs(image_ids[first] - image_ids[second]) <= overlap):
+                span = (abs(image_ids[first] - image_ids[second])
+                        if first in image_ids and second in image_ids else 0)
+                if span not in offsets:
                     raise ValueError(f'SfM {table} pair exceeds declared sequential overlap')
             counts[table] = len(pairs)
-    return {'policy': 'sequential', 'overlap': overlap, 'candidate_pair_counts': counts}
+    return {'policy': 'logarithmic_sequential', 'overlap': overlap,
+            'offsets': [1 << exponent for exponent in range(overlap)],
+            'candidate_pair_counts': counts}
 
 
 def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path, overlap: int):
@@ -376,7 +384,11 @@ def check(output: Path):
     if record['schema'] == SCHEMA_OVERLAP:
         declared = record.get('matching', {})
         overlap = _validate_overlap(declared.get('overlap'))
-        if declared != _matching_diagnostics(output / 'database.db', record['images'], overlap):
+        measured = _matching_diagnostics(output / 'database.db', record['images'], overlap)
+        if declared.get('policy') == 'sequential' and overlap <= 2:
+            measured = {'policy': 'sequential', 'overlap': overlap,
+                        'candidate_pair_counts': measured['candidate_pair_counts']}
+        if declared != measured:
             raise ValueError('SfM matching metadata differs from saved database')
     if record.get('intrinsics') != {'model': 'PINHOLE', 'width': 320, 'height': 240,
             'params': [160.0, 160.0, 160.0, 120.0], 'source': 'manifest_nominal_fov_90'}:

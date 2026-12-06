@@ -141,7 +141,7 @@ def capture(root):
                      [0], digest(map_data))
         # A separate, reproducible close view. The action count is fixed in
         # advance and does not depend on engine object or geometry queries.
-        near_actions = [vzd.Button.MOVE_FORWARD] * 37
+        near_actions = [vzd.Button.MOVE_FORWARD] * 38
         near_frames, near_trace = script_capture(game, near_actions)
         save_package(root.resolve(), 'single_near', near_frames, near_trace,
                      near_actions, [len(near_actions)], digest(map_data))
@@ -195,10 +195,10 @@ def check(root):
         assert near_manifest['mode'] == 'single-image'
         assert near_manifest['camera']['pose'] == 'unknown'
         assert near_manifest['route'] == 'near_barrel_approach'
-        assert near_manifest['frames'][0]['tic'] == 38
+        assert near_manifest['frames'][0]['tic'] == 39
         near = source['single_near'][-1]
         distance = math.hypot(near['camera_x'] - PROP[0], near['camera_y'] - PROP[1])
-        assert distance < 96
+        assert distance < 72
     multi = json.loads((root / 'observations/multi/manifest.json').read_text())
     poses = source['panorama']
     selected = [poses[frame['tic'] - poses[0]['tic']] for frame in multi['frames']]

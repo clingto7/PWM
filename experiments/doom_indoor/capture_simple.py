@@ -102,10 +102,11 @@ def save_package(root, name, frames, trace, actions, indices, scene_hash):
     is_video = name == 'video'
     write_json(folder / 'manifest.json', {
         'schema': 'pwm.rgb-observation.v1', 'scene_version': scene_hash,
-        'route': 'slow_survey' if is_video else 'corner_turn', 'seed': SEED,
+        'route': 'slow_survey' if is_video else 'near_barrel_approach' if name == 'single_near' else 'corner_turn',
+        'seed': SEED,
         'camera': {'width': 320, 'height': 240, 'format': 'RGB24',
                    'fov_degrees': 90, 'pose': 'unknown'},
-        'mode': 'sparse-multiview' if name == 'multi' else 'single-image' if name == 'single' else 'video',
+        'mode': 'sparse-multiview' if name == 'multi' else 'single-image' if name in ('single', 'single_near') else 'video',
         'actions': [{'button': b.name if b is not None else 'NO_OP', 'tics': 1}
                     for b in actions[:max(indices)]],
         'frames': records,
@@ -138,6 +139,12 @@ def capture(root):
         single_frames, single_trace = script_capture(game, [])
         save_package(root.resolve(), 'single', single_frames, single_trace, [],
                      [0], digest(map_data))
+        # A separate, reproducible close view. The action count is fixed in
+        # advance and does not depend on engine object or geometry queries.
+        near_actions = [vzd.Button.MOVE_FORWARD] * 37
+        near_frames, near_trace = script_capture(game, near_actions)
+        save_package(root.resolve(), 'single_near', near_frames, near_trace,
+                     near_actions, [len(near_actions)], digest(map_data))
         preposition = [vzd.Button.MOVE_FORWARD] * 20 + [None] * 70
         panorama_actions = preposition + [vzd.Button.TURN_RIGHT] * 87
         panorama_frames, panorama_trace = script_capture(game, panorama_actions)
@@ -160,6 +167,7 @@ def capture(root):
             'scene_sha256': digest(map_data), 'seed': SEED,
             'room': {'size': SIZE, 'start': START, 'prop': PROP},
             'single_corner': single_trace, 'panorama': panorama_trace,
+            'single_near': near_trace,
             'slow_survey': video_trace,
             'engine': 'ViZDoom', 'version': vzd.__version__,
         })
@@ -171,14 +179,26 @@ def capture(root):
 def check(root):
     root = Path(root)
     source = json.loads((root / 'diagnostics' / 'engine.json').read_text())
-    for name in ('single', 'multi', 'video'):
+    has_near = (root / 'observations/single_near').is_dir()
+    names = ('single', 'multi', 'video') + (('single_near',) if has_near else ())
+    for name in names:
         folder = root / 'observations' / name
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['scene_version'] == source['scene_sha256']
-        assert len(manifest['frames']) == {'single': 1, 'multi': 6, 'video': 97}[name]
+        assert len(manifest['frames']) == {'single': 1, 'single_near': 1, 'multi': 6, 'video': 97}[name]
         for frame in manifest['frames']:
             assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
         assert not ({'depth', 'map', 'engine_state', 'position', 'objects'} & manifest.keys())
+    distance = None
+    if has_near:
+        near_manifest = json.loads((root / 'observations/single_near/manifest.json').read_text())
+        assert near_manifest['mode'] == 'single-image'
+        assert near_manifest['camera']['pose'] == 'unknown'
+        assert near_manifest['route'] == 'near_barrel_approach'
+        assert near_manifest['frames'][0]['tic'] == 38
+        near = source['single_near'][-1]
+        distance = math.hypot(near['camera_x'] - PROP[0], near['camera_y'] - PROP[1])
+        assert distance < 96
     multi = json.loads((root / 'observations/multi/manifest.json').read_text())
     poses = source['panorama']
     selected = [poses[frame['tic'] - poses[0]['tic']] for frame in multi['frames']]
@@ -207,7 +227,8 @@ def check(root):
                             str(root / 'observations/video/rgb.mkv')],
                            capture_output=True, text=True, check=True)
     assert int(probe.stdout.strip()) == len(route)
-    print('simple-room capture check OK')
+    print('simple-room capture check OK' if distance is None else
+          f'simple-room capture check OK; single_near barrel distance diagnostic: {distance:.3f}')
 
 
 def play(root):

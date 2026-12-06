@@ -138,8 +138,8 @@ def audit_six_views(images: list[np.ndarray], intrinsics: np.ndarray,
                             for m, n in [pair] if m.distance < .72 * n.distance}
             good = [m for pair in pairs if len(pair) == 2 for m, n in [pair]
                     if m.distance < .72 * n.distance and reverse_best.get(m.trainIdx) == m.queryIdx]
-            p1 = np.array([kp1[m.queryIdx].pt for m in good], float) / s1
-            p2 = np.array([kp2[m.trainIdx].pt for m in good], float) / s2
+            p1 = np.array([kp1[m.queryIdx].pt for m in good], float).reshape(-1, 2) / s1
+            p2 = np.array([kp2[m.trainIdx].pt for m in good], float).reshape(-1, 2) / s2
             fit = fit_rotation(p1, p2, k)
         fits.append({'source_view':i,'target_view':j,**fit})
     all_fit = all(x['status']=='accepted' for x in fits)

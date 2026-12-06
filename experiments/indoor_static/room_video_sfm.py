@@ -11,6 +11,7 @@ import math
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -299,9 +300,14 @@ def _checked_vo_prior(vo_dir: Path, frames: list[dict]) -> dict:
 
 
 def _database_prior_positions(database: Path, image_records: list[dict], pycolmap) -> list[list[float]]:
-    with pycolmap.Database.open(str(database)) as db:
-        images = {image.name: image for image in db.read_all_images()}
-        priors = db.read_all_pose_priors()
+    # Database.open may perform a schema write even when only reading. Open a
+    # disposable copy so a later independent check cannot mutate hashed output.
+    with tempfile.TemporaryDirectory(dir=Path(database).parent) as scratch:
+        probe = Path(scratch) / 'database.db'
+        shutil.copy2(database, probe)
+        with pycolmap.Database.open(str(probe)) as db:
+            images = {image.name: image for image in db.read_all_images()}
+            priors = db.read_all_pose_priors()
     if len(images) != len(image_records) or len(priors) != len(image_records):
         raise ValueError('SfM VO prior database count mismatch')
     ordered = []

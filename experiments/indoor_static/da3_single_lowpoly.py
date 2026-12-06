@@ -57,6 +57,9 @@ def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
     rgba_path = output / "visual_input.png"
     rgba.save(rgba_path)
     raw_path = output / "hunyuan_raw.glb"
+    if provider is None:
+        import torch
+        torch.manual_seed(42)
     model_record = (provider or object_physics.hunyuan_provider)(rgba_path, raw_path, weights)
     object_physics.validate_visual_glb(raw_path)
     low_path = output / "hunyuan_lowpoly.glb"
@@ -96,7 +99,8 @@ def run(reconstruction: Path, da3_dir: Path, proposals_path: Path,
         "source_object_sha256": sha(reconstruction / "object.json"),
         "source_rgb_sha256": sha(rgb_path), "selected_sam_index": selected_index,
         "selected_mask_pixels_sha256": obj["inference"]["sam_mask_sha256"],
-        "crop": crop, "model": model_record, "decimation": decimation,
+        "crop": crop, "model": model_record, "model_seed": 42 if provider is None else None,
+        "decimation": decimation,
         "fit": {"method": "axis_aligned_extent_and_floor_contact_from_DA3_proxy",
                 "model_bounds": source_bounds.tolist(), "scale_xyz": scale_xyz.tolist(),
                 "world_center_m": target_center.tolist(), "world_dimensions_m": target_size.tolist(),

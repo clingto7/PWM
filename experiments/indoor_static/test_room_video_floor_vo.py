@@ -30,6 +30,12 @@ class FloorVOTest(unittest.TestCase):
         good = vo.assess_pair(affine, np.ones((40, 1)), x, y, 50)
         self.assertEqual(good['status'], 'fit')
         self.assertAlmostEqual(good['step_translation_m'], math.hypot(.1, -.02))
+        scaled = np.array([[1.1, 0, .1], [0, 1.1, -.02]])
+        scaled_fit = vo.assess_pair(scaled, np.ones(40), x,
+                                    x @ scaled[:, :2].T + scaled[:, 2], 50)
+        self.assertEqual(scaled_fit['status'], 'fit')
+        self.assertLess(scaled_fit['median_inlier_residual_m'], 1e-10)
+        self.assertGreater(scaled_fit['median_inlier_rigid_residual_m'], .01)
         bad = vo.assess_pair(affine, np.r_[np.ones(10), np.zeros(30)], x, y, 50)
         self.assertEqual(bad['reason'], 'insufficient_inliers')
         line = np.column_stack((np.linspace(0, 1, 40), np.zeros(40)))

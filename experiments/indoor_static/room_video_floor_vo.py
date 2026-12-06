@@ -98,9 +98,14 @@ def assess_pair(affine: np.ndarray | None, inlier_mask: np.ndarray | None,
         return result
     step = np.eye(3)
     step[:2, :2], step[:2, 2] = rotation, affine[:, 2]
-    residual = np.linalg.norm(x @ rotation.T + affine[:, 2] - y, axis=1)
+    # RANSAC estimates a similarity so its residual tests correspondence
+    # consistency. The rigid pose used for chaining can disagree when the
+    # fitted scale differs from one; record that separately as uncertainty.
+    residual = np.linalg.norm(x @ affine[:, :2].T + affine[:, 2] - y, axis=1)
+    rigid_residual = np.linalg.norm(x @ rotation.T + affine[:, 2] - y, axis=1)
     result.update({'scale_estimate': scale,
                    'median_inlier_residual_m': float(np.median(residual[inliers])),
+                   'median_inlier_rigid_residual_m': float(np.median(rigid_residual[inliers])),
                    'step_translation_m': float(np.linalg.norm(affine[:, 2])),
                    'step_yaw_deg': float(math.degrees(math.atan2(rotation[1, 0], rotation[0, 0]))),
                    'step_world_to_camera': step.tolist()})

@@ -100,8 +100,11 @@ its output remains a pose diagnostic, not a fused room claim.
 `capture.py capture-loop-dev-v6 OUTPUT_DIR` separately adds
 `observations/loop_dev_v6` (519 frames). A two-tic side step before the return
 leg moves it farther from the fixed column while retaining three doorway
-crossings. The original packages and `loop_dev` remain byte-identical; this
+crossings. The original RGB frame files and manifests remain byte-identical; this
 route is development input and does not replace `room_video` or held-out data.
+`capture.py capture-loop-dev-v7 OUTPUT_DIR` preserves V6 and ends the final
+leg earlier, before its lower-image floor evidence disappears. It retains
+three doorway crossings and is likewise development input only.
 
 ## Development object survey
 

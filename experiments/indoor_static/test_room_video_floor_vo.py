@@ -13,7 +13,8 @@ from experiments.indoor_static import room_video_floor_vo as vo
 
 class FloorVOTest(unittest.TestCase):
     def test_loop_development_source_is_explicit_and_length_checked(self):
-        for name, count in (('loop_dev', 517), ('loop_dev_v6', 519)):
+        for name, count in (('loop_dev', 517), ('loop_dev_v6', 519),
+                            ('loop_dev_v7', 489)):
             with self.subTest(name=name):
                 root = Path('/tmp') / name
                 manifest = {'route': name, 'camera': {

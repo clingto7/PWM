@@ -31,17 +31,18 @@ def rgb_bytes(folder, frame):
 class CaptureContractTest(unittest.TestCase):
     def test_optional_loop_revisits_doorway_and_preserves_held_out(self):
         with tempfile.TemporaryDirectory() as root:
-            baseline, looped, shifted = (Path(root) / name for name in
-                                          ('baseline', 'looped', 'shifted'))
+            baseline, looped, shifted, shortened = (Path(root) / name for name in
+                                                     ('baseline', 'looped', 'shifted', 'shortened'))
             for mode, output in [('capture', baseline), ('capture-loop-dev', looped),
-                                 ('capture-loop-dev-v6', shifted)]:
+                                 ('capture-loop-dev-v6', shifted),
+                                 ('capture-loop-dev-v7', shortened)]:
                 subprocess.run([sys.executable, str(SCRIPT), mode, str(output)], check=True)
                 subprocess.run([sys.executable, str(SCRIPT), 'check', str(output)], check=True)
             for name in ('single', 'multi', 'video', 'room_video', 'held_out',
                          'object_multi', 'object_video'):
                 left = baseline / 'observations' / name
                 manifest = json.loads((left / 'manifest.json').read_text())
-                for other in (looped, shifted):
+                for other in (looped, shifted, shortened):
                     right = other / 'observations' / name
                     self.assertEqual((left / 'manifest.json').read_bytes(),
                                      (right / 'manifest.json').read_bytes())
@@ -72,6 +73,22 @@ class CaptureContractTest(unittest.TestCase):
             shifted_crossings = sum((a['camera_x'] - 384) * (b['camera_x'] - 384) < 0
                                     for a, b in zip(shifted_route, shifted_route[1:]))
             self.assertEqual(shifted_crossings, 3)
+            shortened_package = shortened / 'observations' / 'loop_dev_v7'
+            shortened_manifest = json.loads((shortened_package / 'manifest.json').read_text())
+            self.assertEqual(shortened_manifest['route'], 'loop_dev_v7')
+            self.assertEqual(shortened_manifest['video']['frame_count'], 489)
+            self.assertEqual(len(shortened_manifest['frames']), 489)
+            shortened_route = json.loads((shortened / 'diagnostics' / 'engine.json').read_text())['routes']['loop_dev_v7']
+            shortened_crossings = sum((a['camera_x'] - 384) * (b['camera_x'] - 384) < 0
+                                      for a, b in zip(shortened_route, shortened_route[1:]))
+            self.assertEqual(shortened_crossings, 3)
+            shortened_revisits = sum(
+                math.hypot(shortened_route[i]['camera_x'] - shortened_route[j]['camera_x'],
+                           shortened_route[i]['camera_y'] - shortened_route[j]['camera_y']) < 25
+                and abs((shortened_route[i]['camera_angle'] - shortened_route[j]['camera_angle']
+                         + 180) % 360 - 180) < 5
+                for i in range(94, 197, 5) for j in range(408, len(shortened_route), 5))
+            self.assertGreaterEqual(shortened_revisits, 15)
 
     def test_capture_rejects_nonempty_output_without_changing_it(self):
         with tempfile.TemporaryDirectory() as root:

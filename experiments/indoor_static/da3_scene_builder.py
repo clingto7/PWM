@@ -138,16 +138,17 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
     if len(floor_cells) < 4:
         raise ValueError("observed floor covers too few cells")
 
-    # A coarse collision voxel must have repeated measured samples. This
-    # suppresses isolated depth speckle while keeping all occupied voxels
-    # anchored to observed points.
+    # A coarse collision voxel must have repeated measured samples. The
+    # first height bin is within one cell of the floor and cannot be resolved
+    # as a blocking obstacle under this grid's vertical precision.
     voxel_h = cell_m
+    obstacle_floor_clearance_m = max(FLOOR_TOLERANCE_M, voxel_h)
     height_bin = np.floor(np.maximum(signed_height, 0.0) / voxel_h).astype(np.int64)
     counts: dict[tuple[int, int, int], int] = {}
     for x, z, h, distance, is_excluded in zip(gx, gz, height_bin, signed_height, excluded):
         if is_excluded:
             continue
-        if FLOOR_TOLERANCE_M < distance <= MAX_OBSTACLE_HEIGHT_M:
+        if obstacle_floor_clearance_m <= distance <= MAX_OBSTACLE_HEIGHT_M:
             key = (int(x), int(z), int(h))
             counts[key] = counts.get(key, 0) + 1
     obstacle_cells = sorted(key for key, count in counts.items() if count >= MIN_OBSTACLE_SAMPLES)
@@ -209,6 +210,7 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
                   "cells_xz": [list(cell) for cell in floor_cells]},
         "static_geometry": {"observed_occupancy_voxel_count": len(obstacle_cells),
                             "minimum_samples_per_voxel": MIN_OBSTACLE_SAMPLES,
+                            "minimum_obstacle_height_m": obstacle_floor_clearance_m,
                             "voxel_size_m": cell_m,
                             "voxels_xzh": [list(cell) for cell in obstacle_cells]},
         "mesh": {"visual": "visual.obj", "collision": "collision.obj",
@@ -216,6 +218,7 @@ def build(prediction_npz: str | Path, output_dir: str | Path, *, cell_m: float =
                  "collision_face_count": len(collision_faces)},
         "limitations": ["unobserved space is unknown and not traversable",
                         "no unseen walls, doors, columns, or ceiling are inferred",
+                        "obstacles below one voxel height are indistinguishable from floor depth noise",
                         "voxel surfaces are a conservative discretization of observed depth"],
     }
     if exclusion_provenance is not None:

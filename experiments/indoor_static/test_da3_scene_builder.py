@@ -86,6 +86,23 @@ class DA3SceneBuilderTest(unittest.TestCase):
         finally:
             context.close()
 
+    def test_floor_depth_residual_does_not_create_knee_high_collision(self):
+        context = _prediction()
+        path, temp = next(context)
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                depth = data["depth"].copy()
+                intrinsics = data["intrinsics"].copy()
+                extrinsics = data["extrinsics"].copy()
+            depth[0, 48:58, 25:45] *= 0.96  # roughly 6 cm above the floor
+            np.savez(path, depth=depth, intrinsics=intrinsics, extrinsics=extrinsics)
+            scene = build(path, Path(temp) / "noisy_floor")
+            self.assertGreater(scene["static_geometry"]["observed_occupancy_voxel_count"], 0)
+            self.assertTrue(all(h >= 1 for _, _, h in scene["static_geometry"]["voxels_xzh"]))
+            self.assertEqual(scene["static_geometry"]["minimum_obstacle_height_m"], 0.1)
+        finally:
+            context.close()
+
     def test_aligned_mask_pixels_are_removed_from_floor_and_static_voxels(self):
         context = _prediction()
         path, temp = next(context)

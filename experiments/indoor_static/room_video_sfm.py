@@ -103,6 +103,11 @@ def _model_metrics(model, image_names: list[str], output: Path):
         regs.append({'image_id': int(image_id), 'name': image.name,
                      'registered': True, 'qvec': [float(x) for x in pose.rotation.quat],
                      'tvec': [float(x) for x in pose.translation]})
+    registered_names = [r['name'] for r in regs]
+    if len(registered_names) != len(set(registered_names)):
+        raise ValueError('SfM model contains duplicate registered image names')
+    if not set(registered_names).issubset(set(image_names)):
+        raise ValueError('SfM model registered an image outside the selected input set')
     errors = []
     for point in model.points3D.values():
         if math.isfinite(float(point.error)):
@@ -166,16 +171,24 @@ def run(observations: Path, output: Path):
         pycolmap, models = _run_colmap(output / 'images', database, sparse)
         disconnected = []
         summaries = []
-        for idx, model in enumerate(models):
-            model_path = sparse / f'{idx:03d}'
+        for model_id, model in sorted(models.items()):
+            model_path = sparse / f'{int(model_id):03d}'
             model.write(str(model_path))
             metrics = _model_metrics(model, sorted(p.name for p in (output / 'images').glob('*.png')), output)
-            metrics.update({'model_index': idx, 'directory': model_path.relative_to(output).as_posix(),
+            metrics.update({'model_index': int(model_id), 'directory': model_path.relative_to(output).as_posix(),
                             'camera': _jsonable_camera(sorted(model.cameras.values(), key=lambda c: c.camera_id)[0]) if model.cameras else None})
+            if metrics['camera'] is not None and {k: metrics['camera'][k] for k in ('model', 'width', 'height', 'params')} != {
+                    'model': 'PINHOLE', 'width': 320, 'height': 240,
+                    'params': [160.0, 160.0, 160.0, 120.0]}:
+                raise ValueError(f'SfM model {model_id} camera differs from fixed nominal intrinsics')
             summaries.append(metrics)
             disconnected.append(metrics['registered_count'])
-        largest = max(disconnected, default=0)
-        success = largest == len(selected) and bool(summaries) and summaries[0]['point3d_count'] > 0
+        expected_params = {'model': 'PINHOLE', 'width': 320, 'height': 240,
+                           'params': [160.0, 160.0, 160.0, 120.0]}
+        complete_model = any(m['registered_count'] == len(selected) and m['point3d_count'] > 0
+                             and {k: m['camera'][k] for k in expected_params} == expected_params
+                             for m in summaries if m['camera'] is not None)
+        success = complete_model
         record = {'schema': SCHEMA, 'status': 'complete', 'stage': 'diagnostic',
             'outcome': 'pose_diagnostic_complete' if success else 'abstained_incomplete_or_degenerate',
             'claim': 'sfm_pose_diagnostic_only_no_scene_claim',
@@ -234,14 +247,22 @@ def check(output: Path):
         metrics = _model_metrics(model, [r['file'] for r in record['images']], output)
         cameras = sorted(model.cameras.values(), key=lambda c: c.camera_id)
         camera = _jsonable_camera(cameras[0]) if cameras else None
-        if metrics != {k: saved[k] for k in metrics} or camera != saved.get('camera'):
+        expected_params = {'model': 'PINHOLE', 'width': 320, 'height': 240,
+                           'params': [160.0, 160.0, 160.0, 120.0]}
+        if (metrics != {k: saved[k] for k in metrics} or camera != saved.get('camera')
+                or camera is None
+                or {k: camera[k] for k in expected_params} != expected_params):
             raise ValueError('saved SfM model metrics or camera mismatch')
         actual_models.append(metrics['registered_count'])
     if actual_models != record.get('disconnected_model_registered_counts'):
         raise ValueError('disconnected model summary mismatch')
-    largest = max(actual_models, default=0)
-    expected_outcome = ('pose_diagnostic_complete' if largest == len(selected)
-                        and bool(actual_models) and record['models'][0]['point3d_count'] > 0
+    expected_params = {'model': 'PINHOLE', 'width': 320, 'height': 240,
+                       'params': [160.0, 160.0, 160.0, 120.0]}
+    complete_model = any(m['registered_count'] == len(selected) and m['point3d_count'] > 0
+                         and m['camera'] is not None
+                         and {k: m['camera'][k] for k in expected_params} == expected_params
+                         for m in record.get('models', []))
+    expected_outcome = ('pose_diagnostic_complete' if complete_model
                         else 'abstained_incomplete_or_degenerate')
     if record.get('outcome') != expected_outcome or record.get('claim') != 'sfm_pose_diagnostic_only_no_scene_claim':
         raise ValueError('SfM outcome/claim mismatch')

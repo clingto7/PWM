@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -7,10 +8,35 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
     _validate_source_identity, _validated_model_directory, _write_model,
-    _serialized_model_metrics, _validate_selection, assess_pose_continuity)
+    _serialized_model_metrics, _validate_selection, _validate_overlap,
+    _matching_diagnostics, assess_pose_continuity)
 
 
 class SelectionTests(unittest.TestCase):
+    def test_overlap_policy_rejects_out_of_range_values(self):
+        self.assertEqual(_validate_overlap(2), 2)
+        for value in (0, 11, 2.0, True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _validate_overlap(value)
+
+    def test_saved_matching_pairs_must_fit_declared_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / 'database.db'
+            with sqlite3.connect(database) as db:
+                db.execute('CREATE TABLE images (image_id INTEGER, name TEXT)')
+                db.execute('CREATE TABLE matches (pair_id INTEGER)')
+                db.execute('CREATE TABLE two_view_geometries (pair_id INTEGER)')
+                db.executemany('INSERT INTO images VALUES (?, ?)',
+                               [(i + 1, f'{i:05d}.png') for i in range(4)])
+                db.execute('INSERT INTO matches VALUES (?)', (1 * 2147483647 + 3,))
+                db.execute('INSERT INTO two_view_geometries VALUES (?)',
+                           (2 * 2147483647 + 4,))
+            images = [{'file': f'{i:05d}.png'} for i in range(4)]
+            self.assertEqual(_matching_diagnostics(database, images, 2)['candidate_pair_counts'],
+                             {'matches': 1, 'two_view_geometries': 1})
+            with self.assertRaisesRegex(ValueError, 'overlap'):
+                _matching_diagnostics(database, images, 1)
+
     def test_stride_five_plus_final_is_exactly_62_for_302(self):
         indices = select_indices(302)
         self.assertEqual(len(indices), 62)

@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import shutil
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -21,8 +22,10 @@ sys.path.insert(0, str(REPO))
 from experiments.first_person.video import read_source
 
 SCHEMA = 'pwm.room-video-sfm.v1'
+SCHEMA_OVERLAP = 'pwm.room-video-sfm.v2'
 STRIDE = 5
 MAX_STRIDE = 302
+DEFAULT_OVERLAP = 10
 CAMERA = {'model': 'PINHOLE', 'width': 320, 'height': 240,
           'params': [160.0, 160.0, 160.0, 120.0], 'fov_degrees': 90}
 PYCOLMAP_VERSION = '4.2.1'
@@ -227,7 +230,32 @@ def _serialized_model_metrics(pycolmap, model, model_path: Path, image_names: li
     return (_model_metrics(saved_model, image_names, output), saved_model)
 
 
-def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
+def _validate_overlap(overlap: int) -> int:
+    if type(overlap) is not int or not 1 <= overlap <= DEFAULT_OVERLAP:
+        raise ValueError(f'sequential overlap must be in [1, {DEFAULT_OVERLAP}]')
+    return overlap
+
+
+def _matching_diagnostics(database: Path, image_records: list[dict], overlap: int) -> dict:
+    """Verify COLMAP's saved candidate pairs respect the declared temporal span."""
+    order = {record['file']: index for index, record in enumerate(image_records)}
+    counts = {}
+    with sqlite3.connect(database) as db:
+        image_ids = {row[0]: order[row[1]] for row in db.execute('SELECT image_id, name FROM images')}
+        if len(image_ids) != len(order):
+            raise ValueError('SfM database image inventory differs from selected RGB')
+        for table in ('matches', 'two_view_geometries'):
+            pairs = [row[0] for row in db.execute(f'SELECT pair_id FROM {table}')]
+            for pair in pairs:
+                first, second = divmod(pair, 2147483647)
+                if (first not in image_ids or second not in image_ids or
+                        not 0 < abs(image_ids[first] - image_ids[second]) <= overlap):
+                    raise ValueError(f'SfM {table} pair exceeds declared sequential overlap')
+            counts[table] = len(pairs)
+    return {'policy': 'sequential', 'overlap': overlap, 'candidate_pair_counts': counts}
+
+
+def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path, overlap: int):
     import pycolmap
     version = getattr(pycolmap, '__version__', None)
     if version != PYCOLMAP_VERSION:
@@ -240,7 +268,7 @@ def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
         image_names=sorted(p.name for p in images_dir.glob('*.png')),
         camera_mode=pycolmap.CameraMode.SINGLE, reader_options=reader,
         extraction_options=extract, device=pycolmap.Device.cpu)
-    pairing = pycolmap.SequentialPairingOptions(overlap=10)
+    pairing = pycolmap.SequentialPairingOptions(overlap=overlap)
     matching = pycolmap.FeatureMatchingOptions(use_gpu=False, num_threads=1)
     pycolmap.match_sequential(database_path=str(database), pairing_options=pairing,
         matching_options=matching, device=pycolmap.Device.cpu)
@@ -252,13 +280,15 @@ def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
     return pycolmap, models
 
 
-def run(observations: Path, output: Path, stride: int = STRIDE):
+def run(observations: Path, output: Path, stride: int = STRIDE,
+        overlap: int = DEFAULT_OVERLAP):
     observations, output = Path(observations).resolve(), Path(output).resolve()
     select_indices(2, stride)
+    _validate_overlap(overlap)
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)
-    record = {'schema': SCHEMA, 'status': 'running', 'stage': 'source_validation'}
+    record = {'schema': SCHEMA_OVERLAP, 'status': 'running', 'stage': 'source_validation'}
     (output / 'manifest.json').write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
     started = time.perf_counter()
     stage = 'source_validation'
@@ -271,7 +301,8 @@ def run(observations: Path, output: Path, stride: int = STRIDE):
         stage = 'sfm'
         database = output / 'database.db'
         sparse = output / 'sparse'
-        pycolmap, models = _run_colmap(output / 'images', database, sparse)
+        pycolmap, models = _run_colmap(output / 'images', database, sparse, overlap)
+        matching = _matching_diagnostics(database, image_records, overlap)
         disconnected = []
         summaries = []
         for model_id, model in sorted(models.items()):
@@ -297,7 +328,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE):
                              for m in summaries if m['camera'] is not None)
         continuity = _pose_continuity_for_models(
             summaries, [record['file'] for record in image_records])
-        record = {'schema': SCHEMA, 'status': 'complete', 'stage': 'diagnostic',
+        record = {'schema': SCHEMA_OVERLAP, 'status': 'complete', 'stage': 'diagnostic',
             'outcome': ('abstained_incomplete_or_degenerate' if not complete_model else
                         'pose_diagnostic_complete' if continuity['passes_adjacent_step_gate'] else
                         'abstained_discontinuous_pose'),
@@ -308,6 +339,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE):
                 'camera': source_manifest['camera'], 'frames': frames},
             'selection': {'policy': 'chronological_stride_plus_final', 'stride': stride,
                 'indices': selected, 'count': len(selected)},
+            'matching': matching,
             'images': image_records,
             'intrinsics': {'model': 'PINHOLE', 'width': 320, 'height': 240,
                 'params': [160.0, 160.0, 160.0, 120.0], 'source': 'manifest_nominal_fov_90'},
@@ -328,7 +360,7 @@ def run(observations: Path, output: Path, stride: int = STRIDE):
 def check(output: Path):
     output = Path(output).resolve()
     record = json.loads((output / 'manifest.json').read_text())
-    if record.get('schema') != SCHEMA or record.get('status') != 'complete':
+    if record.get('schema') not in (SCHEMA, SCHEMA_OVERLAP) or record.get('status') != 'complete':
         raise ValueError('SfM diagnostic output is not complete')
     if _inventory(output) != record.get('outputs_sha256'):
         raise ValueError('output inventory hash mismatch')
@@ -341,6 +373,11 @@ def check(output: Path):
         raise ValueError('source lineage mismatch')
     selected = _validate_selection(record, len(frames))
     _verify_images(output / 'images', record.get('images', []), selected, images, frames, manifest['camera'])
+    if record['schema'] == SCHEMA_OVERLAP:
+        declared = record.get('matching', {})
+        overlap = _validate_overlap(declared.get('overlap'))
+        if declared != _matching_diagnostics(output / 'database.db', record['images'], overlap):
+            raise ValueError('SfM matching metadata differs from saved database')
     if record.get('intrinsics') != {'model': 'PINHOLE', 'width': 320, 'height': 240,
             'params': [160.0, 160.0, 160.0, 120.0], 'source': 'manifest_nominal_fov_90'}:
         raise ValueError('camera intrinsics mismatch')
@@ -399,9 +436,11 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     rp = sub.add_parser('run'); rp.add_argument('room_video', type=Path); rp.add_argument('output', type=Path)
     rp.add_argument('--stride', type=int, default=STRIDE)
+    rp.add_argument('--overlap', type=int, default=DEFAULT_OVERLAP)
     cp = sub.add_parser('check'); cp.add_argument('output', type=Path)
     a = p.parse_args()
-    print(json.dumps(run(a.room_video, a.output, stride=a.stride) if a.command == 'run' else check(a.output), sort_keys=True))
+    print(json.dumps(run(a.room_video, a.output, stride=a.stride, overlap=a.overlap)
+                     if a.command == 'run' else check(a.output), sort_keys=True))
 
 
 if __name__ == '__main__':

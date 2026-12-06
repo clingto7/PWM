@@ -302,3 +302,19 @@ Even complete registration with a clean adjacent-step gate is a pose diagnostic
 only: this experiment does not establish a globally
 correct trajectory, reconstructed room, or scene geometry. No engine state or
 map geometry is an inference input.
+
+## RGB floor optical-flow pose diagnostic (Issue #41)
+
+`room_video_floor_vo.py run <room_video> <output>` consumes the authenticated
+302-frame survey video through `read_source`. It maps LK tracks in the visible
+floor band onto a flat plane using generic upright-camera, 90-degree FOV, and
+1.6 m eye-height priors, then fits adjacent partial-affine transforms. The
+declared quality gates abstain on low support, poor fit, implausible scale, or
+an excessive metric step. Once any edge abstains, subsequent global poses are
+unresolved even if later local edges fit. The versioned artifact records
+ordered source frame hashes, per-edge fits, chained planar poses, assumptions,
+and timing. `check <output>` is read-only: it reauthenticates the FFV1 source,
+recomputes optical flow and the pose chain, and verifies output hashes. OpenCV
+is required at runtime; pure geometry tests do not require it. Adjacent
+residuals do not establish a fused room or trusted route; the lower image band
+can include walls, and chained drift remains unbounded.

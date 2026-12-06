@@ -148,6 +148,7 @@ def _tracks(model, image_records: list[dict]):
     if set(by_id.values()) != set(range(len(image_records))):
         raise ValueError('known-pose model has incomplete source image inventory')
     tracks = []
+    duplicate_frame_tracks = 0
     for point_id, point in sorted(model.points3D.items()):
         if point.track.length() < 3 or not np.isfinite(point.error) or point.error > 3.0:
             continue
@@ -158,9 +159,10 @@ def _tracks(model, image_records: list[dict]):
             observations.append((by_id[element.image_id], xy))
         observations.sort(key=lambda item: item[0])
         if len({frame for frame, _ in observations}) != len(observations):
-            raise ValueError('track observes a source frame twice')
+            duplicate_frame_tracks += 1
+            continue
         tracks.append((int(point_id), np.asarray(point.xyz, dtype=float), observations))
-    return tracks
+    return tracks, duplicate_frame_tracks
 
 
 def _problem(cameras: np.ndarray, tracks, intrinsics: np.ndarray) -> Problem:
@@ -265,7 +267,7 @@ def reconstruct(known_pose_dir: Path, *, max_nfev: int = 30) -> dict:
     if (len(model.cameras) != 1 or camera.model_name != 'PINHOLE'
             or list(camera.params) != [160., 160., 160., 120.]):
         raise ValueError('unexpected source camera intrinsics')
-    tracks = _tracks(model, sfm_record['images'])
+    tracks, duplicate_frame_tracks = _tracks(model, sfm_record['images'])
     train_candidates = [track for track in tracks if track[0] % 5 != 0]
     holdout = [track for track in tracks if track[0] % 5 == 0]
     bins: dict[int, list] = {}
@@ -303,6 +305,7 @@ def reconstruct(known_pose_dir: Path, *, max_nfev: int = 30) -> dict:
                            'vo_yaw_sigma_rad': .1},
             'gates': GATES, 'checks': checks,
             'training': {'selected_tracks': len(selected), 'observations': len(problem.pixels),
+                         'duplicate_frame_tracks_excluded': duplicate_frame_tracks,
                          'reprojection_median_px': fit['reprojection_median_px'],
                          'reprojection_p90_px': fit['reprojection_p90_px'],
                          'cheirality_fraction': fit['cheirality_fraction'],

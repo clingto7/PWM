@@ -1,0 +1,224 @@
+"""One-room ViZDoom capture for human review before reconstruction."""
+
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import vizdoom as vzd
+
+from capture import digest, write_json
+
+
+SEED = 31031
+SIZE = 512
+START = (80, 80)
+PROP = (256, 256)
+FPS = 35
+BUTTONS = [vzd.Button.MOVE_FORWARD, vzd.Button.MOVE_BACKWARD,
+           vzd.Button.MOVE_LEFT, vzd.Button.MOVE_RIGHT,
+           vzd.Button.TURN_LEFT, vzd.Button.TURN_RIGHT]
+
+
+def wad_bytes():
+    # One sector, four physical walls, one barrel. Wall textures differ so
+    # adjacent views have landmarks without adding corridors or extra rooms.
+    vertices = [(0, 0), (SIZE, 0), (SIZE, SIZE), (0, SIZE)]
+    textures = ["STARTAN3", "STONE2", "BIGBRIK1", "METAL1"]
+    lines = ['namespace = "ZDoom";']
+    lines += [f'vertex {{ x = {x}; y = {y}; }}' for x, y in vertices]
+    for i, texture in enumerate(textures):
+        # Reverse the CCW boundary: the front side is on the room interior.
+        lines.append(f'linedef {{ v1 = {(i + 1) % 4}; v2 = {i}; sidefront = {i}; blocking = true; }}')
+        lines.append(f'sidedef {{ sector = 0; texturemiddle = "{texture}"; }}')
+    lines.append('sector { heightfloor = 0; heightceiling = 128; texturefloor = "FLOOR0_1"; textureceiling = "CEIL1_1"; lightlevel = 192; }')
+    lines.append(f'thing {{ x = {START[0]}; y = {START[1]}; angle = 45; type = 1; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }}')
+    lines.append(f'thing {{ x = {PROP[0]}; y = {PROP[1]}; angle = 0; type = 2035; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; }}')
+    textmap = '\n'.join(lines).encode()
+    lumps = [(b'MAP01', b''), (b'TEXTMAP', textmap), (b'ENDMAP', b'')]
+    data = bytearray(b'PWAD' + struct.pack('<II', len(lumps), 0))
+    directory = bytearray()
+    for name, content in lumps:
+        directory += struct.pack('<II8s', len(data), len(content), name.ljust(8, b'\0'))
+        data += content
+    struct.pack_into('<I', data, 8, len(data))
+    return bytes(data + directory)
+
+
+def make_game(wad, visible=False):
+    game = vzd.DoomGame()
+    game.set_doom_game_path(str(Path(vzd.__file__).parent / 'freedoom2.wad'))
+    game.set_doom_scenario_path(str(wad))
+    game.set_doom_map('map01')
+    game.set_screen_resolution(vzd.ScreenResolution.RES_320X240)
+    game.set_screen_format(vzd.ScreenFormat.RGB24)
+    game.set_window_visible(visible)
+    game.set_sound_enabled(False)
+    game.set_render_weapon(False)
+    game.set_episode_timeout(35 * 3600 if visible else 5000)
+    if visible:
+        game.set_mode(vzd.Mode.ASYNC_SPECTATOR)
+    for button in BUTTONS:
+        game.add_available_button(button)
+    return game
+
+
+def script_capture(game, actions):
+    game.set_seed(SEED)
+    game.new_episode()
+    frames, trace = [], []
+    for index in range(len(actions) + 1):
+        if index:
+            button = actions[index - 1]
+            game.make_action([int(button == b) for b in BUTTONS], 1)
+        state = game.get_state()
+        if state is None:
+            raise RuntimeError(f'episode ended at step {index}')
+        tic = int(game.get_episode_time())
+        frames.append((tic, state.screen_buffer.tobytes()))
+        trace.append({'tic': tic,
+                      'camera_x': game.get_game_variable(vzd.GameVariable.CAMERA_POSITION_X),
+                      'camera_y': game.get_game_variable(vzd.GameVariable.CAMERA_POSITION_Y),
+                      'camera_z': game.get_game_variable(vzd.GameVariable.CAMERA_POSITION_Z),
+                      'camera_angle': game.get_game_variable(vzd.GameVariable.CAMERA_ANGLE)})
+    return frames, trace
+
+
+def save_package(root, name, frames, trace, actions, indices, scene_hash):
+    folder = root / 'observations' / name
+    folder.mkdir(parents=True)
+    records = []
+    for i in indices:
+        tic, pixels = frames[i]
+        filename = f'{i:04d}.ppm'
+        ppm = b'P6\n320 240\n255\n' + pixels
+        (folder / filename).write_bytes(ppm)
+        records.append({'file': filename, 'sha256': digest(ppm), 'tic': tic,
+                        'time_seconds': tic / FPS})
+    is_video = name == 'video'
+    write_json(folder / 'manifest.json', {
+        'schema': 'pwm.rgb-observation.v1', 'scene_version': scene_hash,
+        'route': 'slow_survey' if is_video else 'corner_turn', 'seed': SEED,
+        'camera': {'width': 320, 'height': 240, 'format': 'RGB24',
+                   'fov_degrees': 90, 'pose': 'unknown'},
+        'mode': 'sparse-multiview' if name == 'multi' else 'single-image' if name == 'single' else 'video',
+        'actions': [{'button': b.name if b is not None else 'NO_OP', 'tics': 1}
+                    for b in actions[:max(indices)]],
+        'frames': records,
+        'video': {'file': 'rgb.mkv', 'codec': 'ffv1', 'fps': FPS,
+                  'frame_count': len(indices)} if is_video else None,
+    })
+    if is_video:
+        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+                        '-framerate', str(FPS), '-start_number', '0', '-i',
+                        str(folder / '%04d.ppm'), '-c:v', 'ffv1', '-level', '3',
+                        str(folder / 'rgb.mkv')], check=True)
+
+
+def capture(root):
+    root = Path(root).resolve()
+    if root.exists() and any(root.iterdir()):
+        raise ValueError(f'nonempty output directory: {root}')
+    wad = root / 'diagnostics' / 'simple_room.wad'
+    wad.parent.mkdir(parents=True, exist_ok=True)
+    map_data = wad_bytes()
+    wad.write_bytes(map_data)
+    game = make_game(wad)
+    old_cwd = Path.cwd()
+    os.chdir(wad.parent)
+    try:
+        game.init()
+        # Six views from exactly the same corner. Turning between selected
+        # views is deliberately modest; no translation occurs in this route.
+        turn_actions = [vzd.Button.TURN_RIGHT] * 16
+        turn_frames, turn_trace = script_capture(game, turn_actions)
+        save_package(root.resolve(), 'single', turn_frames, turn_trace, turn_actions,
+                     [0], digest(map_data))
+        save_package(root.resolve(), 'multi', turn_frames, turn_trace, turn_actions,
+                     [0, 8, 10, 12, 14, 16], digest(map_data))
+
+        # Camera motion is spread over time: no running or jumping. One
+        # modest turn steers away from the prop before the camera gets close.
+        forward = vzd.Button.MOVE_FORWARD
+        right = vzd.Button.TURN_RIGHT
+        def slowed_forward(count):
+            return [item for _ in range(count) for item in (forward, None, None, None)]
+        slow_actions = (slowed_forward(12) + [right] * 10 + [None] * 6 +
+                        slowed_forward(8))
+        video_frames, video_trace = script_capture(game, slow_actions)
+        save_package(root.resolve(), 'video', video_frames, video_trace,
+                     slow_actions, list(range(len(video_frames))), digest(map_data))
+        write_json(root.resolve() / 'diagnostics' / 'engine.json', {
+            'scene_sha256': digest(map_data), 'seed': SEED,
+            'room': {'size': SIZE, 'start': START, 'prop': PROP},
+            'corner_turn': turn_trace, 'slow_survey': video_trace,
+            'engine': 'ViZDoom', 'version': vzd.__version__,
+        })
+    finally:
+        game.close()
+        os.chdir(old_cwd)
+
+
+def check(root):
+    root = Path(root)
+    source = json.loads((root / 'diagnostics' / 'engine.json').read_text())
+    for name in ('single', 'multi', 'video'):
+        folder = root / 'observations' / name
+        manifest = json.loads((folder / 'manifest.json').read_text())
+        assert manifest['scene_version'] == source['scene_sha256']
+        assert len(manifest['frames']) == {'single': 1, 'multi': 6, 'video': 97}[name]
+        for frame in manifest['frames']:
+            assert digest((folder / frame['file']).read_bytes()) == frame['sha256']
+        assert not ({'depth', 'map', 'engine_state', 'position', 'objects'} & manifest.keys())
+    poses = source['corner_turn']
+    assert max(abs(p['camera_x'] - poses[0]['camera_x']) +
+               abs(p['camera_y'] - poses[0]['camera_y']) for p in poses) < 0.01
+    route = source['slow_survey']
+    assert all(0 < p['camera_x'] < SIZE and 0 < p['camera_y'] < SIZE for p in route)
+    # Doom's ordinary walking camera bobs slightly even without jumping.
+    assert max(p['camera_z'] for p in route) - min(p['camera_z'] for p in route) < 2
+    assert max(abs(b['camera_z'] - a['camera_z']) for a, b in zip(route, route[1:])) < 1
+    assert max(math.hypot(b['camera_x'] - a['camera_x'], b['camera_y'] - a['camera_y'])
+               for a, b in zip(route, route[1:])) < 3
+    assert max(abs((b['camera_angle'] - a['camera_angle'] + 180) % 360 - 180)
+               for a, b in zip(route, route[1:])) < 4
+    assert math.hypot(route[-1]['camera_x'] - route[0]['camera_x'],
+                      route[-1]['camera_y'] - route[0]['camera_y']) > 50
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                            '-show_entries', 'stream=nb_read_frames',
+                            '-of', 'default=nokey=1:noprint_wrappers=1',
+                            str(root / 'observations/video/rgb.mkv')],
+                           capture_output=True, text=True, check=True)
+    assert int(probe.stdout.strip()) == len(route)
+    print('simple-room capture check OK')
+
+
+def play(root):
+    root = Path(root).resolve()
+    wad = root / 'diagnostics' / 'simple_room.wad'
+    if digest(wad.read_bytes()) != json.loads((root / 'diagnostics/engine.json').read_text())['scene_sha256']:
+        raise ValueError('scenario hash mismatch')
+    game = make_game(wad, visible=True)
+    old_cwd = Path.cwd()
+    os.chdir(wad.parent)
+    try:
+        game.init()
+        game.new_episode()
+        print('ViZDoom window opened. Move with keyboard in the game window; Ctrl-C here to quit.', flush=True)
+        while not game.is_episode_finished():
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        game.close()
+        os.chdir(old_cwd)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('capture', 'check', 'play'):
+        raise SystemExit('usage: capture_simple.py {capture|check|play} OUTPUT_DIR')
+    {'capture': capture, 'check': check, 'play': play}[sys.argv[1]](sys.argv[2])

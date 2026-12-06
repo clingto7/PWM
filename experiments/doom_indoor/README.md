@@ -1,5 +1,29 @@
 # Indoor ViZDoom RGB capture (issue #31)
 
+## Simplified one-room review capture
+
+`capture_simple.py` is a separate, review-first scenario. It does not change
+the older two-room capture or its recorded results. The new map is one square
+room with four walls and a barrel in the middle. It produces only the three
+requested RGB inputs: one image from a corner, six images taken from that
+same position while turning, and a short slow survey with a small turn. The
+video contains no jump. The map and private camera trace remain under
+`diagnostics/` and are excluded from inference inputs.
+
+```sh
+cd /Users/m1zu/ws/PWM-spec30-integration
+/Users/m1zu/ws/vizdoom/.venv/bin/python experiments/doom_indoor/capture_simple.py capture /Users/m1zu/Documents/tmp/my-simple-room-capture
+/Users/m1zu/ws/vizdoom/.venv/bin/python experiments/doom_indoor/capture_simple.py check /Users/m1zu/Documents/tmp/my-simple-room-capture
+/Users/m1zu/ws/vizdoom/.venv/bin/python experiments/doom_indoor/capture_simple.py play /Users/m1zu/Documents/tmp/my-simple-room-capture
+```
+
+Click the ViZDoom window, then use Up/Down to walk, Left/Right to turn, and
+comma/period to strafe. Press Ctrl-C in the launching terminal to close the
+window. The `play` command uses ViZDoom's human-controlled spectator mode and
+the exact WAD hash from the capture; it does not overwrite the recorded input.
+Choose a new empty directory for each capture. Review the input images and
+video before using them in reconstruction.
+
 Run with the existing ViZDoom environment and system ffmpeg/ffprobe:
 
 ```sh

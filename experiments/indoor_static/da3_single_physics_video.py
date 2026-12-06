@@ -30,8 +30,8 @@ WALK_SPEED = 0.8
 PLAYER_RADIUS = 0.25
 PUSH_REACH_M = 1.4
 PUSH_HALF_WIDTH_M = 0.32
-PUSH_HALF_HEIGHT_M = 0.4
-PUSH_CENTER_HEIGHT_FROM_BODY_M = 0.42
+PUSH_HALF_HEIGHT_M = 0.35
+PUSH_CENTER_HEIGHT_FROM_BODY_M = 0.15
 PLAYER_MASS = 80.0
 OBJECT_MASS = 15.0
 FRAME_SIZE = (320, 240)
@@ -107,12 +107,12 @@ def _body_mesh(client, visual_path: Path, hull_path: Path, center, color):
     return body
 
 
-def _render(client, camera, size=FRAME_SIZE):
+def _render(client, camera, size=FRAME_SIZE, pitch_deg=0.0):
     import pybullet as p
 
     width,height = size
     x,y,z = camera
-    view = p.computeViewMatrix([x,y,z],[x,y,z+1],[0,1,0])
+    view = p.computeViewMatrix([x,y,z],[x,y-math.tan(math.radians(pitch_deg)),z+1],[0,1,0])
     vfov = math.degrees(2*math.atan(math.tan(math.pi/4)*height/width))
     projection = p.computeProjectionMatrixFOV(vfov,width/height,.05,30)
     _,_,rgba,_,_ = p.getCameraImage(width,height,viewMatrix=view,
@@ -294,11 +294,14 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
                     "orientation_xyzw":[round(x,6) for x in orientation]}
             if step % every == 0:
                 camera = [player_pos[0],player_pos[1]+1.6-PLAYER_RADIUS,player_pos[2]]
+                time_s = step*DT
+                pitch_deg = min(20.0,max(0.0,(time_s-1.0)/.8*20.0))
                 name = f"{frame_index:04d}.png"
-                _render(client,camera,size).save(frames_dir/name)
+                _render(client,camera,size,pitch_deg=pitch_deg).save(frames_dir/name)
                 rows.append({"frame":frame_index,"time_s":round(step*DT,4),
                     "player_position_m":[round(x,6) for x in player_pos],
                     "camera_position_m":[round(x,6) for x in camera],
+                    "camera_pitch_down_deg":round(pitch_deg,4),
                     "objects":states,"player_object_contact_points":contacts,
                     "file":f"frames/{name}"})
                 _render_plan(scene,rows[-1],hull_vertices,starts,size).save(plan_dir/name)
@@ -322,6 +325,7 @@ def run(reconstruction: Path, lowpoly: Path, output: Path,
                           "player_forward_reach_m":PUSH_REACH_M,
                           "player_forward_half_width_m":PUSH_HALF_WIDTH_M,
                           "player_forward_height_m":2*PUSH_HALF_HEIGHT_M,
+                          "camera_pitch_down_deg_final":20.0,
                           "object_mass_kg":OBJECT_MASS,"camera_size":list(size)},
             "environment":{"inferred_floor_static_bodies":inferred_bodies,
                            "static_mesh":"reconstruction/visual.obj",

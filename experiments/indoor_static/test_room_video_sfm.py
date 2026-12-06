@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from experiments.indoor_static.room_video_sfm import (select_indices, _verify_images,
     _validate_source_identity, _validated_model_directory, _write_model,
-    _serialized_model_metrics)
+    _serialized_model_metrics, _validate_selection)
 
 
 class SelectionTests(unittest.TestCase):
@@ -16,6 +16,23 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(len(indices), 62)
         self.assertEqual(indices[:3], [0, 5, 10])
         self.assertEqual(indices[-2:], [300, 301])
+
+    def test_stride_one_selects_every_frame(self):
+        indices = select_indices(302, 1)
+        self.assertEqual(indices, list(range(302)))
+
+    def test_manifest_selection_rejects_tampered_stride_or_indices(self):
+        valid = {'selection': {'policy': 'chronological_stride_plus_final',
+                               'stride': 1, 'indices': list(range(302)), 'count': 302}}
+        self.assertEqual(_validate_selection(valid, 302), list(range(302)))
+        for changed in (
+            {'selection': {**valid['selection'], 'stride': 0}},
+            {'selection': {**valid['selection'], 'stride': 303}},
+            {'selection': {**valid['selection'], 'stride': 5}},
+            {'selection': {**valid['selection'], 'indices': list(range(301))}},
+        ):
+            with self.subTest(selection=changed['selection']), self.assertRaises(ValueError):
+                _validate_selection(changed, 302)
 
     def test_invalid_selection_parameters_rejected(self):
         with self.assertRaises(ValueError):

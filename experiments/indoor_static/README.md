@@ -269,8 +269,9 @@ other engine truth. A completed pilot run is not completion of Issue #41.
 
 ## CPU COLMAP room-video pose diagnostic (Issue #41)
 
-`room_video_sfm.py` selects all 302 authenticated room-video frames at stride 5
-plus the final frame (62 images), converts only those selected RGB rasters to
+`room_video_sfm.py` selects authenticated room-video frames at a declared
+stride (default 5, bounded to 1–302) plus the final frame. The default selects
+62 images; `--stride 1` selects all 302. It converts only those selected RGB rasters to
 lossless PNG, and runs pycolmap 4.2.1 with CPU-only SIFT, sequential matching,
 and incremental mapping. The camera is PINHOLE with fixed nominal intrinsics
 `160,160,160,120` for the 320x240 / 90-degree source metadata. Run on the
@@ -279,6 +280,8 @@ assigned A800 environment after publishing the local revision:
 ```sh
 python experiments/indoor_static/room_video_sfm.py run \
   path/to/observations/room_video path/to/room-video-sfm
+python experiments/indoor_static/room_video_sfm.py run \
+  path/to/observations/room_video path/to/room-video-sfm-all-frames --stride 1
 python experiments/indoor_static/room_video_sfm.py check path/to/room-video-sfm
 ```
 

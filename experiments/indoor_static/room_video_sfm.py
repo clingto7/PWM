@@ -20,6 +20,7 @@ from experiments.first_person.video import read_source
 
 SCHEMA = 'pwm.room-video-sfm.v1'
 STRIDE = 5
+MAX_STRIDE = 302
 CAMERA = {'model': 'PINHOLE', 'width': 320, 'height': 240,
           'params': [160.0, 160.0, 160.0, 120.0], 'fov_degrees': 90}
 PYCOLMAP_VERSION = '4.2.1'
@@ -34,11 +35,22 @@ def sha256(path: Path) -> str:
 
 
 def select_indices(frame_count: int, stride: int = STRIDE) -> list[int]:
-    if frame_count < 2 or stride < 1:
-        raise ValueError('source must contain at least two frames and stride must be positive')
+    if frame_count < 2 or type(stride) is not int or not 1 <= stride <= MAX_STRIDE:
+        raise ValueError(f'source must contain at least two frames and stride must be in [1, {MAX_STRIDE}]')
     indices = list(range(0, frame_count, stride))
     if indices[-1] != frame_count - 1:
         indices.append(frame_count - 1)
+    return indices
+
+
+def _validate_selection(record: dict, frame_count: int) -> list[int]:
+    selection = record.get('selection', {})
+    stride = selection.get('stride')
+    indices = select_indices(frame_count, stride)
+    expected = {'policy': 'chronological_stride_plus_final', 'stride': stride,
+                'indices': indices, 'count': len(indices)}
+    if selection != expected:
+        raise ValueError('selection policy mismatch')
     return indices
 
 
@@ -185,8 +197,9 @@ def _run_colmap(images_dir: Path, database: Path, sparse_dir: Path):
     return pycolmap, models
 
 
-def run(observations: Path, output: Path):
+def run(observations: Path, output: Path, stride: int = STRIDE):
     observations, output = Path(observations).resolve(), Path(output).resolve()
+    select_indices(2, stride)
     if output.exists() and any(output.iterdir()):
         raise ValueError('output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)
@@ -197,7 +210,7 @@ def run(observations: Path, output: Path):
     try:
         source, source_manifest, video, images, frames = read_source(observations)
         _validate_source_identity(source, source_manifest, len(frames))
-        selected = select_indices(len(frames))
+        selected = select_indices(len(frames), stride)
         image_records = _write_images(output / 'images', source_manifest, selected, images, frames)
         _verify_images(output / 'images', image_records, selected, images, frames, source_manifest['camera'])
         stage = 'sfm'
@@ -235,7 +248,7 @@ def run(observations: Path, output: Path):
             'source': {'directory': str(source), 'manifest_sha256': sha256(source / 'manifest.json'),
                 'video_file': video.name, 'video_sha256': sha256(video), 'frame_count': len(frames),
                 'camera': source_manifest['camera'], 'frames': frames},
-            'selection': {'policy': 'chronological_stride_plus_final', 'stride': STRIDE,
+            'selection': {'policy': 'chronological_stride_plus_final', 'stride': stride,
                 'indices': selected, 'count': len(selected)},
             'images': image_records,
             'intrinsics': {'model': 'PINHOLE', 'width': 320, 'height': 240,
@@ -267,10 +280,7 @@ def check(output: Path):
         or video.name != record['source']['video_file'] or sha256(video) != record['source']['video_sha256']
         or frames != record['source']['frames']):
         raise ValueError('source lineage mismatch')
-    selected = select_indices(len(frames))
-    if record.get('selection') != {'policy': 'chronological_stride_plus_final', 'stride': 5,
-                                   'indices': selected, 'count': len(selected)}:
-        raise ValueError('selection policy mismatch')
+    selected = _validate_selection(record, len(frames))
     _verify_images(output / 'images', record.get('images', []), selected, images, frames, manifest['camera'])
     if record.get('intrinsics') != {'model': 'PINHOLE', 'width': 320, 'height': 240,
             'params': [160.0, 160.0, 160.0, 120.0], 'source': 'manifest_nominal_fov_90'}:
@@ -315,9 +325,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     rp = sub.add_parser('run'); rp.add_argument('room_video', type=Path); rp.add_argument('output', type=Path)
+    rp.add_argument('--stride', type=int, default=STRIDE)
     cp = sub.add_parser('check'); cp.add_argument('output', type=Path)
     a = p.parse_args()
-    print(json.dumps(run(a.room_video, a.output) if a.command == 'run' else check(a.output), sort_keys=True))
+    print(json.dumps(run(a.room_video, a.output, stride=a.stride) if a.command == 'run' else check(a.output), sort_keys=True))
 
 
 if __name__ == '__main__':

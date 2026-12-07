@@ -5,8 +5,12 @@ from pathlib import Path
 
 import numpy as np
 
-from da3_heldout import (_calibration_quality, _capture_directory_for_source_route,
-                        _frames, _status_for_point, _validate_video_frames, fit_similarity)
+try:
+    from .da3_heldout import (_calibration_quality, _capture_directory_for_source_route,
+                             _frames, _status_for_point, _validate_video_frames, fit_similarity)
+except ImportError:  # discovery with -s experiments/acceptance
+    from da3_heldout import (_calibration_quality, _capture_directory_for_source_route,
+                            _frames, _status_for_point, _validate_video_frames, fit_similarity)
 
 
 class DA3HeldoutGeometryTests(unittest.TestCase):

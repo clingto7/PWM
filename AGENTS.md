@@ -21,6 +21,12 @@ For A800 weight downloads or video-renderer trials, read `docs/agents/video-mode
 When running or evaluating Spec #14 across game screenshots, see
 `docs/agents/cross-image-pilot.md`.
 
+### Branch and worktree workflow
+
+`main` is the project integration branch. Follow
+`docs/agents/development-workflow.md` for feature branches, staged research
+code, review evidence, merges, and worktree cleanup.
+
 ## A800 server usage
 
 Use the `a800` SSH alias and the assigned PWM directory

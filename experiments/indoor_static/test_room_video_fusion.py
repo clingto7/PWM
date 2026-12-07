@@ -2,7 +2,10 @@ import unittest
 
 import numpy as np
 
-from .room_video_fusion import project
+try:
+    from .room_video_fusion import project
+except ImportError:  # discovery with -s experiments/indoor_static
+    from room_video_fusion import project
 
 
 class FusionTests(unittest.TestCase):

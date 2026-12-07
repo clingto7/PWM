@@ -16,6 +16,9 @@ except ImportError:
     from da3_scene_builder import (SCHEMA, build, check as check_scene, run as run_scene,
                                    _association_mask_binding)
 
+OBSERVATION_MODULE = (run_scene.__module__.rsplit(".", 1)[0] + ".da3_observation"
+                      if "." in run_scene.__module__ else "da3_observation")
+
 
 def _prediction(camera_centers=((0.0, 0.0, 0.0),)):
     height, width = 64, 80
@@ -183,7 +186,7 @@ class DA3SceneBuilderTest(unittest.TestCase):
             shutil.copyfile(path, observation / "prediction.npz")
             (observation / "run.json").write_text('{"status":"complete"}\n')
             trusted = {"input": {"manifest_sha256": "a" * 64}}
-            with patch("da3_observation.check", return_value=trusted):
+            with patch(f"{OBSERVATION_MODULE}.check", return_value=trusted):
                 output = Path(temp) / "run"
                 record = run_scene(observation, output)
                 self.assertEqual(record["observation_manifest_sha256"], "a" * 64)
@@ -275,7 +278,7 @@ class DA3SceneBuilderTest(unittest.TestCase):
             observation.mkdir()
             shutil.copyfile(path, observation / "prediction.npz")
             (observation / "run.json").write_text('{"status":"complete"}\n')
-            with patch("da3_observation.check", create=True):
+            with patch(f"{OBSERVATION_MODULE}.check", create=True):
                 with self.assertRaisesRegex(ValueError, "mutually exclusive"):
                     run_scene(observation, Path(temp) / "both", object_run=Path("object"),
                               association_run=Path("association"), proposal_run=Path("proposals"),

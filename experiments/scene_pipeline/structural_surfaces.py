@@ -347,12 +347,22 @@ def check_run(output: Path, da3_dir: Path | None = None,
         if (failure.get("schema") != "pwm.structural-surfaces-failure.v1" or
                 failure.get("status") != "failed" or not failure.get("reason")):
             raise ValueError("invalid structural failure record")
+        if any(p.is_symlink() for p in output.rglob("*")):
+            raise ValueError("failed structural output contains a symlink")
         actual = {p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()}
         if actual != {"source.json", "failure.json", "stages/reconstruction.json"}:
             raise ValueError("failed structural output has unexpected files")
         source = json.loads((output / "source.json").read_text())
         if source != failure.get("source") or check_stage(output, "reconstruction")["status"] != "failed":
             raise ValueError("failed structural output has invalid lineage")
+        if (da3_dir is None) != (completion_dir is None):
+            raise ValueError("both upstream directories are required for source verification")
+        if da3_dir is not None:
+            for name, path in (("da3_run_sha256", Path(da3_dir) / "run.json"),
+                               ("prediction_sha256", Path(da3_dir) / "prediction.npz"),
+                               ("completion_run_sha256", Path(completion_dir) / "run.json")):
+                if name in source and sha256(path) != source[name]:
+                    raise ValueError(f"failed structural upstream source changed: {name}")
         return failure
     result = check_surfaces(output)
     stage = check_stage(output, "reconstruction")

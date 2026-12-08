@@ -127,6 +127,10 @@ class StructuralSurfaceTests(unittest.TestCase):
             stage = json.loads((root / "surfaces/stages/reconstruction.json").read_text())
             self.assertIn("geometry_s", stage["timing_s"])
             self.assertEqual(check_run(root / "failed")["status"], "failed")
+            self.assertEqual(check_run(root / "failed", da3, completion)["status"], "failed")
+            (da3 / "run.json").write_text('{"changed":true}')
+            with self.assertRaisesRegex(ValueError, "upstream source changed"):
+                check_run(root / "failed", da3, completion)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,31 @@
+{
+  "schema": "pwm.object-fit-limits.v1",
+  "development_observation_sha256": [
+    "db0df9bbc375dafc95d49956d4ea5c049e56d866a72d9be0bc3fd773a4d84afa"
+  ],
+  "fit_limits": {
+    "silhouette_iou_min": 0.75,
+    "edge_f1_min": 0.2,
+    "depth_mae_max_m": 0.2,
+    "support_gap_abs_max_m": 0.03,
+    "yaw_margin_min": 0.04,
+    "overlap_pixels_min": 2000
+  },
+  "simplification_limits": {
+    "silhouette_iou_min": 0.9,
+    "edge_f1_min": 0.5,
+    "depth_mae_max_m": 0.08
+  },
+  "calibration": {
+    "case": "webots_single_room",
+    "source_rgb_sha256": "8c1c59833b887073f5b5c20416ee4204c1e21496265c41a7ce49f084ed2183d0",
+    "baseline_run": "spec42-webots-single-probe3-070a62a",
+    "baseline_best_yaw_deg": 315,
+    "baseline_best_silhouette_iou": 0.816796267496112,
+    "baseline_best_edge_f1": 0.28571428571428564,
+    "baseline_best_depth_mae_m": 0.15948450988071758,
+    "baseline_best_support_gap_m": -0.002337746867956181,
+    "baseline_yaw_score_margin": 0.05895150523723924,
+    "note": "Development scene only. Keep these limits fixed for the tabletop heldout scene and vehicle regression. Numeric fit does not replace visual review."
+  }
+}

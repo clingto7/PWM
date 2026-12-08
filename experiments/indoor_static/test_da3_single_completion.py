@@ -23,7 +23,8 @@ class SingleCompletionTest(unittest.TestCase):
             intrinsics=np.eye(3)[None],extrinsics=np.eye(4)[None])
         support = SimpleNamespace(plane=np.array([0,1,0,1.6]),scale=1.0)
         def proxy(mask, *args, **kwargs):
-            return {"floor_support_fraction":0 if mask[:, :10].any() else .1}
+            return {"floor_support_fraction":0 if mask[:, :10].any() else .1,
+                    "dimensions_m": [1, 1, 1]}
         with patch("experiments.indoor_static.da3_single_completion.da3_floor_support.fit_floor_support",return_value=support), \
              patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy.preprocess_rgb",return_value=(rgb,(80,60),(80,60))), \
              patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy.align_mask",side_effect=lambda mask,*_:mask), \
@@ -31,6 +32,25 @@ class SingleCompletionTest(unittest.TestCase):
             selected = discover_objects(rgb,masks,np.array([.99,.9,.95,.9]),prediction,80)
         self.assertEqual([item["index"] for item in selected],[1,3])
         self.assertEqual(selected[0]["truncated_edges"],["bottom"])
+
+    def test_tall_narrow_wall_fragment_is_not_a_movable_object(self):
+        rgb = np.zeros((60, 80, 3), dtype=np.uint8)
+        masks = np.zeros((2, 60, 80), dtype=bool)
+        masks[0, 10:50, 5:15] = True
+        masks[1, 30:55, 35:55] = True
+        prediction = SimpleNamespace(depth=np.zeros((1, 60, 80)),
+            intrinsics=np.eye(3)[None], extrinsics=np.eye(4)[None])
+        support = SimpleNamespace(plane=np.array([0, 1, 0, 1.6]), scale=1.0)
+        def proxy(mask, *args, **kwargs):
+            return {"floor_support_fraction": .1,
+                    "dimensions_m": [1.0, 3.7, 1.4] if mask[:, 5:15].any()
+                                    else [1.6, .85, 1.8]}
+        with patch("experiments.indoor_static.da3_single_completion.da3_floor_support.fit_floor_support", return_value=support), \
+             patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy.preprocess_rgb", return_value=(rgb, (80, 60), (80, 60))), \
+             patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy.align_mask", side_effect=lambda mask, *_: mask), \
+             patch("experiments.indoor_static.da3_single_completion.da3_mask_proxy._proxy", side_effect=proxy):
+            selected = discover_objects(rgb, masks, np.array([.97, .98]), prediction, 80)
+        self.assertEqual([item["index"] for item in selected], [1])
 
     def test_floor_bridge_supports_camera_and_stops_before_far_room(self):
         observed = {(x, z) for x in range(-20, 21) for z in range(36, 44)}

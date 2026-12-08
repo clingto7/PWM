@@ -26,6 +26,8 @@ SCHEMA = "pwm.da3-single-completion.v1"
 CELL_M = 0.1
 MAX_BRIDGE_M = 4.5
 PLAYER_RADIUS_M = 0.18
+STRUCTURAL_SLIVER_MIN_HEIGHT_M = 2.5
+STRUCTURAL_SLIVER_MIN_ASPECT_RATIO = 2.0
 
 
 def sha(path: Path) -> str:
@@ -46,7 +48,9 @@ def discover_objects(rgb: np.ndarray, masks: np.ndarray, scores: np.ndarray,
 
     This uses depth relative to the measured floor, never color, image row, or
     a predetermined number of objects. Planar floor/wall proposals fail the
-    above-floor volume or floor-contact checks. Unsupported or missed objects
+    above-floor volume or floor-contact checks. Tall narrow wall fragments
+    may spuriously touch the fitted floor, so their metric shape is excluded.
+    Unsupported or missed objects
     remain an explicit coverage limitation of the single-view observation.
     """
     h, w = rgb.shape[:2]
@@ -76,6 +80,10 @@ def discover_objects(rgb: np.ndarray, masks: np.ndarray, scores: np.ndarray,
         except ValueError:
             continue
         if probe["floor_support_fraction"] < .05:
+            continue
+        extent_x, extent_y, extent_z = probe["dimensions_m"]
+        if (extent_y >= STRUCTURAL_SLIVER_MIN_HEIGHT_M and
+                extent_y >= STRUCTURAL_SLIVER_MIN_ASPECT_RATIO * max(extent_x, extent_z)):
             continue
         candidates.append({"index": index, "mask": mask, "area": area,
                            "bbox_xyxy_px": [x0, y0, x1, y1],

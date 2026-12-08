@@ -11,6 +11,7 @@ from experiments.scene_pipeline.contracts import (
     create_scene_package, load_scene_package, sha256,
 )
 from experiments.scene_pipeline.case_audit import inspect as inspect_case
+from experiments.scene_pipeline.cohort_audit import inspect as inspect_cohort
 from experiments.scene_pipeline.package_physics import KinematicWorld
 from experiments.scene_pipeline.single_rgb_pipeline import (
     _inventory, _prepare_rgb_input, _same_rgb_pixels, check, run,
@@ -275,6 +276,54 @@ class SingleRgbPipelineTests(unittest.TestCase):
         (output / "proxy24/ledger.json").write_text("{}")
         with self.assertRaisesRegex(ValueError, "inventory differs"):
             inspect_case(output, build_check=self._fake_build_check)
+
+    def test_cohort_counts_failed_inputs_and_distinct_completed_rgb(self):
+        outputs = {}
+        for name, color in (("one", (10, 20, 30)), ("two", (50, 60, 70))):
+            _, image = self._rgb(name, color)
+            output = self.root / f"cohort-{name}"
+            result = run(image, self.da3, self.sam, self.hunyuan,
+                self.actions, output, device="cpu", physics_backend="kinematic",
+                proxy_backend="cpu", proxy_width=64, build_runner=self._fake_build,
+                build_check=self._fake_build_check)
+            self.assertEqual(result["status"], "complete")
+            outputs[name] = output
+        failed = self.root / "cohort-failed"
+        failed.mkdir()
+        cohort = inspect_cohort({"one": outputs["one"], "failed": failed},
+                                build_check=self._fake_build_check)
+        self.assertEqual(cohort["indoor_failed_or_unverifiable_count"], 1)
+        self.assertIn("integrity_error", cohort["cases"]["failed"])
+        self.assertFalse(cohort["automatic_evidence"]["two_distinct_indoor_rgb_complete"])
+        bad_actions = self.root / "bad-actions.json"
+        bad_actions.write_text("{}")
+        failed_pipeline = self.root / "cohort-stage-failed"
+        result = run(outputs["one"].parent / "one/image.png", self.da3,
+            self.sam, self.hunyuan, bad_actions, failed_pipeline, device="cpu",
+            physics_backend="kinematic", proxy_backend="cpu", proxy_width=64,
+            build_runner=self._fake_build, build_check=self._fake_build_check)
+        self.assertEqual(result["status"], "failed")
+        cohort = inspect_cohort({"one": outputs["one"], "failed": failed_pipeline},
+                                build_check=self._fake_build_check)
+        self.assertEqual(cohort["cases"]["failed"]["pipeline_status"], "failed")
+        self.assertEqual(cohort["indoor_failed_or_unverifiable_count"], 1)
+        cohort = inspect_cohort(outputs, build_check=self._fake_build_check)
+        self.assertTrue(cohort["automatic_evidence"]["two_distinct_indoor_rgb_complete"])
+        self.assertTrue(cohort["automatic_evidence"]["all_indoor_proxy24"])
+        self.assertTrue(cohort["automatic_evidence"]["any_indoor_proxy30"])
+        self.assertFalse(cohort["automatic_evidence"]["same_build_revision"])
+        self.assertFalse(cohort["automatic_evidence"]["real_da3_sam_and_hunyuan_providers"])
+        self.assertFalse(cohort["automatic_evidence"]["any_indoor_cuda_proxy_to_v2v"])
+        vehicle_image = Path(__file__).resolve().parents[1] / "first_image/input.jpg"
+        vehicle_output = self.root / "vehicle-cohort"
+        result = run(vehicle_image, self.da3, self.sam, self.hunyuan,
+            self.actions, vehicle_output, device="cpu", physics_backend="kinematic",
+            proxy_backend="cpu", proxy_width=64, build_runner=self._fake_build,
+            build_check=self._fake_build_check)
+        self.assertEqual(result["status"], "complete")
+        cohort = inspect_cohort(outputs, vehicle_output,
+                                build_check=self._fake_build_check)
+        self.assertFalse(cohort["automatic_evidence"]["vehicle_package_and_proxy"])
 
 
 if __name__ == "__main__":

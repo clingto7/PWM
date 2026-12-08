@@ -40,6 +40,7 @@ def _object_details(root: Path) -> dict:
             "stage_status": report["stage_status"],
             "failure_phase": report.get("failure_phase"),
             "failure_reason": report.get("failure_reason"),
+            "model": report.get("model"),
             "original_view_fit": {"status": fit.get("status"),
                                   "best": fit.get("best"),
                                   "yaw_score_margin": fit.get("yaw_score_margin")},
@@ -65,10 +66,17 @@ def inspect(output: Path, *, build_check=None, replay: bool = True,
               "checked_stages": checked["completed_stages"],
               "replay_checked": replay and "physics" in checked["completed_stages"],
               "source_rgb_sha256": pipeline["inputs"].get("rgb_sha256"),
+              "original_rgb_source_sha256": pipeline["inputs"].get("rgb_source_sha256"),
+              "build_revision": None, "observation_implementation": None,
+              "proposal_implementation": None,
               "failure": checked["failure"], "evidence": {}, "evidence_gaps": [],
               "pending_review": ["human scene and motion quality review"]}
     done = set(checked["completed_stages"])
     if "build" in done:
+        chain = json.loads((output / "build/chain.json").read_text())
+        result["build_revision"] = chain.get("revision")
+        result["observation_implementation"] = chain.get("observation_implementation")
+        result["proposal_implementation"] = chain.get("proposal_implementation")
         scene = load_scene_package(output / "build/scene_package/package")
         interaction = scene["interaction"]
         result["evidence"]["package"] = {

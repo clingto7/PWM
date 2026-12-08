@@ -72,8 +72,14 @@ class SingleSceneChainTests(unittest.TestCase):
             result = chain.run(self.rgb, self.da3, self.sam, self.hunyuan, out, "cpu",
                                proposal_provider=self._proposal)
             self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["observation_implementation"], "da3_nested_local")
             self.assertEqual(chain.check(out)["completed_stages"], list(chain.STAGES))
             manifest = json.loads((out / "chain.json").read_text())
+            manifest["observation_implementation"] = "injected_typo"
+            (out / "chain.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "unknown observation implementation"):
+                chain.check(out)
+            manifest["observation_implementation"] = "da3_nested_local"
             manifest["object_outcomes"]["failed"] = 1
             (out / "chain.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "object failure or verification count differs"):
@@ -102,6 +108,21 @@ class SingleSceneChainTests(unittest.TestCase):
             self.assertIn("source rejected", result["failure"]["reason"])
             self.assertEqual(chain.check(out)["completed_stages"],
                              ["observation", "proposals", "completion"])
+
+    def test_injected_observation_provider_is_recorded(self):
+        patches = self._stages()
+        with patch.object(chain, "_stage_check"), patch.object(
+                chain.scene_package_builder, "check", return_value={
+                    "observation_sha256": sha256(self.image)}):
+            for item in patches:
+                item.start()
+            self.addCleanup(lambda: [item.stop() for item in patches])
+            out = self.root / "injected"
+            result = chain.run(self.rgb, self.da3, self.sam, self.hunyuan, out, "cpu",
+                               observation_provider=object(), proposal_provider=self._proposal)
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["observation_implementation"], "injected_provider")
+            self.assertEqual(chain.check(out)["status"], "complete")
 
     def test_proposal_pixels_and_weight_lineage(self):
         proposal = self.root / "proposals.npz"

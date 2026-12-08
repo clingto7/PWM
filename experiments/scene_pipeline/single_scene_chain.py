@@ -108,6 +108,8 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path, hunyuan_weights: Pa
     chain = {"schema": SCHEMA, "status": "running", "current_stage": "input",
              "revision": _revision(), "python": platform.python_version(),
              "device": device,
+             "observation_implementation": ("da3_nested_local" if observation_provider is None
+                                            else "injected_provider"),
              "inputs": {"rgb_dir": str(rgb_dir), "da3_weights": str(da3_weights),
                         "sam_weights": str(sam_weights),
                         "hunyuan_weights": str(hunyuan_weights),
@@ -207,6 +209,8 @@ def check(output: Path) -> dict:
         raise ValueError("SAM weight file changed")
     if chain.get("proposal_implementation") not in ("sam2_1_large_uniform_grid", "injected_provider"):
         raise ValueError("unknown proposal implementation")
+    if chain.get("observation_implementation") not in ("da3_nested_local", "injected_provider"):
+        raise ValueError("unknown observation implementation")
     if not isinstance(chain.get("stages"), dict) or set(chain["stages"]) - set(STAGES) - {"input"}:
         raise ValueError("chain contains unknown stages")
     completed = []

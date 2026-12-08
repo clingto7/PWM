@@ -146,6 +146,8 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
         object_colors.add(color)
         if obj.get("state") not in ("candidate", "verified_movable", "fixed"):
             raise ValueError("invalid object state")
+        if obj.get("visual_mesh") is not None and obj.get("mesh_space") != "entity_local":
+            raise ValueError("object visual mesh must use entity-local coordinates")
         if obj["state"] == "fixed" and (not obj.get("visual_mesh") or not obj.get("collision_mesh") or not obj["evidence"]):
             raise ValueError("fixed object requires complete geometry evidence")
         if obj["state"] == "candidate" and (not obj.get("visual_mesh") or not obj.get("collision_mesh")):

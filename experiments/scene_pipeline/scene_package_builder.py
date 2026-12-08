@@ -120,13 +120,44 @@ def _boundary_mesh(cells: set[tuple[int, int]], plane: list[float], cell_m: floa
                 for sx, sz in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
                     vertices.append(center + axis_x * (sx * half_x) + axis_z * (sz * half_z)
                                     + normal * height)
-            faces.extend(tuple(base + index for index in triangle) for triangle in (
+            faces.extend(tuple(base + index for index in reversed(triangle)) for triangle in (
                 (0, 1, 2), (2, 1, 3), (4, 6, 5), (6, 7, 5),
                 (0, 4, 1), (1, 4, 5), (2, 3, 6), (3, 7, 6),
                 (0, 2, 4), (2, 6, 4), (1, 5, 3), (3, 5, 7)))
     if not faces:
         raise ValueError("trusted interaction cells have no boundary")
     return np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int32)
+
+
+def _localize_obj(source: Path, target: Path, center: list[float]) -> None:
+    """Translate an authenticated world-space extent box into entity-local OBJ."""
+    center_array = np.asarray(center, dtype=np.float64)
+    if center_array.shape != (3,) or not np.isfinite(center_array).all():
+        raise ValueError("invalid object candidate center")
+    lines = []
+    coordinates = []
+    faces = 0
+    for line in source.read_text().splitlines():
+        if line.startswith("v "):
+            parts = line.split()
+            if len(parts) != 4:
+                raise ValueError("object candidate OBJ has unsupported vertices")
+            world = np.asarray([float(value) for value in parts[1:]], dtype=np.float64)
+            if not np.isfinite(world).all():
+                raise ValueError("object candidate OBJ has non-finite vertices")
+            local = world - center_array
+            coordinates.append(local)
+            lines.append(f"v {local[0]:.8g} {local[1]:.8g} {local[2]:.8g}")
+        else:
+            if line.startswith("f "):
+                faces += 1
+            lines.append(line)
+    if not coordinates or not faces:
+        raise ValueError("object candidate OBJ has no mesh")
+    bounds = np.asarray(coordinates).min(axis=0), np.asarray(coordinates).max(axis=0)
+    if np.max(np.abs((bounds[0] + bounds[1]) / 2)) > 1e-3:
+        raise ValueError("object candidate mesh and recorded center disagree")
+    target.write_text("\n".join(lines) + "\n")
 
 
 def _cells(values: object, label: str) -> set[tuple[int, int]]:
@@ -226,13 +257,17 @@ def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
             raise ValueError("object index and record disagree")
         asset = f"meshes/{entry['object_id']}_extent_candidate.obj"
         diagnostic = f"diagnostics/{entry['object_id']}.json"
-        sources[asset] = completion_dir / entry["mesh"]
+        local_mesh = generated / f"{entry['object_id']}_local.obj"
+        _localize_obj(completion_dir / entry["mesh"], local_mesh,
+                      record["proxy"]["center_world_m"])
+        sources[asset] = local_mesh
         sources[diagnostic] = record_path
         objects.append({"id": entry["object_id"], "class": "object",
                         "state": "candidate", "failure_reason": "shape, pose, and collision hull unverified",
                         "position_m": record["proxy"]["center_world_m"],
                         "orientation_xyzw": [0, 0, 0, 1],
                         "visual_mesh": asset, "collision_mesh": None,
+                        "mesh_space": "entity_local",
                         "category_color_rgb": [220, (50 + 61 * index) % 180,
                                                (30 + 97 * index) % 180],
                         "diagnostics": diagnostic,

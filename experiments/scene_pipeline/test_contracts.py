@@ -32,6 +32,7 @@ def scene():
                      "orientation_xyzw": [0, 0, 0, 1],
                      "visual_mesh": "meshes/object_visual.obj",
                      "collision_mesh": "meshes/object_collision.obj",
+                     "mesh_space": "entity_local",
                      "category_color_rgb": [160, 40, 35],
                      "evidence": [{"kind": "inferred", "mesh": "meshes/object_visual.obj",
                                    "observation_sha256": observation_hash,

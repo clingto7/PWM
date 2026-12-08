@@ -52,6 +52,11 @@ def evaluate(pi3_root, diagnostic_root):
     if diagnostic["rgb_sha256"] != info["rgb_sha256"]:
         raise ValueError("Reference and prediction correspond to different RGB images")
     estimate, camera = read_input(pi3_root, scene, info["rgb_sha256"])
+    if "validity_mask" in info:
+        measured = np.load(pi3_root / info["validity_mask"], allow_pickle=False)
+        if measured.dtype != np.bool_ or measured.shape != estimate.shape:
+            raise ValueError("Invalid Pi3 confidence mask")
+        estimate[~measured] = np.nan
     reference, reference_camera = read_input(diagnostic_root, scene, info["rgb_sha256"])
     return {"scene": scene, "rgb_sha256": info["rgb_sha256"],
             "pi3_weights_sha256": info["weights_sha256"], "reference_depth_sha256": diagnostic["depth_sha256"],

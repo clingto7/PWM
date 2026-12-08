@@ -36,7 +36,7 @@ python experiments/fire3d/prepare_webots_diagnostic.py \
     --output "$diagnostic_data/single_image"
 ```
 
-The single-RGB path reads one original JPEG and the Pi3 checkpoint. Set `scene` to one of the two case IDs and `pi3_data` to a separate directory for that case. Pi3 estimates the camera intrinsics and point map. Its output scale remains in model units until assessed independently.
+The single-RGB path reads one original JPEG and the Pi3 checkpoint. Set `scene` to one of the two case IDs and `pi3_data` to a separate directory for that case. Pi3 estimates the camera intrinsics and point map. It fills rejected grid cells from the nearest valid Pi3 point so the perception stage receives one point per image feature. The saved validity mask excludes these fills from depth evaluation. Output scale remains in model units until assessed independently.
 
 ```sh
 PYTHONPATH="$pi3_checkout" python experiments/fire3d/prepare_pi3_rgb.py \

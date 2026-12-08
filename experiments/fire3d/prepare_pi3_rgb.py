@@ -70,8 +70,13 @@ def native_camera_map(points, mask, intrinsics, w, h):
         raise ValueError("No valid points after Pi3 confidence and edge filtering")
     z_up = xyz[..., [0, 2, 1]].copy()
     z_up[..., 2] *= -1
-    z_up[~valid] = np.nan
-    return z_up, k.tolist()
+    # Perception pairs every image patch with one finite grid point. Mirror
+    # the reconstruction loader's nearest-valid fill before perception.
+    if not valid.all():
+        from scipy.ndimage import distance_transform_edt
+        nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        z_up[~valid] = z_up[nearest[0, ~valid], nearest[1, ~valid]]
+    return z_up, k.tolist(), valid
 
 
 def main():
@@ -91,14 +96,17 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         stage = Path(tmp)
         points, mask, k = estimate(args.rgb, args.weights, args.device)
-        points, k = native_camera_map(points, mask, k, w, h)
+        points, k, measured = native_camera_map(points, mask, k, w, h)
         root = stage / "single_image"
         scene = args.rgb.stem
         write_scene(root, scene, args.rgb, w, h, points, k)
+        np.save(root / "pi3_valid.npy", measured, allow_pickle=False)
         (root / "single_image_valid.txt").write_text(scene + "\n")
         info = {"scene": scene, "source": "single RGB, Pi3 local_points",
                 "scale": "model units, metric scale unverified", "device": args.device,
                 "rgb_sha256": hashlib.sha256(args.rgb.read_bytes()).hexdigest(),
+                "validity_mask": "pi3_valid.npy",
+                "nearest_filled_points": int((~measured).sum()),
                 "finite_points": int(np.isfinite(points).all(-1).sum())}
         with args.weights.open("rb") as f:
             digest = hashlib.sha256()

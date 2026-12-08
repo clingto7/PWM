@@ -8,16 +8,55 @@ upstream discovery stage; masked pixels remain unknown here.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
 
-from .contracts import sha256
+try:
+    from .contracts import check_stage, record_stage, sha256
+except ImportError:  # direct script execution
+    from contracts import check_stage, record_stage, sha256
 
 CLASSES = ("floor", "wall", "ceiling")
 CLASS_CODE = {name: index + 1 for index, name in enumerate(CLASSES)}
+
+
+def _supported_region(triangles: np.ndarray, shape: tuple[int, int], label: str) -> np.ndarray:
+    """Keep broad image-anchored patches; small props remain unknown."""
+    height, width = shape
+    occupied = np.zeros(shape, dtype=bool)
+    occupied.ravel()[triangles.reshape(-1)] = True
+    accepted = np.zeros(shape, dtype=bool)
+    visited = np.zeros(shape, dtype=bool)
+    minimum = max(50, int(height * width * (0.08 if label == "ceiling" else 0.04)))
+    for seed_y, seed_x in zip(*np.nonzero(occupied)):
+        if visited[seed_y, seed_x]:
+            continue
+        queue = deque([(int(seed_y), int(seed_x))])
+        visited[seed_y, seed_x] = True
+        component = []
+        while queue:
+            y, x = queue.popleft()
+            component.append((y, x))
+            for yy, xx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= yy < height and 0 <= xx < width and occupied[yy, xx] and not visited[yy, xx]:
+                    visited[yy, xx] = True
+                    queue.append((yy, xx))
+        if len(component) < minimum:
+            continue
+        xs = [x for _, x in component]
+        ys = [y for y, _ in component]
+        if label == "wall" and not (min(xs) <= 1 or max(xs) >= width - 2 or min(ys) <= 1):
+            continue
+        if label == "ceiling" and (min(ys) > 1 or max(xs) - min(xs) < width * 0.5):
+            continue
+        for y, x in component:
+            accepted[y, x] = True
+    return accepted
 
 
 def visible_surfaces(depth: np.ndarray, intrinsics: np.ndarray,
@@ -78,12 +117,16 @@ def visible_surfaces(depth: np.ndarray, intrinsics: np.ndarray,
                 else:
                     continue
                 faces[label].append([y * width + x for y, x in pixels])
-                for y, x in pixels:
-                    coverage[y, x] = CLASS_CODE[label]
-    return points.reshape(-1, 3), {
-        label: np.asarray(triangles, dtype=np.int32).reshape(-1, 3)
-        for label, triangles in faces.items()
-    }, coverage
+    accepted_faces = {}
+    for label, triangles in faces.items():
+        indexed = np.asarray(triangles, dtype=np.int32).reshape(-1, 3)
+        if label in ("wall", "ceiling") and len(indexed):
+            supported = _supported_region(indexed, depth.shape, label)
+            indexed = indexed[np.all(supported.ravel()[indexed], axis=1)]
+        accepted_faces[label] = indexed
+        if len(indexed):
+            coverage.ravel()[indexed.reshape(-1)] = CLASS_CODE[label]
+    return points.reshape(-1, 3), accepted_faces, coverage
 
 
 def write_obj(path: Path, vertices: np.ndarray, faces: np.ndarray) -> None:
@@ -105,6 +148,8 @@ def write_surfaces(output: Path, vertices: np.ndarray,
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise ValueError("surface output must be empty")
+    if not len(faces["floor"]):
+        raise ValueError("structural output requires observed floor")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temp:
         staging = Path(temp)
@@ -133,7 +178,7 @@ def write_surfaces(output: Path, vertices: np.ndarray,
     return result
 
 
-def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) -> dict:
+def _build_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) -> tuple[dict, dict]:
     """Use checked DA3 and automatic object exclusions to build observed surfaces.
 
     The completion stage supplies selected SAM indices. This function never
@@ -148,6 +193,7 @@ def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) ->
 
     da3_dir = Path(da3_dir).resolve()
     completion_dir = Path(completion_dir).resolve()
+    started = time.perf_counter()
     da3_record = da3_observation.check(da3_dir)
     da3_single_completion.check(completion_dir)
     completion = json.loads((completion_dir / "run.json").read_text())
@@ -181,6 +227,7 @@ def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) ->
             excluded |= da3_mask_proxy.align_mask(masks[index], first, final)
         if excluded.shape != prediction.depth[0].shape:
             raise ValueError("aligned object mask does not match DA3 depth")
+    validation_s = time.perf_counter() - started
     support = fit_floor_support(prediction.depth, prediction.intrinsics,
                                 prediction.extrinsics, exclude_masks=excluded[None])
     floor_pixels = np.zeros_like(excluded)
@@ -191,6 +238,7 @@ def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) ->
         scale=support.scale)
     if not len(faces["floor"]):
         raise ValueError("no observed floor triangles remain")
+    geometry_s = time.perf_counter() - started - validation_s
     result = write_surfaces(output, vertices, faces, coverage,
                             observation_sha256=frames[0]["sha256"],
                             lineage={"da3_run_sha256": sha256(da3_dir / "run.json"),
@@ -199,7 +247,37 @@ def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) ->
                                      "selected_sam_indices": selected_indices,
                                      "depth_to_scene_scale": support.scale})
     check_surfaces(output)
-    return result
+    return result, {"validation_s": validation_s, "geometry_s": geometry_s,
+                    "write_and_check_s": time.perf_counter() - started - validation_s - geometry_s}
+
+
+def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) -> dict:
+    """Produce a versioned stage record, retaining failures for later audit."""
+    output = Path(output).resolve()
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("surface output must be empty")
+    started = time.perf_counter()
+    try:
+        result, timing = _build_checked_completion(da3_dir, completion_dir, output)
+        source = {"da3_run_sha256": sha256(Path(da3_dir) / "run.json"),
+                  "completion_run_sha256": sha256(Path(completion_dir) / "run.json"),
+                  "prediction_sha256": sha256(Path(da3_dir) / "prediction.npz")}
+        (output / "source.json").write_text(json.dumps(source, indent=2, sort_keys=True) + "\n")
+        timing["total_s"] = time.perf_counter() - started
+        record_stage(output, "reconstruction", ["source.json"],
+                     ["surfaces.json", *result["files"]],
+                     implementation="metric_da3_visible_structural_surfaces",
+                     version="1", parameters={"surface_classes": list(CLASSES)},
+                     timing_s=timing)
+        check_run(output)
+        return result
+    except Exception as exc:
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "failure.json").write_text(json.dumps({
+            "schema": "pwm.structural-surfaces-failure.v1", "status": "failed",
+            "stage": "reconstruction", "reason": str(exc),
+            "elapsed_s": time.perf_counter() - started}, indent=2, sort_keys=True) + "\n")
+        raise
 
 
 def check_surfaces(output: Path) -> dict:
@@ -214,10 +292,13 @@ def check_surfaces(output: Path) -> dict:
     files = result.get("files")
     if not isinstance(files, dict) or not files:
         raise ValueError("missing structural file hashes")
-    if any(path.is_symlink() or not path.is_file() for path in output.iterdir()):
-        raise ValueError("structural output contains non-file or symlink")
-    actual = {path.name for path in output.iterdir()}
-    if actual != {"surfaces.json", *files}:
+    if any(path.is_symlink() for path in output.rglob("*")):
+        raise ValueError("structural output contains a symlink")
+    actual = {path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_file()}
+    expected = {"surfaces.json", *files}
+    if (output / "source.json").exists() or (output / "stages/reconstruction.json").exists():
+        expected |= {"source.json", "stages/reconstruction.json"}
+    if actual != expected:
         raise ValueError("unexpected structural output files")
     for name, expected in files.items():
         if name != Path(name).name or sha256(output / name) != expected:
@@ -235,6 +316,42 @@ def check_surfaces(output: Path) -> dict:
     return result
 
 
+def check_run(output: Path, da3_dir: Path | None = None,
+              completion_dir: Path | None = None) -> dict:
+    """Check stage lineage; optionally recompute geometry from checked sources."""
+    output = Path(output).resolve()
+    if (output / "failure.json").exists():
+        failure = json.loads((output / "failure.json").read_text())
+        if failure.get("schema") != "pwm.structural-surfaces-failure.v1" or not failure.get("reason"):
+            raise ValueError("invalid structural failure record")
+        return failure
+    result = check_surfaces(output)
+    stage = check_stage(output, "reconstruction")
+    source = json.loads((output / "source.json").read_text())
+    lineage = result.get("lineage")
+    if not isinstance(lineage, dict) or any(source.get(name) != lineage.get(name)
+                                            for name in ("da3_run_sha256", "completion_run_sha256",
+                                                         "prediction_sha256")):
+        raise ValueError("structural source lineage mismatch")
+    if stage["status"] != "complete" or stage["implementation"] != "metric_da3_visible_structural_surfaces":
+        raise ValueError("invalid structural stage implementation")
+    if (da3_dir is None) != (completion_dir is None):
+        raise ValueError("both upstream directories are required for source verification")
+    if da3_dir is not None:
+        da3_dir, completion_dir = Path(da3_dir), Path(completion_dir)
+        for name, path in (("da3_run_sha256", da3_dir / "run.json"),
+                           ("prediction_sha256", da3_dir / "prediction.npz"),
+                           ("completion_run_sha256", completion_dir / "run.json")):
+            if sha256(path) != source[name]:
+                raise ValueError(f"structural upstream source changed: {name}")
+        with tempfile.TemporaryDirectory(prefix="pwm-structural-check-", dir=output.parent) as temp:
+            rebuilt, _ = _build_checked_completion(da3_dir, completion_dir, Path(temp) / "rebuilt")
+            rebuilt_root = Path(temp) / "rebuilt"
+            if rebuilt["files"] != result["files"] or sha256(rebuilt_root / "surfaces.json") != sha256(output / "surfaces.json"):
+                raise ValueError("structural geometry differs from checked upstream sources")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -244,10 +361,12 @@ def main() -> None:
     build.add_argument("output", type=Path)
     check = commands.add_parser("check")
     check.add_argument("output", type=Path)
+    check.add_argument("--da3-dir", type=Path)
+    check.add_argument("--completion-dir", type=Path)
     args = parser.parse_args()
     try:
         result = (run_checked_completion(args.da3_dir, args.completion_dir, args.output)
-                  if args.command == "run" else check_surfaces(args.output))
+                  if args.command == "run" else check_run(args.output, args.da3_dir, args.completion_dir))
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
         parser.exit(2, f"{exc}\n")

@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 from experiments.scene_pipeline.structural_surfaces import (
-    check_surfaces, run_checked_completion, visible_surfaces, write_surfaces,
+    check_run, check_surfaces, run_checked_completion, visible_surfaces, write_surfaces,
 )
 from experiments.scene_pipeline.contracts import sha256
 
@@ -41,15 +41,24 @@ class StructuralSurfaceTests(unittest.TestCase):
                 check_surfaces(output)
 
     def test_excluded_object_and_depth_edge_remain_unknown(self):
-        depth = np.full((12, 12), 3.0)
-        depth[:, 6:] = 5.0
-        k = np.array([[30, 0, 6], [0, 30, 6], [0, 0, 1]])
+        depth = np.full((20, 20), 3.0)
+        depth[:, 10:] = 5.0
+        k = np.array([[30, 0, 10], [0, 30, 10], [0, 0, 1]])
         excluded = np.zeros_like(depth, dtype=bool)
         excluded[4:8, 2:5] = True
         vertices, faces, coverage = visible_surfaces(depth, k, np.zeros_like(excluded), excluded)
         self.assertGreater(len(faces["wall"]), 0)
         self.assertTrue(np.all(coverage[4:8, 2:5] == 0))
         self.assertTrue(all(np.ptp(vertices[triangle, 2]) == 0 for triangle in faces["wall"]))
+
+    def test_isolated_vertical_prop_is_not_called_a_wall(self):
+        depth = np.full((80, 80), np.nan)
+        depth[25:55, 25:55] = 3.0
+        k = np.array([[100, 0, 40], [0, 100, 40], [0, 0, 1]])
+        empty = np.zeros_like(depth, dtype=bool)
+        _, faces, coverage = visible_surfaces(depth, k, empty, empty)
+        self.assertEqual(len(faces["wall"]), 0)
+        self.assertFalse(coverage.any())
 
     def test_write_only_supported_surfaces(self):
         depth = np.full((8, 8), 3.0)
@@ -58,13 +67,10 @@ class StructuralSurfaceTests(unittest.TestCase):
         vertices, faces, coverage = visible_surfaces(depth, k, floor, floor)
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "surfaces"
-            result = write_surfaces(output, vertices, faces, coverage,
-                                    observation_sha256="a" * 64)
-            self.assertEqual(set(result["surfaces"]), {"wall"})
-            self.assertFalse((output / "ceiling_observed.obj").exists())
-            self.assertEqual(json.loads((output / "surfaces.json").read_text())["coverage"]["shape_hw"], [8, 8])
             with self.assertRaisesRegex(ValueError, "requires observed floor"):
-                check_surfaces(output)
+                write_surfaces(output, vertices, faces, coverage,
+                               observation_sha256="a" * 64)
+            self.assertFalse(output.exists())
 
     def test_checked_completion_supplies_object_exclusion(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -103,9 +109,17 @@ class StructuralSurfaceTests(unittest.TestCase):
                  patch("experiments.indoor_objects.da3_mask_proxy.align_mask", side_effect=lambda mask, *_: mask), \
                  patch("experiments.indoor_static.da3_floor_support.fit_floor_support", return_value=support):
                 result = run_checked_completion(da3, completion, root / "surfaces")
+                self.assertEqual(check_run(root / "surfaces", da3, completion)["files"], result["files"])
+                with patch("experiments.indoor_static.da3_floor_support.fit_floor_support",
+                           side_effect=ValueError("no trustworthy floor")):
+                    with self.assertRaisesRegex(ValueError, "no trustworthy floor"):
+                        run_checked_completion(da3, completion, root / "failed")
             self.assertEqual(result["lineage"]["selected_sam_indices"], [0])
             self.assertGreater(result["surfaces"]["floor"]["triangles"], 100)
             self.assertTrue(np.all(np.load(root / "surfaces/coverage.npy")[20:30, 20:30] == 0))
+            stage = json.loads((root / "surfaces/stages/reconstruction.json").read_text())
+            self.assertIn("geometry_s", stage["timing_s"])
+            self.assertEqual(check_run(root / "failed")["status"], "failed")
 
 
 if __name__ == "__main__":

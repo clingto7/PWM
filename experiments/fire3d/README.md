@@ -28,6 +28,28 @@ fire3d infer --dataset single_image --scene-id 003025 --data-root "$official_dat
 
 For an isolated A800 installation, apply `patches/flexgemm-build-cache.patch` to a local build copy of FlexGEMM at `6dd94a859c26ee8246888502eada3dd8ad85532e`. Set `FLEX_GEMM_AUTOTUNE_CACHE_PATH` to an absolute JSON path inside the assigned workspace for both wheel building and inference. The patch makes the installer honor the same cache setting as the published runtime.
 
+The A800 environment uses Python 3.10.20, PyTorch 2.7.1+cu128, CUDA Toolkit 12.8 and cuDNN 9.7.1. From the experiment directory containing `upstream/`, `envs/` and `cache/`, select the installed environment and its caches in a new shell.
+
+```sh
+export PATH="$PWD/envs/fire3d/bin:$PATH" PYTHONNOUSERSITE=1
+export CUDA_HOME="$PWD/envs/fire3d" TORCH_HOME="$PWD/cache/torch"
+export XDG_CACHE_HOME="$PWD/cache/xdg" TRITON_CACHE_DIR="$PWD/cache/triton"
+export MPLCONFIGDIR="$PWD/cache/matplotlib" TMPDIR="$PWD/tmp"
+export FLEX_GEMM_AUTOTUNE_CACHE_PATH="$PWD/cache/flex_gemm/autotune_cache.json"
+```
+
+Once the perception checkpoint and DINO weights pass their release checksums, the upstream driver can run the detector while reconstruction weights are still downloading. Use the allocated GPU and absolute paths for `official_data` and `run_dir`.
+
+```sh
+(cd upstream && python eval/unified_percept_recon.py \
+    --dataset single_image --scene-id 003025 \
+    --protocol configs/inference/fire3d_single_image_v1.json \
+    --protocol-input-root "$official_data/single_image" --gpu "$gpu" \
+    --output-root "$run_dir" --skip-reconstruction --skip-render)
+```
+
+At the pinned revision this diagnostic can exit with status 2 after successful perception. The driver labels the scene `recon_skipped` and omits that label from its final success count. Check that the perception stage in `resolved_protocol.json` exited with 0 and that the scene has `oriented_bboxes.json`, `raw_oriented_bboxes.json` and `point_instance_masks.pkl`. Once all weights are verified, resume the full `fire3d infer` command with the same input, output root and `--skip-existing` to reuse the detector outputs.
+
 ## PWM inputs
 
 Run the following commands from the PWM experiment checkout. Each FIRE3D data root contains a child named `single_image`. The Webots diagnostic accepts the original capture directories with paired RGB and depth, checks the JPEG hashes against the PWM input manifest, and uses the level cameras of the two indoor scenes.

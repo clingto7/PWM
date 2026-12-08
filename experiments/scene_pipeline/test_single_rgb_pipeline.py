@@ -9,6 +9,7 @@ from experiments.indoor_static import da3_observation
 from experiments.scene_pipeline.contracts import (
     create_scene_package, load_scene_package, sha256,
 )
+from experiments.scene_pipeline.case_audit import inspect as inspect_case
 from experiments.scene_pipeline.package_physics import KinematicWorld
 from experiments.scene_pipeline.single_rgb_pipeline import (
     _inventory, _prepare_rgb_input, _same_rgb_pixels, check, run,
@@ -120,6 +121,9 @@ class SingleRgbPipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["current_stage"], "input")
         self.assertEqual(check(output, build_check=self._fake_build_check)["status"], "failed")
+        audited = inspect_case(output, build_check=self._fake_build_check)
+        self.assertEqual(audited["pipeline_status"], "failed")
+        self.assertEqual(audited["evidence"], {})
 
     def test_build_audit_failure_remains_a_failed_top_level_run(self):
         rgb_dir, _ = self._rgb("audit-room", (10, 20, 30))
@@ -219,6 +223,28 @@ class SingleRgbPipelineTests(unittest.TestCase):
         transparent_output.mkdir()
         with self.assertRaisesRegex(ValueError, "transparency"):
             _prepare_rgb_input(transparent, transparent_output, 90)
+
+    def test_case_audit_reports_checked_evidence_and_unavailable_stages(self):
+        rgb_dir, image = self._rgb("audit-evidence", (30, 40, 50))
+        output = self.root / "case-evidence"
+        result = run(image, self.da3, self.sam, self.hunyuan,
+            self.actions, output, device="cpu", physics_backend="kinematic",
+            proxy_backend="cpu", proxy_width=64, build_runner=self._fake_build,
+            build_check=self._fake_build_check)
+        self.assertEqual(result["status"], "complete")
+        before = _inventory(output)
+        audited = inspect_case(output, build_check=self._fake_build_check)
+        self.assertEqual(before, _inventory(output))
+        self.assertEqual(audited["evidence"]["structure"]["status"], "unavailable")
+        self.assertEqual(audited["evidence"]["physics"]["backend"],
+                         KinematicWorld.name)
+        self.assertEqual(audited["evidence"]["proxy24"]["fps"], 24)
+        self.assertEqual(audited["evidence"]["proxy30"]["fps"], 30)
+        self.assertTrue(audited["replay_checked"])
+        self.assertIn("EdenLive output unavailable", audited["pending_review"])
+        (output / "proxy24/ledger.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            inspect_case(output, build_check=self._fake_build_check)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,56 @@
+# FIRE3D indoor reconstruction trial
+
+Run the official single-image protocol on release example `003025` first. The PWM cases are `webots_single_room` and `webots_tabletop_room`. Give each scene and input source its own run directory. Keep the experiment branch and revision in the output path.
+
+| Input | Repository or artifact | Pinned revision |
+|---|---|---|
+| FIRE3D code | xiahongchi/Fire3D | `2368dd2f3909120cf90bbf8a17807abe9c41e600` |
+| FIRE3D weights | hongchi/Fire3D model | `84d4246ba2a0f47c8b93fd9dd65a67d354afd668` |
+| Release sample | hongchi/Fire3D dataset | `fb1881eb65bf327d64a43abf798691e99f736036` |
+| Pi3 code | yyfz/Pi3 | `a65e87ee9fb84ee4fd7a15ff8d8a26d16119da99` |
+| Pi3 weights | yyfz233/Pi3 model.safetensors | `ae722e7039287d0c8fde9f11f197f804f44b510c` |
+
+The FIRE3D release downloader verifies each file against its manifest. The model manifest SHA-256 is `49ff39f2017ae754b9276d4a09e87016a47a11df9de10bccdd5567a73e510bea`. The Pi3 weight SHA-256 is `33580e4702ac671558aedeab1148fd08118f7ce45bdbeb99f3e3cf340062875d`.
+
+## Release sample
+
+Use an isolated install of the pinned FIRE3D checkout. Set `official_data` to the data destination, `run_dir` to a fresh output directory, and `gpu` to the allocated device. The upstream tools resolve model files under `checkpoints/Fire3D` in their checkout.
+
+```sh
+fire3d download --models --model-revision 84d4246ba2a0f47c8b93fd9dd65a67d354afd668
+fire3d download --data --dataset single_image --scene-id 003025 \
+    --data-revision fb1881eb65bf327d64a43abf798691e99f736036 --data-root "$official_data"
+fire3d infer --dataset single_image --scene-id 003025 --data-root "$official_data" \
+    --gpu "$gpu" --output-root "$run_dir" --skip-render
+```
+
+`--skip-render` performs perception and mesh reconstruction. The separate upstream rendering step requires Blender. Inspect `summary.json`, the stage logs, and `resolved_protocol.json` in the run directory.
+
+## PWM inputs
+
+Run the following commands from the PWM experiment checkout. Each FIRE3D data root contains a child named `single_image`. The Webots diagnostic accepts the original capture directories with paired RGB and depth, checks the JPEG hashes against the PWM input manifest, and uses the level cameras of the two indoor scenes.
+
+```sh
+python experiments/fire3d/prepare_webots_diagnostic.py \
+    --single "$single_capture" --tabletop "$tabletop_capture" \
+    --output "$diagnostic_data/single_image"
+```
+
+The single-RGB path reads one original JPEG and the Pi3 checkpoint. Set `scene` to one of the two case IDs and `pi3_data` to a separate directory for that case. Pi3 estimates the camera intrinsics and point map. Its output scale remains in model units until assessed independently.
+
+```sh
+PYTHONPATH="$pi3_checkout" python experiments/fire3d/prepare_pi3_rgb.py \
+    "experiments/scene_pipeline/inputs/$scene.jpg" --weights "$pi3_weights" \
+    --device cpu --output "$pi3_data/single_image"
+```
+
+Set `case_data` to the diagnostic or Pi3 data root. Use a fresh `run_dir` for each invocation. The same inference command accepts either source.
+
+```sh
+fire3d infer --dataset single_image --scene-id "$scene" --data-root "$case_data" \
+    --gpu "$gpu" --output-root "$run_dir" --skip-render
+python experiments/fire3d/audit_composition.py \
+    "$run_dir/reconstruction/$scene/appearance"
+```
+
+The composition audit checks the assembled GLB against its canonical instance meshes and recorded world poses. It reports the background and individual foreground candidates. Physical acceptance additionally requires evidence for the floor, trustworthy interaction boundary, separate collision bodies, and an actual contact replay.

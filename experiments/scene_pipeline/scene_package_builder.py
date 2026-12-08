@@ -263,6 +263,7 @@ def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
         candidates.append({"id": f"{label}-candidate-0", "class_guess": label,
                            "classification_status": "candidate", "fixed": False,
                            "visual_mesh": asset, "collision_mesh": None,
+                           "category_color_rgb": WALL_COLOR if label == "wall" else CEILING_COLOR,
                            "evidence": [{"kind": "observed", "mesh": asset,
                                          "observation_sha256": observation_hash}]})
     objects = []

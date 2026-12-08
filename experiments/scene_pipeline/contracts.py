@@ -136,6 +136,17 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
                     item.get("mesh") != candidate["visual_mesh"] or
                     item.get("observation_sha256") != observation_hash for item in evidence)):
             raise ValueError("candidate requires source-bound observed geometry")
+        candidate_color = candidate.get("category_color_rgb")
+        if candidate_color is not None:
+            if (not isinstance(candidate_color, list) or len(candidate_color) != 3 or
+                    any(type(value) is not int or not 0 <= value <= 255
+                        for value in candidate_color)):
+                raise ValueError("invalid candidate category color")
+            category = candidate["class_guess"]
+            color = tuple(candidate_color)
+            if category in colors_by_class and colors_by_class[category] != color:
+                raise ValueError("one structural class must use one proxy color")
+            colors_by_class[category] = color
     for obj in objects:
         if not isinstance(obj, dict) or obj.get("class") != "object":
             raise ValueError("invalid independent object")

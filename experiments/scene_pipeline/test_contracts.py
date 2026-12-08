@@ -80,6 +80,13 @@ class ScenePackageContractTests(unittest.TestCase):
         self.assertEqual(load_scene_package(self.root / "package")["objects"][0]["failure_reason"],
                          "mesh generation failed")
 
+    def test_fixed_object_requires_geometry(self):
+        value = scene()
+        value["objects"][0].update({"state": "fixed", "visual_mesh": None,
+                                     "collision_mesh": None, "evidence": []})
+        with self.assertRaisesRegex(ValueError, "fixed object requires"):
+            create_scene_package(self.root / "package", value, self.sources)
+
     def test_proxy_colors_must_distinguish_entities(self):
         value = scene()
         value["objects"][0]["category_color_rgb"] = value["surfaces"][0]["category_color_rgb"]
@@ -91,6 +98,25 @@ class ScenePackageContractTests(unittest.TestCase):
         missing["meshes/object_collision.obj"] = self.root / "absent.obj"
         with self.assertRaisesRegex(ValueError, "missing or symlinked"):
             create_scene_package(self.root / "package", scene(), missing)
+        self.assertFalse((self.root / "package").exists())
+
+    def test_copy_failure_leaves_output_available_for_retry(self):
+        from unittest.mock import patch
+        import shutil as shutil_module
+
+        original = shutil_module.copyfile
+        calls = 0
+
+        def fail_second(source, target):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated copy failure")
+            return original(source, target)
+
+        with patch("experiments.scene_pipeline.contracts.shutil.copyfile", side_effect=fail_second):
+            with self.assertRaisesRegex(OSError, "simulated copy failure"):
+                create_scene_package(self.root / "package", scene(), self.sources)
         self.assertFalse((self.root / "package").exists())
 
     def test_stage_records_failure_and_detects_changed_input(self):

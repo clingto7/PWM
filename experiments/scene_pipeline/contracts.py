@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import shutil
+import tempfile
 from pathlib import Path, PurePosixPath
 
 SCENE_SCHEMA = "pwm.scene-package.v1"
@@ -122,6 +123,8 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
         object_colors.add(color)
         if obj.get("state") not in ("candidate", "verified_movable", "fixed"):
             raise ValueError("invalid object state")
+        if obj["state"] == "fixed" and (not obj.get("visual_mesh") or not obj.get("collision_mesh") or not obj["evidence"]):
+            raise ValueError("fixed object requires complete geometry evidence")
         if obj["state"] == "candidate" and (not obj.get("visual_mesh") or not obj.get("collision_mesh")):
             if not isinstance(obj.get("failure_reason"), str) or not obj["failure_reason"]:
                 raise ValueError("incomplete candidate requires a failure reason")
@@ -193,18 +196,20 @@ def create_scene_package(root: Path, scene: dict, sources: dict[str, Path]) -> P
         source = Path(source)
         if source.is_symlink() or not source.is_file():
             raise ValueError(f"missing or symlinked source asset: {name}")
-    root.mkdir(parents=True, exist_ok=True)
-    copied = {}
-    for name, source in sources.items():
-        source = Path(source)
-        target = root / _relative(name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        copied[name] = sha256(target)
-    (root / "scene.json").write_text(json.dumps(scene, indent=2, sort_keys=True) + "\n")
-    manifest = {"schema": SCENE_SCHEMA, "scene_sha256": sha256(root / "scene.json"),
-                "assets": copied}
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}-", dir=root.parent) as staging_name:
+        staging = Path(staging_name)
+        copied = {}
+        for name, source in sources.items():
+            target = staging / _relative(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(source), target)
+            copied[name] = sha256(target)
+        (staging / "scene.json").write_text(json.dumps(scene, indent=2, sort_keys=True) + "\n")
+        manifest = {"schema": SCENE_SCHEMA, "scene_sha256": sha256(staging / "scene.json"),
+                    "assets": copied}
+        (staging / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        load_scene_package(staging)
+        staging.replace(root)
     load_scene_package(root)
     return root
 

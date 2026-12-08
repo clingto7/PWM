@@ -1,0 +1,18 @@
+diff --git a/setup.py b/setup.py
+index 998ccf6..6503697 100644
+--- a/setup.py
++++ b/setup.py
+@@ -92,9 +92,11 @@ def _deep_merge(base, override):
+         return merged
+     return override
+ 
+-os.makedirs(os.path.expanduser("~/.flex_gemm"), exist_ok=True)
+ src_cache_path = os.path.join(ROOT, "autotune_cache.json")
+-dst_cache_path = os.path.expanduser("~/.flex_gemm/autotune_cache.json")
++dst_cache_path = os.environ.get(
++    "FLEX_GEMM_AUTOTUNE_CACHE_PATH", os.path.expanduser("~/.flex_gemm/autotune_cache.json")
++)
++os.makedirs(os.path.dirname(os.path.abspath(dst_cache_path)), exist_ok=True)
+ 
+ with open(src_cache_path, "r") as f:
+     src_cache = json.load(f)

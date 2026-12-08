@@ -26,6 +26,8 @@ fire3d infer --dataset single_image --scene-id 003025 --data-root "$official_dat
 
 `--skip-render` performs perception and mesh reconstruction. The separate upstream rendering step requires Blender. Inspect `summary.json`, the stage logs, and `resolved_protocol.json` in the run directory.
 
+For an isolated A800 installation, apply `patches/flexgemm-build-cache.patch` to a local build copy of FlexGEMM at `6dd94a859c26ee8246888502eada3dd8ad85532e`. Set `FLEX_GEMM_AUTOTUNE_CACHE_PATH` to an absolute JSON path inside the assigned workspace for both wheel building and inference. The patch makes the installer honor the same cache setting as the published runtime.
+
 ## PWM inputs
 
 Run the following commands from the PWM experiment checkout. Each FIRE3D data root contains a child named `single_image`. The Webots diagnostic accepts the original capture directories with paired RGB and depth, checks the JPEG hashes against the PWM input manifest, and uses the level cameras of the two indoor scenes.

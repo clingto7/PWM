@@ -1,4 +1,3 @@
-import json
 import shutil
 import tempfile
 import unittest
@@ -10,26 +9,32 @@ from experiments.scene_pipeline.contracts import (
 
 
 def scene():
+    observation_hash = "a" * 64
     return {
         "schema": SCENE_SCHEMA,
+        "observation_sha256": observation_hash,
         "coordinates": {"x": "right", "y": "up", "z": "forward", "unit": "meter"},
         "camera": {"position_m": [0, 1.6, 0], "orientation_xyzw": [0, 0, 0, 1],
                    "intrinsics_fx_fy_cx_cy": [300, 300, 160, 120],
                    "image_size_wh": [320, 240]},
         "initial_player": {"position_m": [0, 0.9, 0], "orientation_xyzw": [0, 0, 0, 1]},
-        "interaction": {"boundary_mesh": "meshes/boundary.obj"},
+        "interaction": {"boundary_mesh": "meshes/boundary.obj",
+                        "unknown_region_mesh": "meshes/unknown.obj"},
         "surfaces": [{"id": "floor-0", "class": "floor", "fixed": True,
                       "visual_mesh": "meshes/floor_visual.obj",
                       "collision_mesh": "meshes/floor_collision.obj",
                       "category_color_rgb": [75, 120, 80],
-                      "evidence": [{"kind": "observed", "mesh": "meshes/floor_visual.obj"}]}],
+                      "evidence": [{"kind": "observed", "mesh": "meshes/floor_visual.obj",
+                                    "observation_sha256": observation_hash}]}],
         "objects": [{"id": "object-0", "class": "object", "state": "candidate",
                      "fit_verified": False, "position_m": [0, 0.5, 2],
                      "orientation_xyzw": [0, 0, 0, 1],
                      "visual_mesh": "meshes/object_visual.obj",
                      "collision_mesh": "meshes/object_collision.obj",
                      "category_color_rgb": [160, 40, 35],
-                     "evidence": [{"kind": "inferred", "mesh": "meshes/object_visual.obj"}]}],
+                     "evidence": [{"kind": "inferred", "mesh": "meshes/object_visual.obj",
+                                   "observation_sha256": observation_hash,
+                                   "method": "bounded extent prior"}]}],
     }
 
 
@@ -39,7 +44,7 @@ class ScenePackageContractTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.sources = {}
-        for name in ("boundary", "floor_visual", "floor_collision",
+        for name in ("boundary", "unknown", "floor_visual", "floor_collision",
                      "object_visual", "object_collision"):
             path = self.root / f"source_{name}.obj"
             path.write_text("v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n")
@@ -67,11 +72,26 @@ class ScenePackageContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verified fit"):
             create_scene_package(self.root / "package", value, self.sources)
 
+    def test_failed_candidate_is_preserved_without_meshes(self):
+        value = scene()
+        value["objects"][0].update({"visual_mesh": None, "collision_mesh": None,
+                                     "evidence": [], "failure_reason": "mesh generation failed"})
+        create_scene_package(self.root / "package", value, self.sources)
+        self.assertEqual(load_scene_package(self.root / "package")["objects"][0]["failure_reason"],
+                         "mesh generation failed")
+
     def test_proxy_colors_must_distinguish_entities(self):
         value = scene()
         value["objects"][0]["category_color_rgb"] = value["surfaces"][0]["category_color_rgb"]
         with self.assertRaisesRegex(ValueError, "colors must distinguish"):
             create_scene_package(self.root / "package", value, self.sources)
+
+    def test_invalid_source_leaves_output_available_for_retry(self):
+        missing = dict(self.sources)
+        missing["meshes/object_collision.obj"] = self.root / "absent.obj"
+        with self.assertRaisesRegex(ValueError, "missing or symlinked"):
+            create_scene_package(self.root / "package", scene(), missing)
+        self.assertFalse((self.root / "package").exists())
 
     def test_stage_records_failure_and_detects_changed_input(self):
         run = self.root / "run"

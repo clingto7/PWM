@@ -88,62 +88,91 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
     if not isinstance(scene.get("interaction"), dict):
         raise ValueError("missing interaction extent")
     _mesh_ref(scene["interaction"].get("boundary_mesh"), assets, "interaction boundary")
+    _mesh_ref(scene["interaction"].get("unknown_region_mesh"), assets, "unknown region")
+    observation_hash = scene.get("observation_sha256")
+    if not isinstance(observation_hash, str) or len(observation_hash) != 64 or any(
+        digit not in "0123456789abcdef" for digit in observation_hash
+    ):
+        raise ValueError("missing observation lineage")
     surfaces = scene.get("surfaces")
     objects = scene.get("objects")
     if not isinstance(surfaces, list) or not isinstance(objects, list):
         raise ValueError("scene requires surface and object lists")
     seen = set()
-    colors = set()
+    colors_by_class = {}
+    object_colors = set()
     for surface in surfaces:
         if not isinstance(surface, dict) or surface.get("class") not in SURFACE_CLASSES:
             raise ValueError("invalid structural surface")
-        _entity(surface, assets, seen)
+        _entity(surface, assets, seen, observation_hash)
         color = tuple(surface["category_color_rgb"])
-        if color in colors:
-            raise ValueError("proxy colors must distinguish entities")
-        colors.add(color)
+        category = surface["class"]
+        if category in colors_by_class and colors_by_class[category] != color:
+            raise ValueError("one structural class must use one proxy color")
+        colors_by_class[category] = color
         if surface.get("fixed") is not True:
             raise ValueError("structural surface must be fixed")
     for obj in objects:
         if not isinstance(obj, dict) or obj.get("class") != "object":
             raise ValueError("invalid independent object")
-        _entity(obj, assets, seen)
+        _entity(obj, assets, seen, observation_hash, require_mesh=False)
         color = tuple(obj["category_color_rgb"])
-        if color in colors:
-            raise ValueError("proxy colors must distinguish entities")
-        colors.add(color)
+        if color in object_colors:
+            raise ValueError("proxy colors must distinguish objects")
+        object_colors.add(color)
         if obj.get("state") not in ("candidate", "verified_movable", "fixed"):
             raise ValueError("invalid object state")
-        if obj["state"] == "verified_movable" and not obj.get("fit_verified"):
-            raise ValueError("movable object lacks verified fit")
+        if obj["state"] == "candidate" and (not obj.get("visual_mesh") or not obj.get("collision_mesh")):
+            if not isinstance(obj.get("failure_reason"), str) or not obj["failure_reason"]:
+                raise ValueError("incomplete candidate requires a failure reason")
         _finite(obj.get("position_m"), 3, "object position")
         _finite(obj.get("orientation_xyzw"), 4, "object orientation")
         if abs(sum(v * v for v in obj["orientation_xyzw"]) - 1) > 1e-3:
             raise ValueError("object orientation must be unit length")
         if obj["state"] == "verified_movable":
+            if not obj.get("visual_mesh") or not obj.get("collision_mesh"):
+                raise ValueError("movable object requires visual and collision geometry")
+            fit = obj.get("fit")
+            if not isinstance(fit, dict) or fit.get("passed") is not True or fit.get("orientation_checked") is not True:
+                raise ValueError("movable object lacks verified fit")
+            for key in ("silhouette_iou", "depth_mae_m", "support_gap_m"):
+                value = fit.get(key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError(f"missing fit measurement: {key}")
+            if not 0 <= fit["silhouette_iou"] <= 1 or fit["depth_mae_m"] < 0:
+                raise ValueError("invalid fit measurement")
+            _mesh_ref(fit.get("diagnostics"), assets, "fit diagnostics")
             mass = obj.get("mass_kg")
             if isinstance(mass, bool) or not isinstance(mass, (int, float)) or not math.isfinite(mass) or mass <= 0:
                 raise ValueError("movable object requires positive mass")
     if not any(surface["class"] == "floor" for surface in surfaces):
         raise ValueError("scene requires a supported floor")
+    if len(set(colors_by_class.values())) != len(colors_by_class) or object_colors & set(colors_by_class.values()):
+        raise ValueError("proxy colors must distinguish classes and objects")
 
 
-def _entity(entity: dict, assets: set[str], seen: set[str]) -> None:
+def _entity(entity: dict, assets: set[str], seen: set[str], observation_hash: str,
+            *, require_mesh: bool = True) -> None:
     entity_id = entity.get("id")
     if not isinstance(entity_id, str) or not entity_id or entity_id in seen:
         raise ValueError("entity IDs must be unique nonempty strings")
     seen.add(entity_id)
     for key in ("visual_mesh", "collision_mesh"):
-        _mesh_ref(entity.get(key), assets, key)
-    if entity["visual_mesh"] == entity["collision_mesh"]:
+        if entity.get(key) is not None or require_mesh:
+            _mesh_ref(entity.get(key), assets, key)
+    if entity.get("visual_mesh") is not None and entity.get("visual_mesh") == entity.get("collision_mesh"):
         raise ValueError("visual and collision geometry must be separate assets")
     evidence = entity.get("evidence")
-    if not isinstance(evidence, list) or not evidence:
+    if not isinstance(evidence, list) or (require_mesh and not evidence):
         raise ValueError("entity requires geometry evidence")
     for region in evidence:
         if not isinstance(region, dict) or region.get("kind") not in EVIDENCE:
             raise ValueError("invalid geometry evidence")
         _mesh_ref(region.get("mesh"), assets, "evidence mesh")
+        if region.get("observation_sha256") != observation_hash:
+            raise ValueError("geometry evidence has no source lineage")
+        if region["kind"] == "inferred" and not region.get("method"):
+            raise ValueError("inferred geometry requires a method")
     if not isinstance(entity.get("category_color_rgb"), list):
         raise ValueError("missing proxy category color")
     color = entity["category_color_rgb"]
@@ -157,14 +186,17 @@ def create_scene_package(root: Path, scene: dict, sources: dict[str, Path]) -> P
     if root.exists() and any(root.iterdir()):
         raise ValueError("scene package output must be empty")
     validate_scene(scene, set(sources))
-    root.mkdir(parents=True, exist_ok=True)
-    copied = {}
     for name, source in sources.items():
+        _relative(name)
         if name in ("scene.json", "manifest.json"):
             raise ValueError("asset name conflicts with package metadata")
         source = Path(source)
         if source.is_symlink() or not source.is_file():
             raise ValueError(f"missing or symlinked source asset: {name}")
+    root.mkdir(parents=True, exist_ok=True)
+    copied = {}
+    for name, source in sources.items():
+        source = Path(source)
         target = root / _relative(name)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)

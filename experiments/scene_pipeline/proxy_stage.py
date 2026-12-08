@@ -89,7 +89,7 @@ def _check_video_pixels(video: Path, rgb_directory: Path, width: int,
                         height: int, frames: int) -> None:
     process = subprocess.Popen([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-i", str(video), "-fps_mode", "passthrough", "-f", "rawvideo",
+        "-i", str(video), "-f", "rawvideo",
         "-pix_fmt", "rgb24", "pipe:1"], stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL)
     frame_bytes = width * height * 3

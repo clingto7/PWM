@@ -1,16 +1,20 @@
 import json
+import os
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
+from PIL import Image
 
 from experiments.scene_pipeline.contracts import create_scene_package, record_stage
 from experiments.scene_pipeline.package_physics import KinematicWorld, run as run_physics
 from experiments.scene_pipeline.proxy_geometry import CpuProxyScene, ProxyScene, _near_clipped, read_obj
-from experiments.scene_pipeline.proxy_stage import check, run, sample_steps
+from experiments.scene_pipeline.proxy_stage import _check_video_pixels, _encode, check, run, sample_steps
 from experiments.scene_pipeline.test_contracts import scene
 
 
@@ -144,6 +148,30 @@ class PackageProxyTests(unittest.TestCase):
                      parameters=stage["parameters"], timing_s=stage["timing_s"])
         with self.assertRaisesRegex(ValueError, "video pixel mismatch"):
             check(output)
+
+    def test_video_pixel_check_accepts_ffmpeg_without_sync_flags(self):
+        frames = self.root / "frames"
+        frames.mkdir()
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        rgb[:, :16] = [220, 50, 30]
+        rgb[:, 16:] = [100, 200, 40]
+        for index in range(2):
+            Image.fromarray(rgb).save(frames / f"{index:06d}.png")
+        ffmpeg = shutil.which("ffmpeg")
+        wrapper_dir = self.root / "legacy-bin"
+        wrapper_dir.mkdir()
+        wrapper = wrapper_dir / "ffmpeg"
+        wrapper.write_text("#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  [ \"$arg\" = '-fps_mode' ] && exit 97\n"
+            "  [ \"$arg\" = '-vsync' ] && exit 97\n"
+            "done\n"
+            f"exec {shlex.quote(ffmpeg)} \"$@\"\n")
+        wrapper.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{wrapper_dir}:{os.environ['PATH']}"}):
+            video = self.root / "legacy.mp4"
+            _encode(frames, 24, video)
+            _check_video_pixels(video, frames, 32, 32, 2)
 
 
 if __name__ == "__main__":

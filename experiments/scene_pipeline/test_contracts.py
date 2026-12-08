@@ -19,7 +19,8 @@ def scene():
                    "image_size_wh": [320, 240]},
         "initial_player": {"position_m": [0, 0.9, 0], "orientation_xyzw": [0, 0, 0, 1]},
         "interaction": {"boundary_mesh": "meshes/boundary.obj",
-                        "unknown_region_mesh": "meshes/unknown.obj"},
+                        "unknown_region_mesh": "meshes/unknown.obj",
+                        "unknown_color_rgb": [10, 10, 18]},
         "surfaces": [{"id": "floor-0", "class": "floor", "fixed": True,
                       "visual_mesh": "meshes/floor_visual.obj",
                       "collision_mesh": "meshes/floor_collision.obj",
@@ -92,6 +93,23 @@ class ScenePackageContractTests(unittest.TestCase):
         value["objects"][0]["category_color_rgb"] = value["surfaces"][0]["category_color_rgb"]
         with self.assertRaisesRegex(ValueError, "colors must distinguish"):
             create_scene_package(self.root / "package", value, self.sources)
+
+    def test_unverified_wall_is_kept_out_of_fixed_surfaces(self):
+        value = scene()
+        value["surface_candidates"] = [{
+            "id": "wall-candidate-0", "class_guess": "wall",
+            "classification_status": "candidate", "fixed": False,
+            "visual_mesh": "meshes/wall_candidate.obj", "collision_mesh": None,
+            "evidence": [{"kind": "observed", "mesh": "meshes/wall_candidate.obj",
+                          "observation_sha256": "a" * 64}],
+        }]
+        wall = self.root / "source_wall_candidate.obj"
+        wall.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+        self.sources["meshes/wall_candidate.obj"] = wall
+        create_scene_package(self.root / "package", value, self.sources)
+        loaded = load_scene_package(self.root / "package")
+        self.assertEqual(len(loaded["surfaces"]), 1)
+        self.assertIsNone(loaded["surface_candidates"][0]["collision_mesh"])
 
     def test_invalid_source_leaves_output_available_for_retry(self):
         missing = dict(self.sources)

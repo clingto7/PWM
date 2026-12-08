@@ -89,16 +89,23 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
     if not isinstance(scene.get("interaction"), dict):
         raise ValueError("missing interaction extent")
     _mesh_ref(scene["interaction"].get("boundary_mesh"), assets, "interaction boundary")
-    _mesh_ref(scene["interaction"].get("unknown_region_mesh"), assets, "unknown region")
+    unknown_mesh = scene["interaction"].get("unknown_region_mesh")
+    if unknown_mesh is not None:
+        _mesh_ref(unknown_mesh, assets, "unknown region")
+    unknown_color = scene["interaction"].get("unknown_color_rgb")
+    if (not isinstance(unknown_color, list) or len(unknown_color) != 3 or
+            any(type(value) is not int or not 0 <= value <= 255 for value in unknown_color)):
+        raise ValueError("unknown region needs a distinct background color")
     observation_hash = scene.get("observation_sha256")
     if not isinstance(observation_hash, str) or len(observation_hash) != 64 or any(
         digit not in "0123456789abcdef" for digit in observation_hash
     ):
         raise ValueError("missing observation lineage")
     surfaces = scene.get("surfaces")
+    surface_candidates = scene.get("surface_candidates", [])
     objects = scene.get("objects")
-    if not isinstance(surfaces, list) or not isinstance(objects, list):
-        raise ValueError("scene requires surface and object lists")
+    if not isinstance(surfaces, list) or not isinstance(surface_candidates, list) or not isinstance(objects, list):
+        raise ValueError("scene requires surface, candidate, and object lists")
     seen = set()
     colors_by_class = {}
     object_colors = set()
@@ -113,6 +120,22 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
         colors_by_class[category] = color
         if surface.get("fixed") is not True:
             raise ValueError("structural surface must be fixed")
+    for candidate in surface_candidates:
+        if (not isinstance(candidate, dict) or candidate.get("class_guess") not in ("wall", "ceiling") or
+                candidate.get("classification_status") != "candidate" or
+                candidate.get("collision_mesh") is not None or candidate.get("fixed") is not False):
+            raise ValueError("unverified structural patch cannot enter fixed collision")
+        candidate_id = candidate.get("id")
+        if not isinstance(candidate_id, str) or not candidate_id or candidate_id in seen:
+            raise ValueError("surface candidate ID must be unique")
+        seen.add(candidate_id)
+        _mesh_ref(candidate.get("visual_mesh"), assets, "candidate visual mesh")
+        evidence = candidate.get("evidence")
+        if (not isinstance(evidence, list) or not evidence or
+                any(not isinstance(item, dict) or item.get("kind") != "observed" or
+                    item.get("mesh") != candidate["visual_mesh"] or
+                    item.get("observation_sha256") != observation_hash for item in evidence)):
+            raise ValueError("candidate requires source-bound observed geometry")
     for obj in objects:
         if not isinstance(obj, dict) or obj.get("class") != "object":
             raise ValueError("invalid independent object")
@@ -152,6 +175,8 @@ def validate_scene(scene: dict, assets: set[str]) -> None:
         raise ValueError("scene requires a supported floor")
     if len(set(colors_by_class.values())) != len(colors_by_class) or object_colors & set(colors_by_class.values()):
         raise ValueError("proxy colors must distinguish classes and objects")
+    if tuple(unknown_color) in object_colors or tuple(unknown_color) in colors_by_class.values():
+        raise ValueError("unknown region color must differ from built geometry")
 
 
 def _entity(entity: dict, assets: set[str], seen: set[str], observation_hash: str,

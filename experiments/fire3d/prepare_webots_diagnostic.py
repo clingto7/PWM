@@ -3,12 +3,13 @@ import argparse
 import hashlib
 import json
 import math
-import shutil
 import tempfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+from fire3d_single_image import write_scene
 
 
 INPUTS = Path(__file__).resolve().parents[1] / "scene_pipeline" / "inputs"
@@ -42,19 +43,8 @@ def prepare(capture, case, step, output):
     # Local Z-up room coordinates: right +X, forward +Y, up +Z.
     points = np.stack(((2 * xx + 1 - w / 2) * z / fx, z,
                        (h / 2 - 2 * yy - 1) * z / fx), axis=-1)
-    scene = output / "data" / case["id"]
-    scene.mkdir(parents=True)
-    shutil.copyfile(rgb, scene / "rgb.jpeg")
-    with (scene / "aligned_pcd.ply").open("wb") as f:
-        header = (f"ply\nformat binary_little_endian 1.0\nelement vertex {z.size}\n"
-                  "property float x\nproperty float y\nproperty float z\nend_header\n")
-        f.write(header.encode("ascii"))
-        f.write(points.astype("<f4").tobytes())
-    camera = {"frame": {"eye": [0, 0, 0], "lookat": [0, 1, 0], "up": [0, 0, 1]},
-              "forward": [0, 1, 0], "K": [[fx, 0, w/2], [0, fx, h/2], [0, 0, 1]],
-              "width": w, "height": h, "crop_left": 0, "crop_top": 0, "source_size": [h, w]}
-    (scene / "camera.json").write_text(json.dumps({"schema": "fire3d_single_image_camera_v1",
-        "scene_id": case["id"], "native": camera, "reconstruction": camera}, indent=2))
+    intrinsics = [[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1]]
+    write_scene(output, case["id"], rgb, w, h, points, intrinsics)
     return {"scene": case["id"], "geometry_source": "Webots ground-truth planar depth",
             "rgb_sha256": case["sha256"], "depth_sha256": hashlib.sha256(depth.read_bytes()).hexdigest(),
             "step": step, "depth_size_wh": [dw, dh], "sampling": "nearest depth on half-resolution rays",

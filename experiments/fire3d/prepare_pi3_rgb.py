@@ -2,7 +2,7 @@
 import argparse
 import hashlib
 import json
-import shutil
+import math
 import tempfile
 from pathlib import Path
 
@@ -12,16 +12,34 @@ from PIL import Image
 from fire3d_single_image import write_scene
 
 
-def estimate(rgb_dir, weights, device):
+def load_rgb(path):
+    """Match the pinned Pi3 loader for a single JPEG."""
+    import torch
+
+    with Image.open(path) as image:
+        width, height = image.size
+        scale = math.sqrt(255000 / (width * height))
+        cols, rows = round(width * scale / 14), round(height * scale / 14)
+        while cols * rows * 14**2 > 255000:
+            if cols / rows > width * scale / (height * scale):
+                cols -= 1
+            else:
+                rows -= 1
+        size = max(1, cols) * 14, max(1, rows) * 14
+        pixels = np.array(image.convert("RGB").resize(size, Image.Resampling.LANCZOS))
+    channels = torch.from_numpy(pixels).permute(2, 0, 1).contiguous()
+    return channels.float().div_(255).unsqueeze(0)
+
+
+def estimate(rgb, weights, device):
     import torch
     from pi3.models.pi3 import Pi3
-    from pi3.utils.basic import load_images_as_tensor
     from pi3.utils.geometry import depth_normal_edge, recover_intrinsic_from_rays_d
     from safetensors.torch import load_file
 
-    images = load_images_as_tensor(str(rgb_dir))
+    images = load_rgb(rgb)
     model = Pi3().eval()
-    model.load_state_dict(load_file(str(weights)), strict=True)
+    model.load_state_dict(load_file(str(weights)), strict=True, assign=True)
     model.to(device)
     with torch.inference_mode(), torch.autocast(device, enabled=device == "cuda", dtype=torch.bfloat16):
         prediction = model(images[None].to(device))
@@ -72,10 +90,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         stage = Path(tmp)
-        rgb_dir = stage / "rgb"
-        rgb_dir.mkdir()
-        shutil.copyfile(args.rgb, rgb_dir / "frame.jpg")
-        points, mask, k = estimate(rgb_dir, args.weights, args.device)
+        points, mask, k = estimate(args.rgb, args.weights, args.device)
         points, k = native_camera_map(points, mask, k, w, h)
         root = stage / "single_image"
         scene = args.rgb.stem

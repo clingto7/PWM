@@ -43,8 +43,9 @@ def native_camera_map(points, mask, intrinsics, w, h):
         k[axis, axis] *= scale
         k[axis, 2] = (k[axis, 2] + 0.5) * scale - 0.5
     y, x = np.indices((h // 2, w // 2))
-    iy = ((2 * y + 1) * ph // h).clip(0, ph - 1)
-    ix = ((2 * x + 1) * pw // w).clip(0, pw - 1)
+    # Nearest resized pixel center to original RGB pixel (2*x, 2*y).
+    iy = (4 * y + 1) * ph // (2 * h)
+    ix = (4 * x + 1) * pw // (2 * w)
     xyz = points[iy, ix]
     valid = mask[iy, ix] & np.isfinite(xyz).all(-1) & (xyz[..., 2] > 0)
     if not valid.any():

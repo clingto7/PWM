@@ -41,9 +41,10 @@ def prepare(capture, case, step, output):
     if not np.any(np.isfinite(z)):
         raise ValueError("No usable depth")
     # Local Z-up room coordinates: right +X, forward +Y, up +Z.
-    points = np.stack(((2 * xx + 1 - w / 2) * z / fx, z,
-                       (h / 2 - 2 * yy - 1) * z / fx), axis=-1)
-    intrinsics = [[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1]]
+    # Release example 003025 samples RGB pixel indices (2*x, 2*y).
+    cx, cy = (w - 1) / 2, (h - 1) / 2
+    points = np.stack(((2 * xx - cx) * z / fx, z, (cy - 2 * yy) * z / fx), axis=-1)
+    intrinsics = [[fx, 0, cx], [0, fx, cy], [0, 0, 1]]
     write_scene(output, case["id"], rgb, w, h, points, intrinsics)
     return {"scene": case["id"], "geometry_source": "Webots ground-truth planar depth",
             "rgb_sha256": case["sha256"], "depth_sha256": hashlib.sha256(depth.read_bytes()).hexdigest(),

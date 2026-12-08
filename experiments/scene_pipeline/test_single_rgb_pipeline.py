@@ -5,11 +5,14 @@ from pathlib import Path
 
 from PIL import Image
 
+from experiments.indoor_static import da3_observation
 from experiments.scene_pipeline.contracts import (
     create_scene_package, load_scene_package, sha256,
 )
 from experiments.scene_pipeline.package_physics import KinematicWorld
-from experiments.scene_pipeline.single_rgb_pipeline import _inventory, check, run
+from experiments.scene_pipeline.single_rgb_pipeline import (
+    _inventory, _prepare_rgb_input, _same_rgb_pixels, check, run,
+)
 from experiments.scene_pipeline.test_contracts import scene
 
 
@@ -35,16 +38,16 @@ class SingleRgbPipelineTests(unittest.TestCase):
             "boundary", "unknown", "floor_visual", "floor_collision",
             "object_visual", "object_collision")}
 
-    def _rgb(self, name, color):
+    def _rgb(self, name, color, suffix=".png"):
         root = self.root / name
         root.mkdir()
-        image = root / "image.png"
+        image = root / f"image{suffix}"
         Image.new("RGB", (320, 240), color).save(image)
         (root / "manifest.json").write_text(json.dumps({
             "schema": "pwm.rgb-observation.v1",
             "camera": {"format": "RGB24", "width": 320, "height": 240,
                        "fov_degrees": 90, "pose": "unknown"},
-            "frames": [{"file": "image.png", "sha256": sha256(image)}]}))
+            "frames": [{"file": image.name, "sha256": sha256(image)}]}))
         return root, image
 
     def _fake_build(self, rgb_dir, _da3, _sam, _hunyuan, output, device, *,
@@ -76,11 +79,11 @@ class SingleRgbPipelineTests(unittest.TestCase):
 
     def test_two_rgb_inputs_share_top_level_stage_contract_and_checker(self):
         observation_hashes = []
-        for name, color in (("room-a", (20, 40, 60)),
-                            ("room-b", (90, 30, 50))):
-            rgb_dir, image = self._rgb(name, color)
+        for name, color, suffix in (("room-a", (20, 40, 60), ".jpg"),
+                                    ("room-b", (90, 30, 50), ".png")):
+            rgb_dir, image = self._rgb(name, color, suffix)
             output = self.root / f"output-{name}"
-            result = run(rgb_dir, self.da3, self.sam, self.hunyuan,
+            result = run(image, self.da3, self.sam, self.hunyuan,
                 self.actions, output, device="cpu", physics_backend="kinematic",
                 proxy_backend="cpu", proxy_width=64, build_runner=self._fake_build,
                 build_check=self._fake_build_check)
@@ -96,7 +99,14 @@ class SingleRgbPipelineTests(unittest.TestCase):
             self.assertEqual(before, after)
             package = load_scene_package(output / "build/scene_package/package")
             observation_hashes.append(package["observation_sha256"])
-            self.assertEqual(package["observation_sha256"], sha256(image))
+            self.assertEqual(package["observation_sha256"],
+                             sha256(output / "input_rgb/image.png"))
+            self.assertEqual(result["inputs"]["rgb_source_sha256"], sha256(image))
+            original = image.read_bytes()
+            image.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "original RGB source differs"):
+                check(output, build_check=self._fake_build_check)
+            image.write_bytes(original)
         self.assertNotEqual(*observation_hashes)
 
     def test_bad_action_is_a_checkable_input_failure(self):
@@ -183,6 +193,32 @@ class SingleRgbPipelineTests(unittest.TestCase):
         self.assertEqual(result["failure"]["kind"], "stage_failed")
         self.assertEqual(check(output, build_check=lambda _output: {
             "status": "failed"})["status"], "failed")
+
+    def test_original_vehicle_jpg_uses_the_same_rgb_observation_input(self):
+        vehicle = Path(__file__).resolve().parents[1] / "first_image/input.jpg"
+        output = self.root / "vehicle-adapter"
+        output.mkdir()
+        folder, source_hash = _prepare_rgb_input(vehicle, output, 90)
+        manifest, frames, _ = da3_observation._read_inputs(folder)
+        self.assertEqual(source_hash, sha256(vehicle))
+        self.assertEqual(manifest["camera"]["fov_degrees"], 90)
+        self.assertEqual(len(frames), 1)
+        self.assertTrue(_same_rgb_pixels(vehicle, frames[0][1]))
+
+    def test_bare_input_rejects_animation_and_transparency(self):
+        animated = self.root / "animated.gif"
+        Image.new("RGB", (40, 40), "red").save(animated, save_all=True,
+            append_images=[Image.new("RGB", (40, 40), "blue")], duration=100)
+        animation_output = self.root / "animation-output"
+        animation_output.mkdir()
+        with self.assertRaisesRegex(ValueError, "multiple frames"):
+            _prepare_rgb_input(animated, animation_output, 90)
+        transparent = self.root / "transparent.png"
+        Image.new("RGBA", (40, 40), (10, 20, 30, 0)).save(transparent)
+        transparent_output = self.root / "transparent-output"
+        transparent_output.mkdir()
+        with self.assertRaisesRegex(ValueError, "transparency"):
+            _prepare_rgb_input(transparent, transparent_output, 90)
 
 
 if __name__ == "__main__":

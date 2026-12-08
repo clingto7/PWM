@@ -36,6 +36,52 @@ def _inventory(output: Path) -> dict[str, str]:
     return files
 
 
+def _prepare_rgb_input(source: Path, output: Path,
+                       manifest_fov_degrees: float) -> tuple[Path, str | None]:
+    """Adapt a bare image to the same checked RGB manifest used by every scene."""
+    if source.is_dir():
+        return source, None
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("RGB source must be a regular image or manifest directory")
+    if (isinstance(manifest_fov_degrees, bool) or
+            not isinstance(manifest_fov_degrees, (int, float)) or
+            not math.isfinite(manifest_fov_degrees) or
+            not 20 <= manifest_fov_degrees <= 140):
+        raise ValueError("manifest horizontal FOV must be 20..140 degrees")
+    from PIL import Image, ImageOps
+
+    folder = output / "input_rgb"
+    folder.mkdir()
+    image_path = folder / "image.png"
+    with Image.open(source) as image:
+        if getattr(image, "n_frames", 1) != 1:
+            raise ValueError("single-RGB input cannot contain multiple frames")
+        if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+            raise ValueError("single-RGB input cannot contain transparency")
+        image = ImageOps.exif_transpose(image)
+        width, height = image.size
+        if width < 32 or height < 32:
+            raise ValueError("RGB source is smaller than 32 by 32")
+        image.convert("RGB").save(image_path)
+    manifest = {"schema": "pwm.rgb-observation.v1",
+                "camera": {"format": "RGB24", "width": width, "height": height,
+                           "fov_degrees": manifest_fov_degrees, "pose": "unknown"},
+                "frames": [{"file": image_path.name, "sha256": sha256(image_path)}]}
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2,
+                                                    sort_keys=True) + "\n")
+    return folder, sha256(source)
+
+
+def _same_rgb_pixels(source: Path, adapted: Path) -> bool:
+    from PIL import Image, ImageOps
+
+    with Image.open(source) as original, Image.open(adapted) as converted:
+        original_rgb = ImageOps.exif_transpose(original).convert("RGB")
+        converted_rgb = converted.convert("RGB")
+        return (original_rgb.size == converted_rgb.size and
+                original_rgb.tobytes() == converted_rgb.tobytes())
+
+
 def _stage_check(name: str, output: Path, package: Path, *, build_check,
                  replay: bool, physics_factory=None) -> dict:
     if name == "build":
@@ -85,7 +131,10 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path,
         proxy_backend: str = "cuda", proxy_width: int = 640,
         also_30_fps: bool = True, edenlive_config: Path | None = None,
         prompt: str = "", profile_path: Path | None = None,
+        manifest_fov_degrees: float = 90,
         build_runner=None, build_check=None, physics_factory=None) -> dict:
+    if Path(rgb_dir).is_symlink():
+        raise ValueError("RGB source cannot be a symlink")
     rgb_dir, da3_weights, sam_weights, hunyuan_weights, actions_path, output = (
         Path(path).resolve() for path in (
             rgb_dir, da3_weights, sam_weights, hunyuan_weights, actions_path, output))
@@ -104,7 +153,8 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path,
     plan = ["build", "physics", "proxy24", *(["proxy30"] if also_30_fps else []),
             *(["v2v"] if edenlive_config else [])]
     document = {"schema": SCHEMA, "status": "running", "current_stage": "input",
-                "plan": plan, "inputs": {"rgb_dir": str(rgb_dir),
+                "plan": plan, "inputs": {"rgb_source": str(rgb_dir),
+                "rgb_dir": str(rgb_dir),
                 "da3_weights": str(da3_weights), "sam_weights": str(sam_weights),
                 "hunyuan_weights": str(hunyuan_weights),
                 "actions_path": str(actions_path),
@@ -114,6 +164,7 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path,
                                         if physics_factory is not None else physics_backend),
                     "proxy_backend": proxy_backend, "proxy_width": proxy_width,
                     "also_30_fps": also_30_fps, "prompt": prompt,
+                    "manifest_fov_degrees": manifest_fov_degrees if rgb_dir.is_file() else None,
                     "fit_profile": str(Path(profile_path).resolve()) if profile_path else None},
                 "stages": {}, "failure": None}
     current = "input"
@@ -127,6 +178,11 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path,
         if edenlive_config is not None and proxy_backend != "cuda":
             raise ValueError("EdenLive requires CUDA proxy rendering")
         validate_actions(json.loads(actions_path.read_text()))
+        rgb_dir, source_sha = _prepare_rgb_input(rgb_dir, output,
+                                                 manifest_fov_degrees)
+        document["inputs"]["rgb_dir"] = str(rgb_dir)
+        if source_sha is not None:
+            document["inputs"]["rgb_source_sha256"] = source_sha
         frame, manifest_sha = single_scene_chain._single_frame(rgb_dir)
         document["inputs"].update({"actions_sha256": sha256(actions_path),
             "rgb_frame": str(frame), "rgb_sha256": sha256(frame),
@@ -213,6 +269,15 @@ def check(output: Path, *, build_check=None, replay: bool = True,
                      *(["v2v"] if document["inputs"]["edenlive_config"] else [])]):
         raise ValueError("pipeline stage plan differs")
     inputs = document["inputs"]
+    if "rgb_source_sha256" in inputs:
+        source = Path(inputs["rgb_source"])
+        if (sha256(source) != inputs["rgb_source_sha256"] or
+                not _same_rgb_pixels(source, Path(inputs["rgb_frame"]))):
+            raise ValueError("pipeline original RGB source differs")
+        manifest = json.loads((Path(inputs["rgb_dir"]) / "manifest.json").read_text())
+        if (Path(inputs["rgb_dir"]) != output / "input_rgb" or
+                manifest["camera"]["fov_degrees"] != document["parameters"]["manifest_fov_degrees"]):
+            raise ValueError("pipeline RGB input adaptation differs")
     if "actions_sha256" in inputs and sha256(Path(inputs["actions_path"])) != inputs["actions_sha256"]:
         raise ValueError("pipeline action input changed")
     if "rgb_sha256" in inputs and sha256(Path(inputs["rgb_frame"])) != inputs["rgb_sha256"]:
@@ -279,7 +344,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     runner = commands.add_parser("run")
-    for name in ("rgb_dir", "da3_weights", "sam_weights", "hunyuan_weights",
+    for name in ("rgb_input", "da3_weights", "sam_weights", "hunyuan_weights",
                  "actions", "output"):
         runner.add_argument(name, type=Path)
     runner.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -290,16 +355,19 @@ def main() -> None:
     runner.add_argument("--edenlive-config", type=Path)
     runner.add_argument("--prompt", default="")
     runner.add_argument("--fit-profile", type=Path)
+    runner.add_argument("--manifest-fov-degrees", type=float, default=90,
+                        help="declared input FOV; DA3 estimates reconstruction intrinsics separately")
     checker = commands.add_parser("check")
     checker.add_argument("output", type=Path)
     checker.add_argument("--integrity-only", action="store_true")
     args = parser.parse_args()
-    result = (run(args.rgb_dir, args.da3_weights, args.sam_weights,
+    result = (run(args.rgb_input, args.da3_weights, args.sam_weights,
                   args.hunyuan_weights, args.actions, args.output, device=args.device,
                   physics_backend=args.physics_backend, proxy_backend=args.proxy_backend,
                   proxy_width=args.proxy_width, also_30_fps=not args.without_30_fps,
                   edenlive_config=args.edenlive_config, prompt=args.prompt,
-                  profile_path=args.fit_profile) if args.command == "run"
+                  profile_path=args.fit_profile,
+                  manifest_fov_degrees=args.manifest_fov_degrees) if args.command == "run"
               else check(args.output, replay=not args.integrity_only))
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     if result["status"] == "failed":

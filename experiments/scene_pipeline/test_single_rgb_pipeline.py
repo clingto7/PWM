@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from experiments.indoor_static import da3_observation
@@ -242,6 +243,35 @@ class SingleRgbPipelineTests(unittest.TestCase):
         self.assertEqual(audited["evidence"]["proxy30"]["fps"], 30)
         self.assertTrue(audited["replay_checked"])
         self.assertIn("EdenLive output unavailable", audited["pending_review"])
+        structure = output / "build/structure"
+        structure.mkdir()
+        (structure / "surfaces.json").write_text(json.dumps({
+            "surfaces": {"floor": {"triangles": 2}, "wall": {"triangles": 1}}}))
+        np.save(structure / "coverage.npy", np.array([[0, 1, 2], [1, 2, 0]], dtype=np.uint8))
+        objects = output / "build/objects"
+        (objects / "object-0").mkdir(parents=True)
+        (objects / "stage.json").write_text(json.dumps({
+            "model_implementation": "injected_provider_fixture",
+            "source": {"profile_sha256": None},
+            "objects": [{"object_id": "object-0", "report": "object-0/report.json"}]}))
+        (objects / "object-0/report.json").write_text(json.dumps({
+            "status": "candidate", "stage_status": "failed", "failure_phase": "image_fit",
+            "failure_reason": "fit below limit", "tiers": [{"target_faces": 500,
+                "actual_faces": 490, "status": "complete", "file": "tier_500.glb"}],
+            "evaluation": {"fit": {"status": "candidate", "best": {
+                "silhouette_iou": .4, "yaw_deg": 45}}}}))
+        pipeline_path = output / "pipeline.json"
+        pipeline = json.loads(pipeline_path.read_text())
+        pipeline["inventory"] = _inventory(output)
+        pipeline_path.write_text(json.dumps(pipeline))
+        detailed = inspect_case(output, build_check=self._fake_build_check)
+        self.assertEqual(detailed["evidence"]["structure"]["observed_pixel_bounds_xyxy"]["wall"],
+                         [1, 0, 3, 2])
+        self.assertIsNone(detailed["evidence"]["structure"]["observed_pixel_bounds_xyxy"]["ceiling"])
+        self.assertEqual(detailed["evidence"]["object_mesh_stage"]["objects"][0]
+                         ["decimation_tiers"][0]["actual_faces"], 490)
+        self.assertEqual(detailed["evidence"]["object_mesh_stage"]["objects"][0]
+                         ["failure_phase"], "image_fit")
         (output / "proxy24/ledger.json").write_text("{}")
         with self.assertRaisesRegex(ValueError, "inventory differs"):
             inspect_case(output, build_check=self._fake_build_check)

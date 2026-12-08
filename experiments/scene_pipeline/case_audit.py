@@ -18,6 +18,43 @@ from .single_rgb_pipeline import check as check_pipeline
 SCHEMA = "pwm.single-rgb-case-audit.v1"
 
 
+def _pixel_bbox(coverage: np.ndarray, code: int) -> list[int] | None:
+    ys, xs = np.nonzero(coverage == code)
+    return ([int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+            if len(xs) else None)
+
+
+def _object_details(root: Path) -> dict:
+    stage_path = root / "stage.json"
+    if not stage_path.is_file():
+        return {"status": "unavailable"}
+    stage = json.loads(stage_path.read_text())
+    objects = []
+    for item in stage["objects"]:
+        report = json.loads((root / item["report"]).read_text())
+        evaluation = report.get("evaluation", {})
+        fit = evaluation.get("fit", {})
+        lowpoly = evaluation.get("lowpoly") or {}
+        objects.append({
+            "id": item["object_id"], "status": report["status"],
+            "stage_status": report["stage_status"],
+            "failure_phase": report.get("failure_phase"),
+            "failure_reason": report.get("failure_reason"),
+            "original_view_fit": {"status": fit.get("status"),
+                                  "best": fit.get("best"),
+                                  "yaw_score_margin": fit.get("yaw_score_margin")},
+            "support": report.get("placement"),
+            "decimation_tiers": report.get("tiers", []),
+            "lowpoly_selection": {"status": lowpoly.get("status"),
+                                  "selected_index": lowpoly.get("selected_index"),
+                                  "thresholds": lowpoly.get("thresholds"),
+                                  "trials": lowpoly.get("trials", [])},
+            "selected_tier": report.get("selected_tier"),
+            "collision_geometry": report.get("geometry")})
+    return {"status": "available", "model_implementation": stage["model_implementation"],
+            "profile_sha256": stage["source"]["profile_sha256"], "objects": objects}
+
+
 def inspect(output: Path, *, build_check=None, replay: bool = True,
             physics_factory=None) -> dict:
     checked = check_pipeline(output, build_check=build_check, replay=replay,
@@ -41,13 +78,20 @@ def inspect(output: Path, *, build_check=None, replay: bool = True,
             "near_camera_inferred_floor_cells": interaction.get("near_camera_inferred_cell_count"),
             "object_only_inferred_floor_cells": interaction.get("object_only_inferred_cell_count"),
             "surfaces": [{"id": row["id"], "class": row["class"],
+                          "visual_mesh": row["visual_mesh"],
+                          "collision_mesh": row["collision_mesh"],
                           "evidence": [item["kind"] for item in row["evidence"]]}
                          for row in scene["surfaces"]],
             "wall_ceiling_candidates": [{"id": row["id"], "class": row["class_guess"]}
                                         for row in scene.get("surface_candidates", [])],
             "objects": [{"id": row["id"], "state": row["state"],
+                         "visual_mesh": row.get("visual_mesh"),
+                         "collision_mesh": row.get("collision_mesh"),
                          "fit": row.get("fit"), "failure_reason": row.get("failure_reason")}
                         for row in scene["objects"]]}
+        result["evidence"]["object_mesh_stage"] = _object_details(output / "build/objects")
+        if result["evidence"]["object_mesh_stage"].get("model_implementation") == "injected_provider_fixture":
+            result["evidence_gaps"].append("object shape used a fixture provider")
         candidate_classes = {row["class_guess"] for row in scene.get("surface_candidates", [])}
         for label in ("wall", "ceiling"):
             if label not in candidate_classes:
@@ -62,6 +106,10 @@ def inspect(output: Path, *, build_check=None, replay: bool = True,
                       for code, label in enumerate(("unknown", "floor", "wall", "ceiling"))}
             result["evidence"]["structure"] = {
                 "status": "available", "pixel_counts": counts,
+                "bounds_convention": "[x_min, y_min, x_max_exclusive, y_max_exclusive]",
+                "observed_pixel_bounds_xyxy": {
+                    label: _pixel_bbox(coverage, code)
+                    for code, label in enumerate(("unknown", "floor", "wall", "ceiling"))},
                 "shape_hw": list(coverage.shape),
                 "surface_triangles": {key: value["triangles"]
                                       for key, value in record["surfaces"].items()}}
@@ -98,6 +146,8 @@ def inspect(output: Path, *, build_check=None, replay: bool = True,
             "timing_s": ledger["timing_s"]}
     if result["evidence"].get("structure", {}).get("status") != "available":
         result["pending_review"].append("structural coverage artifact unavailable")
+    if result["evidence"].get("object_mesh_stage", {}).get("status") != "available":
+        result["pending_review"].append("object mesh selection records unavailable")
     if "v2v" not in done:
         result["pending_review"].append("EdenLive output unavailable")
     if not result["replay_checked"]:

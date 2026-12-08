@@ -1,0 +1,100 @@
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from experiments.scene_pipeline.contracts import (
+    SCENE_SCHEMA, check_stage, create_scene_package, load_scene_package, record_stage,
+)
+
+
+def scene():
+    return {
+        "schema": SCENE_SCHEMA,
+        "coordinates": {"x": "right", "y": "up", "z": "forward", "unit": "meter"},
+        "camera": {"position_m": [0, 1.6, 0], "orientation_xyzw": [0, 0, 0, 1],
+                   "intrinsics_fx_fy_cx_cy": [300, 300, 160, 120],
+                   "image_size_wh": [320, 240]},
+        "initial_player": {"position_m": [0, 0.9, 0], "orientation_xyzw": [0, 0, 0, 1]},
+        "interaction": {"boundary_mesh": "meshes/boundary.obj"},
+        "surfaces": [{"id": "floor-0", "class": "floor", "fixed": True,
+                      "visual_mesh": "meshes/floor_visual.obj",
+                      "collision_mesh": "meshes/floor_collision.obj",
+                      "category_color_rgb": [75, 120, 80],
+                      "evidence": [{"kind": "observed", "mesh": "meshes/floor_visual.obj"}]}],
+        "objects": [{"id": "object-0", "class": "object", "state": "candidate",
+                     "fit_verified": False, "position_m": [0, 0.5, 2],
+                     "orientation_xyzw": [0, 0, 0, 1],
+                     "visual_mesh": "meshes/object_visual.obj",
+                     "collision_mesh": "meshes/object_collision.obj",
+                     "category_color_rgb": [160, 40, 35],
+                     "evidence": [{"kind": "inferred", "mesh": "meshes/object_visual.obj"}]}],
+    }
+
+
+class ScenePackageContractTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.sources = {}
+        for name in ("boundary", "floor_visual", "floor_collision",
+                     "object_visual", "object_collision"):
+            path = self.root / f"source_{name}.obj"
+            path.write_text("v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n")
+            self.sources[f"meshes/{name}.obj"] = path
+
+    def test_package_survives_relocation_without_source_files(self):
+        package = self.root / "package"
+        create_scene_package(package, scene(), self.sources)
+        shutil.move(package, self.root / "moved")
+        for source in self.sources.values():
+            source.unlink()
+        loaded = load_scene_package(self.root / "moved")
+        self.assertEqual(loaded["objects"][0]["id"], "object-0")
+
+    def test_hash_and_inventory_reject_modified_assets(self):
+        package = self.root / "package"
+        create_scene_package(package, scene(), self.sources)
+        (package / "meshes/floor_visual.obj").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            load_scene_package(package)
+
+    def test_candidate_cannot_be_relabelled_verified_without_fit(self):
+        value = scene()
+        value["objects"][0]["state"] = "verified_movable"
+        with self.assertRaisesRegex(ValueError, "verified fit"):
+            create_scene_package(self.root / "package", value, self.sources)
+
+    def test_proxy_colors_must_distinguish_entities(self):
+        value = scene()
+        value["objects"][0]["category_color_rgb"] = value["surfaces"][0]["category_color_rgb"]
+        with self.assertRaisesRegex(ValueError, "colors must distinguish"):
+            create_scene_package(self.root / "package", value, self.sources)
+
+    def test_stage_records_failure_and_detects_changed_input(self):
+        run = self.root / "run"
+        run.mkdir()
+        (run / "image.png").write_bytes(b"input")
+        record_stage(run, "reconstruction", ["image.png"], [],
+                     implementation="fixture", version="1", parameters={},
+                     timing_s={"model": 0.1, "write": 0.0},
+                     status="failed", failure="insufficient floor evidence")
+        self.assertEqual(check_stage(run, "reconstruction")["status"], "failed")
+        (run / "image.png").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            check_stage(run, "reconstruction")
+
+    def test_stage_rejects_escape_path(self):
+        run = self.root / "run"
+        run.mkdir()
+        (self.root / "outside").write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "escapes package"):
+            record_stage(run, "observation", ["../outside"], ["../outside"],
+                         implementation="fixture", version="1", parameters={},
+                         timing_s={"total": 0})
+
+
+if __name__ == "__main__":
+    unittest.main()

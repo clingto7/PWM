@@ -1,0 +1,260 @@
+"""Engine-neutral, versioned artifacts shared by reconstruction, physics and proxy stages.
+
+All paths in a scene package are relative to its root. The package can be
+loaded without model weights, source observations, or a PyBullet state file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+from pathlib import Path, PurePosixPath
+
+SCENE_SCHEMA = "pwm.scene-package.v1"
+STAGE_SCHEMA = "pwm.stage-record.v1"
+STAGES = ("observation", "reconstruction", "scene_package", "actions_physics", "proxy", "v2v")
+EVIDENCE = {"observed", "inferred"}
+SURFACE_CLASSES = {"floor", "wall", "ceiling", "other_structure"}
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _relative(name: str) -> Path:
+    if not isinstance(name, str) or not name or "\\" in name:
+        raise ValueError(f"invalid artifact path: {name!r}")
+    pure = PurePosixPath(name)
+    if pure.is_absolute() or any(part in ("", ".", "..") for part in name.split("/")):
+        raise ValueError(f"artifact path escapes package: {name!r}")
+    return Path(*pure.parts)
+
+
+def _file(root: Path, name: str) -> Path:
+    relative = _relative(name)
+    path = root / relative
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink in artifact path: {name}")
+    if not path.is_file():
+        raise ValueError(f"missing artifact: {name}")
+    return path
+
+
+def _finite(values: object, size: int, label: str) -> None:
+    if (not isinstance(values, list) or len(values) != size or
+            any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values)):
+        raise ValueError(f"invalid {label}")
+
+
+def _mesh_ref(value: object, assets: set[str], label: str) -> None:
+    if not isinstance(value, str) or value not in assets:
+        raise ValueError(f"{label} must reference a packaged asset")
+
+
+def validate_scene(scene: dict, assets: set[str]) -> None:
+    if not isinstance(scene, dict) or scene.get("schema") != SCENE_SCHEMA:
+        raise ValueError("unsupported scene package schema")
+    if scene.get("coordinates") != {"x": "right", "y": "up", "z": "forward", "unit": "meter"}:
+        raise ValueError("unsupported coordinate convention")
+    camera = scene.get("camera")
+    if not isinstance(camera, dict):
+        raise ValueError("missing camera")
+    _finite(camera.get("position_m"), 3, "camera position")
+    _finite(camera.get("orientation_xyzw"), 4, "camera orientation")
+    if abs(sum(v * v for v in camera["orientation_xyzw"]) - 1) > 1e-3:
+        raise ValueError("camera orientation must be unit length")
+    _finite(camera.get("intrinsics_fx_fy_cx_cy"), 4, "camera intrinsics")
+    if min(camera["intrinsics_fx_fy_cx_cy"][:2]) <= 0:
+        raise ValueError("camera focal length must be positive")
+    size = camera.get("image_size_wh")
+    if not isinstance(size, list) or len(size) != 2 or any(type(v) is not int or v <= 0 for v in size):
+        raise ValueError("invalid camera image size")
+    player = scene.get("initial_player")
+    if not isinstance(player, dict):
+        raise ValueError("missing initial player state")
+    _finite(player.get("position_m"), 3, "player position")
+    _finite(player.get("orientation_xyzw"), 4, "player orientation")
+    if abs(sum(v * v for v in player["orientation_xyzw"]) - 1) > 1e-3:
+        raise ValueError("player orientation must be unit length")
+    if not isinstance(scene.get("interaction"), dict):
+        raise ValueError("missing interaction extent")
+    _mesh_ref(scene["interaction"].get("boundary_mesh"), assets, "interaction boundary")
+    surfaces = scene.get("surfaces")
+    objects = scene.get("objects")
+    if not isinstance(surfaces, list) or not isinstance(objects, list):
+        raise ValueError("scene requires surface and object lists")
+    seen = set()
+    colors = set()
+    for surface in surfaces:
+        if not isinstance(surface, dict) or surface.get("class") not in SURFACE_CLASSES:
+            raise ValueError("invalid structural surface")
+        _entity(surface, assets, seen)
+        color = tuple(surface["category_color_rgb"])
+        if color in colors:
+            raise ValueError("proxy colors must distinguish entities")
+        colors.add(color)
+        if surface.get("fixed") is not True:
+            raise ValueError("structural surface must be fixed")
+    for obj in objects:
+        if not isinstance(obj, dict) or obj.get("class") != "object":
+            raise ValueError("invalid independent object")
+        _entity(obj, assets, seen)
+        color = tuple(obj["category_color_rgb"])
+        if color in colors:
+            raise ValueError("proxy colors must distinguish entities")
+        colors.add(color)
+        if obj.get("state") not in ("candidate", "verified_movable", "fixed"):
+            raise ValueError("invalid object state")
+        if obj["state"] == "verified_movable" and not obj.get("fit_verified"):
+            raise ValueError("movable object lacks verified fit")
+        _finite(obj.get("position_m"), 3, "object position")
+        _finite(obj.get("orientation_xyzw"), 4, "object orientation")
+        if abs(sum(v * v for v in obj["orientation_xyzw"]) - 1) > 1e-3:
+            raise ValueError("object orientation must be unit length")
+        if obj["state"] == "verified_movable":
+            mass = obj.get("mass_kg")
+            if isinstance(mass, bool) or not isinstance(mass, (int, float)) or not math.isfinite(mass) or mass <= 0:
+                raise ValueError("movable object requires positive mass")
+    if not any(surface["class"] == "floor" for surface in surfaces):
+        raise ValueError("scene requires a supported floor")
+
+
+def _entity(entity: dict, assets: set[str], seen: set[str]) -> None:
+    entity_id = entity.get("id")
+    if not isinstance(entity_id, str) or not entity_id or entity_id in seen:
+        raise ValueError("entity IDs must be unique nonempty strings")
+    seen.add(entity_id)
+    for key in ("visual_mesh", "collision_mesh"):
+        _mesh_ref(entity.get(key), assets, key)
+    if entity["visual_mesh"] == entity["collision_mesh"]:
+        raise ValueError("visual and collision geometry must be separate assets")
+    evidence = entity.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        raise ValueError("entity requires geometry evidence")
+    for region in evidence:
+        if not isinstance(region, dict) or region.get("kind") not in EVIDENCE:
+            raise ValueError("invalid geometry evidence")
+        _mesh_ref(region.get("mesh"), assets, "evidence mesh")
+    if not isinstance(entity.get("category_color_rgb"), list):
+        raise ValueError("missing proxy category color")
+    color = entity["category_color_rgb"]
+    if len(color) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in color):
+        raise ValueError("invalid proxy category color")
+
+
+def create_scene_package(root: Path, scene: dict, sources: dict[str, Path]) -> Path:
+    """Copy declared meshes and write a verified portable package manifest."""
+    root = Path(root).resolve()
+    if root.exists() and any(root.iterdir()):
+        raise ValueError("scene package output must be empty")
+    validate_scene(scene, set(sources))
+    root.mkdir(parents=True, exist_ok=True)
+    copied = {}
+    for name, source in sources.items():
+        if name in ("scene.json", "manifest.json"):
+            raise ValueError("asset name conflicts with package metadata")
+        source = Path(source)
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f"missing or symlinked source asset: {name}")
+        target = root / _relative(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        copied[name] = sha256(target)
+    (root / "scene.json").write_text(json.dumps(scene, indent=2, sort_keys=True) + "\n")
+    manifest = {"schema": SCENE_SCHEMA, "scene_sha256": sha256(root / "scene.json"),
+                "assets": copied}
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    load_scene_package(root)
+    return root
+
+
+def load_scene_package(root: Path) -> dict:
+    """Validate file integrity and semantics without any model or engine import."""
+    root = Path(root).resolve()
+    manifest = json.loads(_file(root, "manifest.json").read_text())
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCENE_SCHEMA:
+        raise ValueError("unsupported scene manifest")
+    assets = manifest.get("assets")
+    if not isinstance(assets, dict) or not assets:
+        raise ValueError("scene manifest has no assets")
+    for name, expected in {"scene.json": manifest.get("scene_sha256"), **assets}.items():
+        if not isinstance(expected, str) or len(expected) != 64 or sha256(_file(root, name)) != expected:
+            raise ValueError(f"artifact hash mismatch: {name}")
+    scene = json.loads(_file(root, "scene.json").read_text())
+    validate_scene(scene, set(assets))
+    if any(path.is_symlink() for path in root.rglob("*")):
+        raise ValueError("scene package contains a symlink")
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    if actual != {"manifest.json", "scene.json", *assets}:
+        raise ValueError("unexpected scene package files")
+    return scene
+
+
+def record_stage(root: Path, stage: str, inputs: list[str], outputs: list[str], *,
+                 implementation: str, version: str, parameters: dict,
+                 timing_s: dict[str, float], status: str = "complete", failure: str | None = None) -> dict:
+    """Bind a stage's exact files, implementation, outcome and disjoint timing buckets."""
+    root = Path(root).resolve()
+    if stage not in STAGES or status not in ("complete", "failed"):
+        raise ValueError("unsupported stage or status")
+    if status == "complete" and (not outputs or failure is not None):
+        raise ValueError("completed stage requires outputs and no failure")
+    if status == "failed" and not failure:
+        raise ValueError("failed stage requires a reason")
+    if not implementation or not version or not isinstance(parameters, dict):
+        raise ValueError("missing stage implementation identity")
+    if not isinstance(timing_s, dict) or not timing_s or any(
+        not isinstance(k, str) or not k or isinstance(v, bool) or
+        not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+        for k, v in timing_s.items()
+    ):
+        raise ValueError("invalid stage timing")
+    files = lambda names: {name: sha256(_file(root, name)) for name in names}
+    record = {"schema": STAGE_SCHEMA, "stage": stage, "status": status,
+              "implementation": implementation, "version": version,
+              "parameters": parameters, "inputs": files(inputs), "outputs": files(outputs),
+              "timing_s": timing_s, "failure": failure}
+    target = root / "stages" / f"{stage}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return record
+
+
+def check_stage(root: Path, stage: str) -> dict:
+    root = Path(root).resolve()
+    if stage not in STAGES:
+        raise ValueError("unsupported stage")
+    record = json.loads(_file(root, f"stages/{stage}.json").read_text())
+    if record.get("schema") != STAGE_SCHEMA or record.get("stage") != stage:
+        raise ValueError("unsupported stage record")
+    for field in ("inputs", "outputs"):
+        if not isinstance(record.get(field), dict):
+            raise ValueError(f"invalid stage {field}")
+        for name, expected in record[field].items():
+            if sha256(_file(root, name)) != expected:
+                raise ValueError(f"{stage} {field} hash mismatch: {name}")
+    if record.get("status") == "complete" and not record["outputs"]:
+        raise ValueError("completed stage has no outputs")
+    if record.get("status") == "failed" and not record.get("failure"):
+        raise ValueError("failed stage has no reason")
+    if record.get("status") not in ("complete", "failed"):
+        raise ValueError("invalid stage status")
+    if not record.get("implementation") or not record.get("version") or not isinstance(record.get("parameters"), dict):
+        raise ValueError("missing stage implementation identity")
+    timing = record.get("timing_s")
+    if not isinstance(timing, dict) or not timing or any(
+        not isinstance(k, str) or not k or isinstance(v, bool) or
+        not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0
+        for k, v in timing.items()
+    ):
+        raise ValueError("invalid stage timing")
+    return record

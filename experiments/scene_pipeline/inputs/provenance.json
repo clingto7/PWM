@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "source_repository": "pwm-webots",
+  "source_commit": "7e8261b",
+  "capture": {
+    "frame": 180,
+    "resolution": [640, 480],
+    "camera_fov_radians": 1.047
+  },
+  "cases": [
+    {
+      "id": "webots_single_room",
+      "image": "webots_single_room.jpg",
+      "sha256": "8c1c59833b887073f5b5c20416ee4204c1e21496265c41a7ce49f084ed2183d0",
+      "world": "worlds/pwm_single_room.wbt",
+      "capture_action": "actions/single_review.json",
+      "description": "Bare room with a red cube"
+    },
+    {
+      "id": "webots_tabletop_room",
+      "image": "webots_tabletop_room.jpg",
+      "sha256": "d69aa68ab93386c48625338d13aacea21d858dc14e872bbe834bb86a8bf8e47b",
+      "world": "worlds/pwm_tabletop_room.wbt",
+      "capture_action": "actions/tabletop_review.json",
+      "description": "Bare room with a four-leg table and a blue sphere"
+    }
+  ],
+  "inference_input": "RGB images only; Webots worlds and capture actions are provenance, not inference inputs"
+}

@@ -36,7 +36,7 @@ class StructuralSurfaceTests(unittest.TestCase):
             output = Path(temp) / "surfaces"
             write_surfaces(output, vertices, faces, coverage, observation_sha256="a" * 64)
             self.assertIn("floor", check_surfaces(output)["surfaces"])
-            (output / "wall_observed.obj").write_text("changed")
+            (output / "wall_candidate.obj").write_text("changed")
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
                 check_surfaces(output)
 
@@ -110,12 +110,19 @@ class StructuralSurfaceTests(unittest.TestCase):
                  patch("experiments.indoor_static.da3_floor_support.fit_floor_support", return_value=support):
                 result = run_checked_completion(da3, completion, root / "surfaces")
                 self.assertEqual(check_run(root / "surfaces", da3, completion)["files"], result["files"])
+                (root / "surfaces/failure.json").write_text(json.dumps({
+                    "schema": "pwm.structural-surfaces-failure.v1", "status": "failed",
+                    "reason": "forged"}))
+                with self.assertRaisesRegex(ValueError, "unexpected files"):
+                    check_run(root / "surfaces")
+                (root / "surfaces/failure.json").unlink()
                 with patch("experiments.indoor_static.da3_floor_support.fit_floor_support",
                            side_effect=ValueError("no trustworthy floor")):
                     with self.assertRaisesRegex(ValueError, "no trustworthy floor"):
                         run_checked_completion(da3, completion, root / "failed")
             self.assertEqual(result["lineage"]["selected_sam_indices"], [0])
             self.assertGreater(result["surfaces"]["floor"]["triangles"], 100)
+            self.assertFalse(result["surfaces"]["wall"]["collision_eligible"])
             self.assertTrue(np.all(np.load(root / "surfaces/coverage.npy")[20:30, 20:30] == 0))
             stage = json.loads((root / "surfaces/stages/reconstruction.json").read_text())
             self.assertIn("geometry_s", stage["timing_s"])

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import json
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -157,10 +158,12 @@ def write_surfaces(output: Path, vertices: np.ndarray,
         for label in CLASSES:
             triangles = faces[label]
             if len(triangles):
-                name = f"{label}_observed.obj"
+                name = "floor_observed.obj" if label == "floor" else f"{label}_candidate.obj"
                 write_obj(staging / name, vertices, triangles)
                 records[label] = {"mesh": name, "triangles": int(len(triangles)),
-                                  "evidence": "observed"}
+                                  "geometry_evidence": "observed",
+                                  "classification_status": "supported" if label == "floor" else "candidate",
+                                  "collision_eligible": label == "floor"}
         np.save(staging / "coverage.npy", coverage, allow_pickle=False)
         hashes = {path.name: sha256(path) for path in staging.iterdir() if path.is_file()}
         result = {"schema": "pwm.structural-surfaces.v1", "status": "complete",
@@ -272,11 +275,26 @@ def run_checked_completion(da3_dir: Path, completion_dir: Path, output: Path) ->
         check_run(output)
         return result
     except Exception as exc:
+        if output.exists():
+            shutil.rmtree(output)
         output.mkdir(parents=True, exist_ok=True)
+        available_sources = {}
+        for name, path in (("da3_run_sha256", Path(da3_dir) / "run.json"),
+                           ("prediction_sha256", Path(da3_dir) / "prediction.npz"),
+                           ("completion_run_sha256", Path(completion_dir) / "run.json")):
+            if path.is_file():
+                available_sources[name] = sha256(path)
+        (output / "source.json").write_text(json.dumps(available_sources, indent=2, sort_keys=True) + "\n")
         (output / "failure.json").write_text(json.dumps({
             "schema": "pwm.structural-surfaces-failure.v1", "status": "failed",
             "stage": "reconstruction", "reason": str(exc),
+            "source": available_sources,
             "elapsed_s": time.perf_counter() - started}, indent=2, sort_keys=True) + "\n")
+        record_stage(output, "reconstruction", ["source.json"], ["failure.json"],
+                     implementation="metric_da3_visible_structural_surfaces", version="1",
+                     parameters={"surface_classes": list(CLASSES)},
+                     timing_s={"total_s": time.perf_counter() - started},
+                     status="failed", failure=str(exc))
         raise
 
 
@@ -304,7 +322,11 @@ def check_surfaces(output: Path) -> dict:
         if name != Path(name).name or sha256(output / name) != expected:
             raise ValueError(f"structural output hash mismatch: {name}")
     for label, record in records.items():
-        if record.get("mesh") != f"{label}_observed.obj" or record["mesh"] not in files:
+        expected_mesh = "floor_observed.obj" if label == "floor" else f"{label}_candidate.obj"
+        expected_status = "supported" if label == "floor" else "candidate"
+        if (record.get("mesh") != expected_mesh or record["mesh"] not in files or
+                record.get("classification_status") != expected_status or
+                record.get("collision_eligible") is not (label == "floor")):
             raise ValueError("structural surface mesh reference is invalid")
     coverage = np.load(output / "coverage.npy", allow_pickle=False)
     if (coverage.ndim != 2 or coverage.dtype != np.uint8 or
@@ -322,8 +344,15 @@ def check_run(output: Path, da3_dir: Path | None = None,
     output = Path(output).resolve()
     if (output / "failure.json").exists():
         failure = json.loads((output / "failure.json").read_text())
-        if failure.get("schema") != "pwm.structural-surfaces-failure.v1" or not failure.get("reason"):
+        if (failure.get("schema") != "pwm.structural-surfaces-failure.v1" or
+                failure.get("status") != "failed" or not failure.get("reason")):
             raise ValueError("invalid structural failure record")
+        actual = {p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()}
+        if actual != {"source.json", "failure.json", "stages/reconstruction.json"}:
+            raise ValueError("failed structural output has unexpected files")
+        source = json.loads((output / "source.json").read_text())
+        if source != failure.get("source") or check_stage(output, "reconstruction")["status"] != "failed":
+            raise ValueError("failed structural output has invalid lineage")
         return failure
     result = check_surfaces(output)
     stage = check_stage(output, "reconstruction")

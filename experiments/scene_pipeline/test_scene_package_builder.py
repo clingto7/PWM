@@ -89,6 +89,17 @@ class ScenePackageBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "upstream source changed"):
             check(self.root / "failed", self.da3, self.completion, self.structural)
 
+    def test_failed_package_checker_accepts_missing_object_stage_as_failure(self):
+        missing = self.root / "missing-object-stage"
+        with patch("experiments.scene_pipeline.scene_package_builder._inputs",
+                   side_effect=ValueError("checked completion unavailable")):
+            with self.assertRaisesRegex(ValueError, "checked completion unavailable"):
+                run(self.da3, self.completion, self.structural, self.root / "failed-object",
+                    object_mesh_dir=missing)
+        failed = check(self.root / "failed-object", self.da3, self.completion,
+                       self.structural, missing)
+        self.assertEqual(failed["status"], "failed")
+
     def test_interaction_boundary_boxes_face_outward(self):
         vertices, faces = _boundary_mesh({(0, 0)}, [0, 1, 0, 1.6], .1)
         self.assertEqual(len(faces), 48)
@@ -99,6 +110,49 @@ class ScenePackageBuilderTests(unittest.TestCase):
                 points = vertices[triangle]
                 normal = np.cross(points[1] - points[0], points[2] - points[0])
                 self.assertGreater(np.dot(normal, points.mean(axis=0) - center), 0)
+
+    def test_checked_hunyuan_object_uses_separate_local_meshes(self):
+        from experiments.scene_pipeline.contracts import sha256
+
+        object_dir = self.root / "mesh-stage"
+        (object_dir / "object_000").mkdir(parents=True)
+        (object_dir / "stage.json").write_text("{}")
+        (object_dir / "object_000/visual_local.obj").write_text(OBJ)
+        (object_dir / "object_000/collision_local.obj").write_text(OBJ)
+        report = {"object_id": "object_000", "status": "fit_and_hull_verified",
+                  "placement": {"center_world_m": [0, -1.2, 2]},
+                  "evaluation": {"fit": {"best": {"silhouette_iou": .92,
+                                                   "depth_mae_m": .08,
+                                                   "support_gap_m": 0}}},
+                  "geometry": {"hull_volume_m3": .2}}
+        (object_dir / "object_000/report.json").write_text(json.dumps(report))
+        stage = {"source": {"da3_run_sha256": sha256(self.da3 / "run.json"),
+                            "completion_run_sha256": sha256(self.completion / "run.json")},
+                 "model_implementation": "hunyuan3d-2.1-shape-only",
+                 "objects": [{"object_id": "object_000", "report": "object_000/report.json"}]}
+        with patch("experiments.scene_pipeline.scene_package_builder._inputs",
+                   return_value=(self.structure, self.completed_scene,
+                                 self.observation, self.prediction)), \
+             patch("experiments.scene_pipeline.object_mesh_stage.check", return_value=stage):
+            run(self.da3, self.completion, self.structural, self.root / "fitted",
+                object_mesh_dir=object_dir)
+            scene = check(self.root / "fitted", self.da3, self.completion,
+                          self.structural, object_dir)
+        obj = scene["objects"][0]
+        self.assertEqual(obj["state"], "verified_movable")
+        self.assertEqual(obj["mass_kg"], 36.0)
+        self.assertEqual(obj["fit"]["silhouette_iou"], .92)
+        self.assertNotEqual(obj["visual_mesh"], obj["collision_mesh"])
+        fixture_stage = {**stage, "model_implementation": "injected_provider_fixture"}
+        with patch("experiments.scene_pipeline.scene_package_builder._inputs",
+                   return_value=(self.structure, self.completed_scene,
+                                 self.observation, self.prediction)), \
+             patch("experiments.scene_pipeline.object_mesh_stage.check", return_value=fixture_stage):
+            run(self.da3, self.completion, self.structural, self.root / "fixture",
+                object_mesh_dir=object_dir)
+            fixture = check(self.root / "fixture")
+        self.assertEqual(fixture["objects"][0]["state"], "candidate")
+        self.assertIn("fixture", fixture["objects"][0]["failure_reason"])
 
 
 if __name__ == "__main__":

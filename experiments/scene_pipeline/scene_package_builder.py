@@ -39,12 +39,16 @@ def _revision() -> str:
 
 
 def _available_source_hashes(da3_dir: Path, completion_dir: Path,
-                             structural_dir: Path) -> dict[str, str]:
+                             structural_dir: Path,
+                             object_mesh_dir: Path | None = None) -> dict[str, str]:
     values = {}
-    for name, path in (("da3_run_sha256", da3_dir / "run.json"),
-                       ("da3_prediction_sha256", da3_dir / "prediction.npz"),
-                       ("completion_run_sha256", completion_dir / "run.json"),
-                       ("structural_surfaces_sha256", structural_dir / "surfaces.json")):
+    paths = [("da3_run_sha256", da3_dir / "run.json"),
+             ("da3_prediction_sha256", da3_dir / "prediction.npz"),
+             ("completion_run_sha256", completion_dir / "run.json"),
+             ("structural_surfaces_sha256", structural_dir / "surfaces.json")]
+    if object_mesh_dir is not None:
+        paths.append(("object_mesh_stage_sha256", object_mesh_dir / "stage.json"))
+    for name, path in paths:
         if path.is_file():
             values[name] = sha256(path)
     return values
@@ -190,10 +194,18 @@ def _inputs(da3_dir: Path, completion_dir: Path, structural_dir: Path) -> tuple[
 
 
 def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
-           output: Path, *, check_inputs: bool = True) -> tuple[dict, dict]:
+           output: Path, *, object_mesh_dir: Path | None = None,
+           check_inputs: bool = True) -> tuple[dict, dict]:
     started = time.perf_counter()
     if check_inputs:
         structural, completed, da3_record, prediction = _inputs(da3_dir, completion_dir, structural_dir)
+        object_stage = None
+        if object_mesh_dir is not None:
+            from . import object_mesh_stage
+            object_stage = object_mesh_stage.check(object_mesh_dir)
+            if (object_stage["source"]["da3_run_sha256"] != sha256(da3_dir / "run.json") or
+                    object_stage["source"]["completion_run_sha256"] != sha256(completion_dir / "run.json")):
+                raise ValueError("object meshes refer to another observation or completion")
     else:
         raise ValueError("unchecked source artifacts are not supported")
     input_s = time.perf_counter() - started
@@ -208,6 +220,10 @@ def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
     cell_m = float(floor["cell_size_m"])
     eye_floor_y = -float(plane[3]) / float(plane[1])
     object_index = json.loads((completion_dir / "objects.json").read_text())["objects"]
+    mesh_reports = ({entry["object_id"]: json.loads((object_mesh_dir / entry["report"]).read_text())
+                     for entry in object_stage["objects"]} if object_stage is not None else {})
+    if object_stage is not None and set(mesh_reports) != {entry["object_id"] for entry in object_index}:
+        raise ValueError("object mesh stage and completion objects differ")
     sources = {"meshes/floor_observed_visual.obj": structural_dir / structural["surfaces"]["floor"]["mesh"]}
     generated = output / "generated"
     generated.mkdir(parents=True)
@@ -255,25 +271,58 @@ def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
         record = json.loads(record_path.read_text())
         if record["object_id"] != entry["object_id"]:
             raise ValueError("object index and record disagree")
-        asset = f"meshes/{entry['object_id']}_extent_candidate.obj"
         diagnostic = f"diagnostics/{entry['object_id']}.json"
-        local_mesh = generated / f"{entry['object_id']}_local.obj"
-        _localize_obj(completion_dir / entry["mesh"], local_mesh,
-                      record["proxy"]["center_world_m"])
-        sources[asset] = local_mesh
-        sources[diagnostic] = record_path
-        objects.append({"id": entry["object_id"], "class": "object",
-                        "state": "candidate", "failure_reason": "shape, pose, and collision hull unverified",
-                        "position_m": record["proxy"]["center_world_m"],
-                        "orientation_xyzw": [0, 0, 0, 1],
-                        "visual_mesh": asset, "collision_mesh": None,
-                        "mesh_space": "entity_local",
-                        "category_color_rgb": [220, (50 + 61 * index) % 180,
-                                               (30 + 97 * index) % 180],
-                        "diagnostics": diagnostic,
-                        "evidence": [{"kind": "inferred", "mesh": asset,
-                                      "observation_sha256": observation_hash,
-                                      "method": "SAM mask and DA3 depth extent prior"}]})
+        mesh_report = mesh_reports.get(entry["object_id"])
+        verified = (mesh_report is not None and mesh_report["status"] == "fit_and_hull_verified"
+                    and object_stage["model_implementation"] == "hunyuan3d-2.1-shape-only")
+        if verified:
+            asset = f"meshes/{entry['object_id']}_visual.obj"
+            collision = f"meshes/{entry['object_id']}_collision.obj"
+            sources[asset] = object_mesh_dir / entry["object_id"] / "visual_local.obj"
+            sources[collision] = object_mesh_dir / entry["object_id"] / "collision_local.obj"
+            sources[diagnostic] = object_mesh_dir / entry["object_id"] / "report.json"
+            measurement = mesh_report["evaluation"]["fit"]["best"]
+            mass = max(.01, 180.0 * mesh_report["geometry"]["hull_volume_m3"])
+            objects.append({"id": entry["object_id"], "class": "object",
+                            "state": "verified_movable", "position_m": mesh_report["placement"]["center_world_m"],
+                            "orientation_xyzw": [0, 0, 0, 1],
+                            "visual_mesh": asset, "collision_mesh": collision,
+                            "mesh_space": "entity_local", "mass_kg": mass,
+                            "category_color_rgb": [220, (50 + 61 * index) % 180,
+                                                   (30 + 97 * index) % 180],
+                            "diagnostics": diagnostic,
+                            "fit": {"passed": True, "orientation_checked": True,
+                                    "silhouette_iou": measurement["silhouette_iou"],
+                                    "depth_mae_m": measurement["depth_mae_m"],
+                                    "support_gap_m": measurement["support_gap_m"],
+                                    "diagnostics": diagnostic},
+                            "evidence": [{"kind": "inferred", "mesh": asset,
+                                          "observation_sha256": observation_hash,
+                                          "method": "Hunyuan3D 2.1 shape-only, calibrated view fit and selected decimation"}]})
+        else:
+            asset = f"meshes/{entry['object_id']}_extent_candidate.obj"
+            local_mesh = generated / f"{entry['object_id']}_local.obj"
+            _localize_obj(completion_dir / entry["mesh"], local_mesh,
+                          record["proxy"]["center_world_m"])
+            sources[asset] = local_mesh
+            sources[diagnostic] = (object_mesh_dir / entry["object_id"] / "report.json"
+                                   if mesh_report is not None else record_path)
+            reason = ((mesh_report.get("failure_reason") or "shape, pose, and collision hull unverified")
+                      if mesh_report is not None else "shape, pose, and collision hull unverified")
+            if mesh_report is not None and object_stage["model_implementation"] != "hunyuan3d-2.1-shape-only":
+                reason = "injected model provider is fixture evidence only"
+            objects.append({"id": entry["object_id"], "class": "object",
+                            "state": "candidate", "failure_reason": reason,
+                            "position_m": record["proxy"]["center_world_m"],
+                            "orientation_xyzw": [0, 0, 0, 1],
+                            "visual_mesh": asset, "collision_mesh": None,
+                            "mesh_space": "entity_local",
+                            "category_color_rgb": [220, (50 + 61 * index) % 180,
+                                                   (30 + 97 * index) % 180],
+                            "diagnostics": diagnostic,
+                            "evidence": [{"kind": "inferred", "mesh": asset,
+                                          "observation_sha256": observation_hash,
+                                          "method": "SAM mask and DA3 depth extent prior"}]})
     image = prediction.depth[0]
     k = prediction.intrinsics[0]
     scene = {"schema": SCENE_SCHEMA, "observation_sha256": observation_hash,
@@ -300,13 +349,16 @@ def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
                         "da3_prediction_sha256": sha256(da3_dir / "prediction.npz"),
                         "completion_run_sha256": sha256(completion_dir / "run.json"),
                         "structural_surfaces_sha256": sha256(structural_dir / "surfaces.json"),
+                        "object_mesh_stage_sha256": (sha256(object_mesh_dir / "stage.json")
+                                                     if object_mesh_dir is not None else None),
                         "python": platform.python_version(),
                         "numpy": np.__version__,
                         "da3_weight_sha256": da3_record["model"]["weight_sha256"],
                         "sam_weight_sha256": json.loads((completion_dir / "run.json").read_text())
                                                .get("inputs", {}).get("sam_weights_sha256")},
              "limitations": ["wall and ceiling patches are non-collision candidates",
-                             "object extent boxes are not fitted Hunyuan meshes",
+                             "unverified objects retain extent candidate boxes",
+                             "single-view hidden object geometry remains uncertain",
                              "object-only inferred support is outside player interaction extent"]}
     geometry_s = time.perf_counter() - started - input_s
     create_scene_package(output / "package", scene, sources)
@@ -315,7 +367,8 @@ def _build(da3_dir: Path, completion_dir: Path, structural_dir: Path,
                    "package_write_s": time.perf_counter() - started - input_s - geometry_s}
 
 
-def run(da3_dir: Path, completion_dir: Path, structural_dir: Path, output: Path) -> dict:
+def run(da3_dir: Path, completion_dir: Path, structural_dir: Path, output: Path,
+        *, object_mesh_dir: Path | None = None) -> dict:
     output = Path(output).resolve()
     if output.exists() and any(output.iterdir()):
         raise ValueError("scene package run output must be empty")
@@ -326,14 +379,16 @@ def run(da3_dir: Path, completion_dir: Path, structural_dir: Path, output: Path)
         staging.mkdir()
         try:
             scene, timing = _build(Path(da3_dir).resolve(), Path(completion_dir).resolve(),
-                                   Path(structural_dir).resolve(), staging)
+                                   Path(structural_dir).resolve(), staging,
+                                   object_mesh_dir=Path(object_mesh_dir).resolve() if object_mesh_dir else None)
             source = scene["source"]
             (staging / "source.json").write_text(json.dumps(source, indent=2, sort_keys=True) + "\n")
             timing["total_s"] = time.perf_counter() - started
             record_stage(staging, "scene_package", ["source.json"],
                          ["package/manifest.json", "package/scene.json"],
-                         implementation="checked_single_image_structural_package", version="1",
-                         parameters={"trusted_floor": "observed_plus_near_camera_inferred"},
+                         implementation="checked_single_image_scene_package", version="2",
+                         parameters={"trusted_floor": "observed_plus_near_camera_inferred",
+                                     "object_mesh_stage": object_mesh_dir is not None},
                          timing_s=timing)
             check(staging)
             staging.replace(output)
@@ -343,23 +398,25 @@ def run(da3_dir: Path, completion_dir: Path, structural_dir: Path, output: Path)
                 shutil.rmtree(output)
             output.mkdir(parents=True)
             source = _available_source_hashes(Path(da3_dir), Path(completion_dir),
-                                              Path(structural_dir))
+                                              Path(structural_dir),
+                                              Path(object_mesh_dir) if object_mesh_dir else None)
             failure = {"schema": SCHEMA, "status": "failed", "reason": str(exc),
                        "elapsed_s": time.perf_counter() - started,
                        "source": source,
                        "source_paths": {"da3": str(da3_dir), "completion": str(completion_dir),
-                                        "structural": str(structural_dir)}}
+                                        "structural": str(structural_dir),
+                                        "objects": str(object_mesh_dir) if object_mesh_dir else None}}
             (output / "source.json").write_text(json.dumps(source, indent=2, sort_keys=True) + "\n")
             (output / "failure.json").write_text(json.dumps(failure, indent=2, sort_keys=True) + "\n")
             record_stage(output, "scene_package", ["source.json"], ["failure.json"],
-                         implementation="checked_single_image_structural_package", version="1",
+                         implementation="checked_single_image_scene_package", version="2",
                          parameters={}, timing_s={"total_s": failure["elapsed_s"]},
                          status="failed", failure=str(exc))
             raise
 
 
 def check(output: Path, da3_dir: Path | None = None, completion_dir: Path | None = None,
-          structural_dir: Path | None = None) -> dict:
+          structural_dir: Path | None = None, object_mesh_dir: Path | None = None) -> dict:
     output = Path(output).resolve()
     stage = check_stage(output, "scene_package")
     if (output / "failure.json").exists():
@@ -374,7 +431,10 @@ def check(output: Path, da3_dir: Path | None = None, completion_dir: Path | None
         if any(value is not None for value in supplied):
             if any(value is None for value in supplied):
                 raise ValueError("all upstream directories are required for source verification")
-            current = _available_source_hashes(Path(da3_dir), Path(completion_dir), Path(structural_dir))
+            if "object_mesh_stage_sha256" in source and object_mesh_dir is None:
+                raise ValueError("object mesh upstream directory is required")
+            current = _available_source_hashes(Path(da3_dir), Path(completion_dir), Path(structural_dir),
+                                                Path(object_mesh_dir) if object_mesh_dir else None)
             if any(current.get(name) != digest for name, digest in source.items()):
                 raise ValueError("failed scene package upstream source changed")
         return failure
@@ -394,17 +454,22 @@ def check(output: Path, da3_dir: Path | None = None, completion_dir: Path | None
     if any(value is not None for value in supplied):
         if any(value is None for value in supplied):
             raise ValueError("all upstream directories are required for source verification")
+        if (source.get("object_mesh_stage_sha256") is not None) != (object_mesh_dir is not None):
+            raise ValueError("object mesh upstream directory differs")
         actual = {"da3_run_sha256": sha256(Path(da3_dir) / "run.json"),
                   "da3_prediction_sha256": sha256(Path(da3_dir) / "prediction.npz"),
                   "completion_run_sha256": sha256(Path(completion_dir) / "run.json"),
                   "structural_surfaces_sha256": sha256(Path(structural_dir) / "surfaces.json")}
+        if object_mesh_dir is not None:
+            actual["object_mesh_stage_sha256"] = sha256(Path(object_mesh_dir) / "stage.json")
         if any(source.get(name) != digest for name, digest in actual.items()):
             raise ValueError("upstream scene package source changed")
         with tempfile.TemporaryDirectory(prefix="pwm-scene-package-check-", dir=output.parent) as temp:
             rebuilt_root = Path(temp) / "run"
             rebuilt_root.mkdir()
             _build(Path(da3_dir).resolve(), Path(completion_dir).resolve(),
-                   Path(structural_dir).resolve(), rebuilt_root)
+                   Path(structural_dir).resolve(), rebuilt_root,
+                   object_mesh_dir=Path(object_mesh_dir).resolve() if object_mesh_dir else None)
             for name in ("manifest.json", "scene.json"):
                 if sha256(rebuilt_root / "package" / name) != sha256(output / "package" / name):
                     raise ValueError("scene package differs from checked upstream sources")
@@ -417,15 +482,19 @@ def main() -> None:
     builder = commands.add_parser("run")
     for name in ("da3_dir", "completion_dir", "structural_dir", "output"):
         builder.add_argument(name, type=Path)
+    builder.add_argument("--object-mesh-dir", type=Path)
     checker = commands.add_parser("check")
     checker.add_argument("output", type=Path)
     for name in ("da3_dir", "completion_dir", "structural_dir"):
         checker.add_argument(f"--{name.replace('_', '-')}", type=Path)
+    checker.add_argument("--object-mesh-dir", type=Path)
     args = parser.parse_args()
     try:
-        result = (run(args.da3_dir, args.completion_dir, args.structural_dir, args.output)
+        result = (run(args.da3_dir, args.completion_dir, args.structural_dir, args.output,
+                      object_mesh_dir=args.object_mesh_dir)
                   if args.command == "run" else check(args.output, args.da3_dir,
-                                                        args.completion_dir, args.structural_dir))
+                                                        args.completion_dir, args.structural_dir,
+                                                        args.object_mesh_dir))
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
         parser.exit(2, f"{exc}\n")

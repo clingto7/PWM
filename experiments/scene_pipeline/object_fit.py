@@ -11,6 +11,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from PIL import Image
 
 
 @dataclass(frozen=True)
@@ -53,16 +54,49 @@ class FitLimits:
             raise ValueError("invalid object fit limits")
 
 
+def scaled_view_evidence(mask: np.ndarray, optical_depth: np.ndarray,
+                         intrinsics: np.ndarray, depth_to_scene_scale: float,
+                         *, max_width: int = 252) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Align metric evidence to a bounded raster while preserving camera rays."""
+    mask = np.asarray(mask)
+    depth = np.asarray(optical_depth, dtype=np.float64)
+    k = np.asarray(intrinsics, dtype=np.float64)
+    if (mask.dtype != bool or mask.ndim != 2 or mask.shape != depth.shape or
+            not mask.any() or k.shape != (3, 3) or not np.isfinite(k).all() or
+            not math.isfinite(depth_to_scene_scale) or depth_to_scene_scale <= 0 or
+            type(max_width) is not int or max_width <= 0):
+        raise ValueError("invalid aligned object view evidence")
+    if not np.any(mask & np.isfinite(depth) & (depth > 0)):
+        raise ValueError("object mask lacks metric depth")
+    height, width = mask.shape
+    target_width = min(width, max_width)
+    target_height = max(1, round(height * target_width / width))
+    if (target_height, target_width) != mask.shape:
+        mask = np.asarray(Image.fromarray(mask).resize(
+            (target_width, target_height), Image.Resampling.NEAREST), dtype=bool)
+        depth = np.asarray(Image.fromarray(depth.astype(np.float32)).resize(
+            (target_width, target_height), Image.Resampling.NEAREST), dtype=np.float64)
+        scale_x, scale_y = target_width / width, target_height / height
+        k = np.diag([scale_x, scale_y, 1.0]) @ k
+    return mask, depth * depth_to_scene_scale, k
+
+
 def fit_extents(mesh: Mesh, dimensions_m: np.ndarray, center_m: np.ndarray,
                 yaw_deg: float) -> Mesh:
-    """Place an unscaled model at a metric proxy center without changing its faces."""
+    """Scale model bounds to a metric proxy and rotate around its center."""
+    return place_like_reference(mesh, mesh, dimensions_m, center_m, yaw_deg)
+
+
+def place_like_reference(mesh: Mesh, reference: Mesh, dimensions_m: np.ndarray,
+                         center_m: np.ndarray, yaw_deg: float) -> Mesh:
+    """Apply the raw mesh's metric transform to a decimated candidate unchanged."""
     dimensions = np.asarray(dimensions_m, dtype=np.float64)
     center = np.asarray(center_m, dtype=np.float64)
     if (dimensions.shape != (3,) or center.shape != (3,) or
             not np.isfinite(dimensions).all() or not np.isfinite(center).all() or
             np.any(dimensions <= 0) or not math.isfinite(yaw_deg)):
         raise ValueError("invalid metric fit")
-    bounds = np.stack((mesh.vertices.min(axis=0), mesh.vertices.max(axis=0)))
+    bounds = np.stack((reference.vertices.min(axis=0), reference.vertices.max(axis=0)))
     local = (mesh.vertices - bounds.mean(axis=0)) * (dimensions / (bounds[1] - bounds[0]))
     angle = math.radians(yaw_deg)
     cosine, sine = math.cos(angle), math.sin(angle)
@@ -261,6 +295,7 @@ def select_lowpoly(raw: Mesh, candidates: list[Mesh], intrinsics: np.ndarray,
                      view["edge_f1"] >= edge_f1_min and
                      view["depth_mae_m"] is not None and
                      view["depth_mae_m"] <= depth_mae_max_m for view in views)
+        passed = passed and len(candidate.faces) < len(raw.faces)
         trials.append({"index": index, "faces": len(candidate.faces),
                        "passed": passed, "views": views})
     passing = [trial for trial in trials if trial["passed"]]
@@ -272,3 +307,36 @@ def select_lowpoly(raw: Mesh, candidates: list[Mesh], intrinsics: np.ndarray,
                            "edge_f1_min": edge_f1_min,
                            "depth_mae_max_m": depth_mae_max_m},
             "yaw_offsets_deg": list(yaw_offsets_deg)}
+
+
+def evaluate_object_meshes(raw: Mesh, candidates: list[Mesh], dimensions_m: np.ndarray,
+                           center_m: np.ndarray, intrinsics: np.ndarray,
+                           observed_mask: np.ndarray, observed_depth_m: np.ndarray,
+                           floor_plane: np.ndarray, yaw_candidates_deg: list[float], *,
+                           fit_limits: FitLimits | None,
+                           simplification_limits: dict[str, float] | None) -> dict:
+    """Evaluate raw Hunyuan shape and decimation tiers against one RGB observation.
+
+    The input mask and depth must already be aligned and expressed in the same
+    scaled metric coordinate frame as the object proxy. Missing calibration
+    leaves the mesh as a candidate, regardless of its numerical measurements.
+    """
+    fit = fit_original_view(raw, dimensions_m, center_m, intrinsics,
+                            observed_mask, observed_depth_m, floor_plane,
+                            yaw_candidates_deg, limits=fit_limits)
+    if simplification_limits is None:
+        return {"status": "candidate", "failure_reason": "simplification limits uncalibrated",
+                "fit": fit, "lowpoly": None, "selected_index": None}
+    yaw = fit["best"]["yaw_deg"]
+    fitted_raw = place_like_reference(raw, raw, dimensions_m, center_m, yaw)
+    fitted_candidates = [place_like_reference(candidate, raw, dimensions_m, center_m, yaw)
+                         for candidate in candidates]
+    lowpoly = select_lowpoly(fitted_raw, fitted_candidates, intrinsics,
+                             observed_mask.shape, **simplification_limits)
+    verified = fit["status"] == "verified" and lowpoly["status"] == "selected"
+    reason = (None if verified else
+              "original-view fit or orientation unverified" if fit["status"] != "verified" else
+              "no simplification tier preserved the raw projected shape")
+    return {"status": "shape_verified" if verified else "candidate",
+            "failure_reason": reason, "fit": fit, "lowpoly": lowpoly,
+            "selected_index": lowpoly["selected_index"] if verified else None}

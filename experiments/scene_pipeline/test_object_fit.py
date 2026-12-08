@@ -4,7 +4,8 @@ import unittest
 import numpy as np
 
 from experiments.scene_pipeline.object_fit import (
-    FitLimits, Mesh, compare_depth, fit_original_view, raster_depth, select_lowpoly,
+    FitLimits, Mesh, compare_depth, evaluate_object_meshes, fit_original_view,
+    place_like_reference, raster_depth, scaled_view_evidence, select_lowpoly,
 )
 
 
@@ -86,6 +87,40 @@ class ObjectFitTests(unittest.TestCase):
         self.assertIsNone(failed["best"]["score"])
         self.assertEqual(failed["yaw_score_margin"], 0)
         json.dumps(failed, allow_nan=False)
+
+    def test_depth_scale_and_intrinsics_resize_stay_aligned(self):
+        mask = np.ones((64, 64), dtype=bool)
+        depth = np.full((64, 64), 2.5)
+        aligned, scaled_depth, k = scaled_view_evidence(mask, depth, self.k, 1.2,
+                                                         max_width=32)
+        self.assertEqual(aligned.shape, (32, 32))
+        self.assertAlmostEqual(scaled_depth[15, 15], 3.0)
+        self.assertAlmostEqual(k[0, 0], 30)
+        self.assertAlmostEqual(k[0, 2], 16)
+        with self.assertRaises(ValueError):
+            scaled_view_evidence(mask, depth, self.k, 0)
+
+    def test_decimated_candidate_uses_raw_metric_transform(self):
+        enlarged = Mesh(self.mesh.vertices * [1.5, 1, 1], self.mesh.faces)
+        placed = place_like_reference(enlarged, self.mesh, [1, 1, 1], [0, 0, 3], 0)
+        self.assertAlmostEqual(np.ptp(placed.vertices[:, 0]), 1.5)
+        rendered = raster_depth(self.mesh, self.k, (64, 64))
+        raw = Mesh(self.mesh.vertices, np.vstack((self.mesh.faces, self.mesh.faces[:2])))
+        limits = FitLimits(.9, .9, .05, .01, 0, 100)
+        result = evaluate_object_meshes(
+            raw, [enlarged, self.mesh], [1, 1, 1], [0, 0, 3], self.k,
+            np.isfinite(rendered), rendered, [0, 1, 0, .5], [0, .1],
+            fit_limits=limits,
+            simplification_limits={"silhouette_iou_min": .98,
+                                   "edge_f1_min": .95, "depth_mae_max_m": .02})
+        self.assertEqual(result["status"], "shape_verified")
+        self.assertEqual(result["selected_index"], 1)
+        uncalibrated = evaluate_object_meshes(
+            raw, [self.mesh], [1, 1, 1], [0, 0, 3], self.k,
+            np.isfinite(rendered), rendered, [0, 1, 0, .5], [0, .1],
+            fit_limits=None, simplification_limits=None)
+        self.assertEqual(uncalibrated["status"], "candidate")
+        self.assertIsNone(uncalibrated["selected_index"])
 
 
 if __name__ == "__main__":

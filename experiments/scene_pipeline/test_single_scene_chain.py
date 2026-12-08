@@ -28,8 +28,10 @@ class SingleSceneChainTests(unittest.TestCase):
         }))
         self.da3 = self.root / "da3_weights"
         self.sam = self.root / "sam_weights"
+        self.hunyuan = self.root / "hunyuan_weights"
         self.da3.mkdir()
         self.sam.mkdir()
+        self.hunyuan.mkdir()
         (self.da3 / "model.safetensors").write_bytes(b"DA3")
         (self.sam / "model.safetensors").write_bytes(b"SAM")
 
@@ -43,12 +45,14 @@ class SingleSceneChainTests(unittest.TestCase):
                           args[-1])
                 path = Path(output) / chain.RECORDS[name]
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(name)
+                path.write_text(json.dumps({"objects": [], "failed_object_count": 0})
+                                if name == "objects" else name)
             return call
 
         return [patch.object(chain.da3_observation, "run", write_record("observation")),
                 patch.object(chain.da3_single_completion, "run", write_record("completion")),
                 patch.object(chain.structural_surfaces, "run_checked_completion", write_record("structure")),
+                patch.object(chain.object_mesh_stage, "run", write_record("objects")),
                 patch.object(chain.scene_package_builder, "run", write_record("scene_package"))]
 
     def _proposal(self, image, weights, output, device):
@@ -65,10 +69,17 @@ class SingleSceneChainTests(unittest.TestCase):
                 item.start()
             self.addCleanup(lambda: [item.stop() for item in patches])
             out = self.root / "out"
-            result = chain.run(self.rgb, self.da3, self.sam, out, "cpu",
+            result = chain.run(self.rgb, self.da3, self.sam, self.hunyuan, out, "cpu",
                                proposal_provider=self._proposal)
             self.assertEqual(result["status"], "complete")
             self.assertEqual(chain.check(out)["completed_stages"], list(chain.STAGES))
+            manifest = json.loads((out / "chain.json").read_text())
+            manifest["object_outcomes"]["failed"] = 1
+            (out / "chain.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "object failure or verification count differs"):
+                chain.check(out)
+            manifest["object_outcomes"]["failed"] = 0
+            (out / "chain.json").write_text(json.dumps(manifest))
             (self.sam / "model.safetensors").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "SAM weight file changed"):
                 chain.check(out)
@@ -84,7 +95,7 @@ class SingleSceneChainTests(unittest.TestCase):
                 item.start()
             self.addCleanup(lambda: [item.stop() for item in patches])
             out = self.root / "failed"
-            result = chain.run(self.rgb, self.da3, self.sam, out, "cpu",
+            result = chain.run(self.rgb, self.da3, self.sam, self.hunyuan, out, "cpu",
                                proposal_provider=self._proposal)
             self.assertEqual(result["status"], "failed")
             self.assertEqual(result["current_stage"], "structure")

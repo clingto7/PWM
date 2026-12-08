@@ -18,13 +18,14 @@ import numpy as np
 from experiments.indoor_objects import object_physics
 from experiments.indoor_static import da3_observation, da3_single_completion
 
-from . import scene_package_builder, structural_surfaces
+from . import object_mesh_stage, scene_package_builder, structural_surfaces
 from .contracts import sha256
 
 SCHEMA = "pwm.single-scene-build-chain.v1"
-STAGES = ("observation", "proposals", "completion", "structure", "scene_package")
+STAGES = ("observation", "proposals", "completion", "structure", "objects", "scene_package")
 RECORDS = {"observation": "run.json", "proposals": "masks.npz",
            "completion": "run.json", "structure": "surfaces.json",
+           "objects": "stage.json",
            "scene_package": "package/manifest.json"}
 
 
@@ -74,7 +75,7 @@ def _check_proposals(path: Path, image_path: Path) -> None:
 
 
 def _stage_check(name: str, output: Path, rgb_dir: Path) -> None:
-    obs, proposals, completion, structure, package = (output / stage for stage in STAGES)
+    obs, proposals, completion, structure, objects, package = (output / stage for stage in STAGES)
     if name == "observation":
         da3_observation.check(obs)
     elif name == "proposals":
@@ -84,16 +85,20 @@ def _stage_check(name: str, output: Path, rgb_dir: Path) -> None:
         da3_single_completion.check(completion)
     elif name == "structure":
         structural_surfaces.check_run(structure, obs, completion)
+    elif name == "objects":
+        object_mesh_stage.check(objects)
     elif name == "scene_package":
-        scene_package_builder.check(package, obs, completion, structure)
+        scene_package_builder.check(package, obs, completion, structure, objects)
     else:
         raise ValueError(f"unknown chain stage: {name}")
 
 
-def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path, output: Path,
-        device: str, *, observation_provider=None, proposal_provider=None) -> dict:
-    rgb_dir, da3_weights, sam_weights, output = (Path(value).resolve() for value in
-                                                (rgb_dir, da3_weights, sam_weights, output))
+def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path, hunyuan_weights: Path,
+        output: Path,
+        device: str, *, profile_path: Path | None = None,
+        observation_provider=None, proposal_provider=None) -> dict:
+    rgb_dir, da3_weights, sam_weights, hunyuan_weights, output = (Path(value).resolve() for value in
+        (rgb_dir, da3_weights, sam_weights, hunyuan_weights, output))
     if device not in ("cpu", "cuda"):
         raise ValueError("device must be cpu or cuda")
     if output.exists() and any(output.iterdir()):
@@ -104,7 +109,9 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path, output: Path,
              "revision": _revision(), "python": platform.python_version(),
              "device": device,
              "inputs": {"rgb_dir": str(rgb_dir), "da3_weights": str(da3_weights),
-                        "sam_weights": str(sam_weights)},
+                        "sam_weights": str(sam_weights),
+                        "hunyuan_weights": str(hunyuan_weights),
+                        "fit_profile": str(Path(profile_path).resolve()) if profile_path else None},
              "proposal_implementation": ("sam2_1_large_uniform_grid" if proposal_provider is None
                                          else "injected_provider"),
              "stages": {}, "timing_s": {}, "failure": None}
@@ -130,9 +137,14 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path, output: Path,
             "structure": lambda: structural_surfaces.run_checked_completion(
                 destinations["observation"], destinations["completion"],
                 destinations["structure"]),
+            "objects": lambda: object_mesh_stage.run(
+                destinations["observation"], destinations["completion"],
+                destinations["proposals"] / "masks.npz", hunyuan_weights,
+                destinations["objects"], profile_path=profile_path),
             "scene_package": lambda: scene_package_builder.run(
                 destinations["observation"], destinations["completion"],
-                destinations["structure"], destinations["scene_package"]),
+                destinations["structure"], destinations["scene_package"],
+                object_mesh_dir=destinations["objects"]),
         }
         for name in STAGES:
             current = name
@@ -149,6 +161,14 @@ def run(rgb_dir: Path, da3_weights: Path, sam_weights: Path, output: Path,
                                       "sha256": sha256(record),
                                       "timing_s": {"run": run_s, "check": check_s,
                                                    "total": elapsed}}
+            if name == "objects":
+                result = json.loads(record.read_text())
+                chain["object_outcomes"] = {
+                    "total": len(result["objects"]),
+                    "fit_and_hull_verified": sum(item["status"] == "fit_and_hull_verified"
+                                                 for item in result["objects"]),
+                    "failed": result["failed_object_count"],
+                }
             chain["timing_s"][name] = elapsed
         chain["status"] = "complete"
         chain["current_stage"] = "complete"
@@ -215,9 +235,20 @@ def check(output: Path) -> dict:
         if (manifest_hash != chain["inputs"].get("rgb_manifest_sha256") or
                 sha256(frame) != chain["inputs"].get("rgb_sha256")):
             raise ValueError("chain RGB input changed")
-        scene = scene_package_builder.check(output / "scene_package")
+        scene = scene_package_builder.check(output / "scene_package",
+                                            output / "observation", output / "completion",
+                                            output / "structure", output / "objects")
         if scene["observation_sha256"] != chain["inputs"]["rgb_sha256"]:
             raise ValueError("scene package refers to another RGB image")
+        object_stage = json.loads((output / "objects/stage.json").read_text())
+        expected_outcomes = {
+            "total": len(object_stage["objects"]),
+            "fit_and_hull_verified": sum(item["status"] == "fit_and_hull_verified"
+                                         for item in object_stage["objects"]),
+            "failed": object_stage["failed_object_count"],
+        }
+        if chain.get("object_outcomes") != expected_outcomes:
+            raise ValueError("object failure or verification count differs")
     else:
         failed = chain["current_stage"]
         failure = chain.get("failure")
@@ -245,13 +276,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     builder = commands.add_parser("run")
-    for name in ("rgb_dir", "da3_weights", "sam_weights", "output"):
+    for name in ("rgb_dir", "da3_weights", "sam_weights", "hunyuan_weights", "output"):
         builder.add_argument(name, type=Path)
     builder.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    builder.add_argument("--fit-profile", type=Path)
     checker = commands.add_parser("check")
     checker.add_argument("output", type=Path)
     args = parser.parse_args()
-    result = (run(args.rgb_dir, args.da3_weights, args.sam_weights, args.output, args.device)
+    result = (run(args.rgb_dir, args.da3_weights, args.sam_weights, args.hunyuan_weights,
+                  args.output, args.device, profile_path=args.fit_profile)
               if args.command == "run" else check(args.output))
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     if result["status"] == "failed":

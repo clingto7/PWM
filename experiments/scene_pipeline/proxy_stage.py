@@ -113,6 +113,9 @@ def run(package_root: Path, physics_root: Path, output: Path, *, fps: int = 24,
         width: int = 640, backend: str = "cuda") -> dict:
     package_root, physics_root, output = (Path(value).resolve()
                                           for value in (package_root, physics_root, output))
+    if (output == package_root or package_root in output.parents or
+            output == physics_root or physics_root in output.parents):
+        raise ValueError("proxy output must be outside its source directories")
     if output.exists() and any(output.iterdir()):
         raise ValueError("proxy output must be empty")
     output.mkdir(parents=True, exist_ok=True)
@@ -121,7 +124,8 @@ def run(package_root: Path, physics_root: Path, output: Path, *, fps: int = 24,
     try:
         if fps not in FPS or backend not in ("cuda", "cpu"):
             raise ValueError("unsupported proxy frame rate or backend")
-        check_physics(physics_root, package_root, replay=False)
+        if check_physics(physics_root, package_root, replay=False)["status"] != "complete":
+            raise ValueError("proxy requires a completed physics trajectory")
         trajectory = json.loads((physics_root / "trajectory.json").read_text())
         source = _source(package_root, physics_root)
         _write(output / "source.json", source)
@@ -233,7 +237,8 @@ def check(output: Path, package_root: Path | None = None,
     source = json.loads((output / "source.json").read_text())
     package_root = Path(package_root or source["package_root"]).resolve()
     physics_root = Path(physics_root or source["physics_root"]).resolve()
-    check_physics(physics_root, package_root, replay=False)
+    if check_physics(physics_root, package_root, replay=False)["status"] != "complete":
+        raise ValueError("proxy requires a completed physics trajectory")
     actual_source = _source(package_root, physics_root)
     if (source.get("schema") != SCHEMA or
             source.get("package_manifest_sha256") != actual_source["package_manifest_sha256"] or

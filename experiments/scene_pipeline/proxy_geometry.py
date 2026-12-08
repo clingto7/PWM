@@ -114,7 +114,7 @@ class ProxyScene:
         entities = []
         for surface in self.scene["surfaces"]:
             entities.append((surface, surface["class"], False, False))
-        for candidate in self.scene["surface_candidates"]:
+        for candidate in self.scene.get("surface_candidates", []):
             entities.append((candidate, candidate["class_guess"], False, False))
         for obj in self.scene["objects"]:
             if obj.get("visual_mesh") is not None:
@@ -124,7 +124,7 @@ class ProxyScene:
         category_colors = {surface["class"]: tuple(surface["category_color_rgb"])
                            for surface in self.scene["surfaces"]}
         category_colors.update({candidate["class_guess"]: tuple(candidate["category_color_rgb"])
-                                for candidate in self.scene["surface_candidates"]
+                                for candidate in self.scene.get("surface_candidates", [])
                                 if candidate.get("category_color_rgb") is not None})
         occupied_colors = {self.unknown, *category_colors.values(), *(
             tuple(obj["category_color_rgb"]) for obj in self.scene["objects"])}

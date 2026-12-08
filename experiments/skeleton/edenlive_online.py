@@ -124,6 +124,7 @@ class ChunkOutputRecorder:
         self.latents = []
         self.decoded_count = 0
         self.events = []
+        self.video_write_s = 0.0
         (output/'chunks').mkdir(parents=True)
 
     def committed(self, latent, start_frame):
@@ -142,11 +143,15 @@ class ChunkOutputRecorder:
         new_video = decoded[0, :, self.decoded_count:expected]
         chunk_index = len(self.events)
         destination = self.output/'chunks'/f'{chunk_index:04d}.mp4'
+        video_write_started = time.perf_counter()
         _save_video_array(new_video, destination, fps=self.fps)
+        video_write_s = time.perf_counter() - video_write_started
+        self.video_write_s += video_write_s
         event = {'chunk_index': chunk_index, 'latent_start': start_frame,
                  'latent_count': int(latent.shape[2]), 'decoded_frame_start': self.decoded_count,
                  'decoded_frame_end_exclusive': expected, 'video': str(destination.relative_to(self.output)),
-                 'sha256': hashlib.sha256(destination.read_bytes()).hexdigest()}
+                 'sha256': hashlib.sha256(destination.read_bytes()).hexdigest(),
+                 'video_write_s': video_write_s}
         self.events.append(event)
         with (self.output/'chunks.jsonl').open('a') as stream:
             stream.write(json.dumps(event, sort_keys=True) + '\n')
@@ -315,8 +320,10 @@ def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
     manager = ChunkCausalGenerationManager(backend)
     if params.get('offload_generated_chunks', runtime.cache.get('kv_cache', {}).get('offload_generated_chunks', True)):
         noise = model.offload_generation_latents(noise, runtime)
+    condition_preview_write_s = 0.0
 
     def prepare_chunk(start, count):
+        nonlocal condition_preview_write_s
         proxy = validate_condition_contract(feed.chunk(start, count),
                                             device=runtime.device, count=count,
                                             torch_module=torch)
@@ -325,7 +332,9 @@ def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
         prepared = mark_local_proxy_timeline(
             model.prepare_dit_conditions(prompt_embeds, bundle, runtime), start, count)
         preview = output/'model'/'conditions'/f'{start:04d}.mp4'
+        preview_write_started = time.perf_counter()
         _save_video_array(proxy[0], preview, fps=6)
+        condition_preview_write_s += time.perf_counter() - preview_write_started
         feed.spans[-1]['condition_preview'] = str(preview.relative_to(output))
         feed.spans[-1]['condition_preview_sha256'] = hashlib.sha256(preview.read_bytes()).hexdigest()
         return prepared
@@ -345,7 +354,9 @@ def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
     if recorder.decoded_count != frames:
         raise RuntimeError('model rollout produced the wrong number of frames')
     final = result.frames[0]
+    final_video_write_started = time.perf_counter()
     _save_video_array(final, output/'model'/'final.mp4', fps=24)
+    final_video_write_s = time.perf_counter() - final_video_write_started
     write_json(output/'timeline.json', {'schema': 1, 'frames': frames, 'fps': 24,
             'physics_hz': 240 if session is not None else None,
             'physics_steps_per_frame': 10 if session is not None else None,
@@ -357,6 +368,10 @@ def _run_with_feed(scene, first_frame, output, config, feed, *, frames, prompt,
                 [session.source.renderer.width, session.source.renderer.height],
             'spans': feed.spans, 'prompt': prompt,
             'first_frame_sha256': hashlib.sha256(first_frame.read_bytes()).hexdigest(),
+            'video_write_s': recorder.video_write_s + condition_preview_write_s + final_video_write_s,
+            'chunk_video_write_s': recorder.video_write_s,
+            'condition_preview_write_s': condition_preview_write_s,
+            'final_video_write_s': final_video_write_s,
             'elapsed_s': time.perf_counter() - started})
     if session is not None:
         encode_proxy_video(output/'live', fps=24)

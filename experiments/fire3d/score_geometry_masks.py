@@ -58,7 +58,7 @@ def score(args, scene, capture, row, board):
                       augmented_iou=fused_iou, target_grid_points=int(target.sum()),
                       new_ids=len(proposals), distinct_candidates=int(sam["auto_candidates"]),
                       best_new_pixel_iou=max(scores, default=0.0),
-                      winning_label=after, winning_label_is_new=after > base.max())
+                      winning_label=after, winning_label_is_new=bool(after > base.max()))
     click = out / "sam" / scene / "click.npz"
     if click.exists():
         mask = np.load(click)["mask"]
